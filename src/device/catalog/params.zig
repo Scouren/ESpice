@@ -19,6 +19,9 @@
 //! - `pub fn isReserved(on: Owner, field: []const u8) bool`
 //! - `pub fn tableOf(comptime Model: type, comptime Instance: type) *const Table`
 //! - `pub fn paramId(comptime Model: type, comptime Instance: type, comptime key: []const u8) ParamId`
+//! - `pub const WriteError = error{ NonFiniteParameter, ParameterOutOfRange }`
+//! - `pub fn write(blob: []u8, p: *const Param, value: f64) WriteError!void`
+//! - `pub fn read(blob: []const u8, p: *const Param) f64`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -135,6 +138,14 @@ pub const Table = struct {
     }
 };
 
+/// Every way `write` refuses a value.
+pub const WriteError = error{
+    /// The value is NaN or infinite.
+    NonFiniteParameter,
+    /// The value does not fit the field's type.
+    ParameterOutOfRange,
+};
+
 /// Returns the `Kind` of scalar type `T`, or null for any other type (a
 /// bitset, a nested struct, `void`, a slice): such a field is no parameter.
 pub fn kindOf(comptime T: type) ?Kind {
@@ -197,6 +208,43 @@ pub fn paramId(comptime Model: type, comptime Instance: type, comptime key: []co
             @compileError("catalog: " ++ @typeName(Model) ++ " has no parameter '" ++ key ++ "'");
         assert(id != .none);
         return id;
+    }
+}
+
+/// Writes `value` into the field `p` describes inside `blob`, which holds
+/// one `Model` or `Instance`. A float narrows and must stay finite; an
+/// integer rounds half up (ngspice inpgval.c:31, `floor(0.5 + x)`) and must
+/// land in range; a bool is `value != 0`. On error `blob` is unchanged.
+/// Asserts that the field lies inside `blob`.
+pub fn write(blob: []u8, p: *const Param, value: f64) WriteError!void {
+    assert(p.offset < blob.len);
+    if (!std.math.isFinite(value)) return error.NonFiniteParameter;
+    switch (p.kind) {
+        inline else => |k| {
+            const T = TypeOf(k);
+            assert(@as(usize, p.offset) + @sizeOf(T) <= blob.len);
+            const v: T = try cast(T, value);
+            std.mem.bytesAsValue(T, blob[p.offset..][0..@sizeOf(T)]).* = v;
+        },
+    }
+}
+
+/// Returns the field `p` describes inside `blob` as an f64 (a bool as 0 or
+/// 1). Asserts that the field lies inside `blob`.
+pub fn read(blob: []const u8, p: *const Param) f64 {
+    assert(p.offset < blob.len);
+    switch (p.kind) {
+        inline else => |k| {
+            const T = TypeOf(k);
+            assert(@as(usize, p.offset) + @sizeOf(T) <= blob.len);
+            const v: T = std.mem.bytesToValue(T, blob[p.offset..][0..@sizeOf(T)]);
+            return switch (@typeInfo(T)) {
+                .float => @floatCast(v),
+                .int => @floatFromInt(v),
+                .bool => @floatFromInt(@intFromBool(v)),
+                else => unreachable, // else: `Kind` holds scalars only
+            };
+        },
     }
 }
 
@@ -337,4 +385,44 @@ fn vaSpelling(comptime field: []const u8) ?[]const u8 {
     if (n == field.len) return null;
     const frozen = out;
     return frozen[0..n];
+}
+
+/// The Zig type of a `Kind`.
+fn TypeOf(comptime k: Kind) type {
+    return switch (k) {
+        .f64 => f64,
+        .f32 => f32,
+        .i64 => i64,
+        .i32 => i32,
+        .i16 => i16,
+        .i8 => i8,
+        .u64 => u64,
+        .u32 => u32,
+        .u16 => u16,
+        .u8 => u8,
+        .bool => bool,
+    };
+}
+
+/// Converts a finite card value to field type `T` (`write`'s rules).
+fn cast(comptime T: type, value: f64) error{ParameterOutOfRange}!T {
+    assert(std.math.isFinite(value));
+    return switch (@typeInfo(T)) {
+        .float => blk: {
+            const converted: T = @floatCast(value);
+            if (!std.math.isFinite(converted)) return error.ParameterOutOfRange;
+            break :blk converted;
+        },
+        .int => |info| blk: {
+            // A power-of-two bound is exact in f64; maxInt(i64) is not.
+            const upper: f64 = comptime std.math.pow(f64, 2, info.bits - @intFromBool(info.signedness == .signed));
+            const lower: f64 = if (info.signedness == .signed) -upper else 0;
+            const rounded = @floor(0.5 + value);
+            if (rounded < lower or rounded >= upper) return error.ParameterOutOfRange;
+            assert(rounded == @trunc(rounded));
+            break :blk @intFromFloat(rounded);
+        },
+        .bool => value != 0,
+        else => unreachable, // else: `Kind` holds scalars only
+    };
 }
