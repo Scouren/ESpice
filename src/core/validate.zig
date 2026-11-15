@@ -760,3 +760,19 @@ test "gridCount counts a linear grid by hand, and is 0 for one no u32 counts" {
     try t.expectEqual(@as(u32, 64), dc.segments());
     try validate(.{ .dc = dc }, 2);
 }
+
+test "a node with no DC path refuses .qpss, as it refuses .hb" {
+    // Oracle: the admission rule (`admitTopology`): a static operating
+    // point on a node with no DC path is not unique, and `.qpss`, a
+    // two-tone harmonic balance, solves one first. `.hb` is the control.
+    // Red at b788538d: `.qpss` was admitted (confirmed by deck run: `.hb`
+    // returned FloatingNode, `.qpss` exited 0).
+    var deck = bare_deck;
+    deck.topology = .{ .no_dc_path = "x" };
+    try std.testing.expectError(error.FloatingNode, validateDeck(.{ .hb = .{ .f0 = 1e3 } }, 2, &deck));
+    try std.testing.expectError(error.FloatingNode, validateDeck(.{ .qpss = .{ .f1 = 1e3, .f2 = 1.1e3 } }, 2, &deck));
+    // With a DC path both are admitted.
+    deck.topology = .{};
+    try validateDeck(.{ .hb = .{ .f0 = 1e3 } }, 2, &deck);
+    try validateDeck(.{ .qpss = .{ .f1 = 1e3, .f2 = 1.1e3 } }, 2, &deck);
+}

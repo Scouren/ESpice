@@ -141,8 +141,9 @@ pub const Kind = enum(u8) {
     /// its devices in `.ic` rather than `.dc` state.
     pub fn transient(kind: Kind) bool {
         return switch (kind) {
-            .tran, .four, .fft, .tran_noise, .envelope, .matex, .pss, .qpss, .pnoise, .pac, .pxf => true,
-            .ac, .dc, .dcmatch, .disto, .hb, .mc, .noise, .op, .pz, .sens, .sp, .stb, .temp, .tf, .hbac, .hbnoise, .hbxf, .phasenoise, .lstb, .acxf, .dcxf, .dcinc, .acmatch, .dcsens, .hblin => false,
+            .tran, .four, .fft, .tran_noise, .envelope, .matex, .pss, .pnoise, .pac, .pxf => true,
+            // `.qpss` is a two-tone harmonic balance: static, as `.hb` is.
+            .ac, .dc, .dcmatch, .disto, .hb, .mc, .noise, .op, .pz, .qpss, .sens, .sp, .stb, .temp, .tf, .hbac, .hbnoise, .hbxf, .phasenoise, .lstb, .acxf, .dcxf, .dcinc, .acmatch, .dcsens, .hblin => false,
         };
     }
 
@@ -303,4 +304,13 @@ test "the per-kind facts name the kinds their readers name" {
         try t.expectEqual(std.mem.indexOfScalar(Kind, &streamed, k) != null, k.streamsRows());
     }
     try t.expectEqual(@as(usize, 36), std.enums.values(Kind).len);
+}
+
+test "a quasi-periodic steady state starts from a static operating point, as .hb does" {
+    // Oracle: `.qpss` is solved as a two-tone harmonic balance
+    // (analysis/pss/qpss.zig; validate.zig holds it to `.hb`'s box limits),
+    // and harmonic balance starts from the static operating point, where
+    // sources hold their DC values. `.hb` is the control.
+    try std.testing.expect(!Kind.hb.transient());
+    try std.testing.expect(!Kind.qpss.transient());
 }
