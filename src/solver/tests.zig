@@ -3101,7 +3101,7 @@ const SparseTests = struct {
             const f = r.float(f64) * 8 - 4;
             SparseLu.test_access.scatterAxpy(&got, &idx, &src, 0, @intCast(len), f);
             for (0..len) |p| want[idx[p]] -= src[p] * f;
-            try testing.expectEqualSlices(f64, &want, &got);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(@as([]const f64, &want)), std.mem.sliceAsBytes(@as([]const f64, &got)));
         }
     }
 
@@ -3169,9 +3169,9 @@ const SparseTests = struct {
         const ud = try gpa.dupe(f64, lu.udiag);
         defer gpa.free(ud);
         try lu.refactor(&col_ptr, vals.items, 0);
-        try testing.expectEqualSlices(f64, lx, lu.lx.items);
-        try testing.expectEqualSlices(f64, ux, lu.ux.items);
-        try testing.expectEqualSlices(f64, ud, lu.udiag);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(lx), std.mem.sliceAsBytes(lu.lx.items));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ux), std.mem.sliceAsBytes(lu.ux.items));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ud), std.mem.sliceAsBytes(lu.udiag));
         for (lu.w) |wi| try testing.expectEqual(@as(f64, 0), wi);
 
         // The reach is complete: A x = b holds for the factored system.
@@ -3256,9 +3256,9 @@ const SparseTests = struct {
             const rb = SparseLu.test_access.refactorColumns(&b, &col_ptr, vals, 1e-12);
             if (ra) |_| {
                 try rb;
-                try testing.expectEqualSlices(f64, b.lx.items, a.lx.items);
-                try testing.expectEqualSlices(f64, b.ux.items, a.ux.items);
-                try testing.expectEqualSlices(f64, b.udiag, a.udiag);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(b.lx.items), std.mem.sliceAsBytes(a.lx.items));
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(b.ux.items), std.mem.sliceAsBytes(a.ux.items));
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(b.udiag), std.mem.sliceAsBytes(a.udiag));
                 // Solve: zeros and signed zeros exercise the skip.
                 var rhs: [n]f64 = undefined;
                 for (&rhs, 0..) |*x, i| x.* = switch (i % 5) {
@@ -3325,9 +3325,9 @@ const SparseTests = struct {
         defer fresh.deinit(gpa);
         try lu.factor(gpa, &csc.col_ptr, csc.row_idx[0..csc.nnz()], csc.vals[0..csc.nnz()], 1e-3);
         try fresh.factor(gpa, &csc.col_ptr, csc.row_idx[0..csc.nnz()], csc.vals[0..csc.nnz()], 1e-3);
-        try testing.expectEqualSlices(f64, fresh.lx.items, lu.lx.items);
-        try testing.expectEqualSlices(f64, fresh.ux.items, lu.ux.items);
-        try testing.expectEqualSlices(f64, fresh.udiag, lu.udiag);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fresh.lx.items), std.mem.sliceAsBytes(lu.lx.items));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fresh.ux.items), std.mem.sliceAsBytes(lu.ux.items));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fresh.udiag), std.mem.sliceAsBytes(lu.udiag));
     }
 
     test "an off-diagonal pivot hands its diagonal to the column that lost one" {
