@@ -5,9 +5,12 @@
 //! Cites: ngspice 44 manual §17.5 (raw file format), as ngspice writes it.
 //!
 //! Contents:
+//! - `pub const concatenates = true`
 //! - `pub const Body = enum { binary, ascii }`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
-//! - `pub fn writeHeader(w: *Io.Writer, plot: Plot, body: Body) Io.Writer.Error!void`
+//! - `pub fn writeHeader(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
+//! - `pub fn writeRows(w: *Io.Writer, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void`
+//! - `pub fn writeRawHeader(w: *Io.Writer, plot: Plot, body: Body) Io.Writer.Error!void`
 //! - `pub fn writeHeaderHead(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 //! - `pub fn writeHeaderTail(w: *Io.Writer, plot: Plot, body: Body) Io.Writer.Error!void`
 
@@ -16,6 +19,9 @@ const Io = std.Io;
 const assert = std.debug.assert;
 const Plot = @import("plot.zig").Plot;
 
+/// ngspice writes every plot of a deck into one raw file, back to back.
+pub const concatenates = true;
+
 /// What follows the header: `Binary:` samples or `Values:` text.
 pub const Body = enum { binary, ascii };
 
@@ -23,14 +29,31 @@ pub const Body = enum { binary, ascii };
 /// Asserts one sample row per point; a plot of no variables has none.
 pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
     assert(plot.result.data.len == plot.result.npoints * plot.stride());
-    try writeHeader(w, plot, .binary);
-    try w.writeAll(std.mem.sliceAsBytes(plot.result.data));
+    try writeHeader(w, plot);
+    try writeRows(w, plot, 0, plot.result.data);
+}
+
+/// Writes the header through `Binary:`: what `encode` writes before the
+/// samples. Reads no samples, so a streamed plot's empty data is fine.
+pub fn writeHeader(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
+    return writeRawHeader(w, plot, .binary);
+}
+
+/// Writes the points in `rows` as native-endian f64s: what `encode` writes
+/// after the header. `first`, the index of the first point, is not written:
+/// binary rows carry none. Asserts that `rows` holds whole points of `plot`
+/// and that they lie inside it.
+pub fn writeRows(w: *Io.Writer, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void {
+    const stride = @max(plot.stride(), 1);
+    assert(rows.len % stride == 0);
+    assert(first + rows.len / stride <= plot.result.npoints);
+    try w.writeAll(std.mem.sliceAsBytes(rows));
 }
 
 /// Writes the raw header up to and including `Binary:` or `Values:`. The
 /// date is fixed so output is reproducible. Reads no samples, so a streamed
 /// plot's empty data is fine.
-pub fn writeHeader(w: *Io.Writer, plot: Plot, body: Body) Io.Writer.Error!void {
+pub fn writeRawHeader(w: *Io.Writer, plot: Plot, body: Body) Io.Writer.Error!void {
     try writeHeaderHead(w, plot);
     try w.print("{d}", .{plot.result.npoints});
     try writeHeaderTail(w, plot, body);

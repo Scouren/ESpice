@@ -205,7 +205,7 @@ pub const Session = struct {
     /// whole plot then. The stream is valid until `endSide`, `dropSide` or
     /// `deinit`. Invalidates nothing; `sides` may reallocate.
     pub fn beginSide(self: *Session, io: Io) Error!?*Stream {
-        if (!sideFormat(self.selection.format) or self.state == .failed) return null;
+        if (!files.hasRows(self.selection.format) or self.state == .failed) return null;
         if (self.selection.path) |path| if (files.isDevice(io, path)) return null;
         try self.sides.ensureUnusedCapacity(self.gpa, 1);
         const s = try self.gpa.create(Stream);
@@ -404,22 +404,19 @@ pub const Session = struct {
     }
 
     /// Writes `plot`'s header then side `s`'s rows to `w` in the
-    /// selection's format. Asserts a side format and a side with a file.
+    /// selection's format. Asserts a row format (`files.hasRows`) and a
+    /// side with a file.
     fn copySide(self: *Session, io: Io, w: *Io.Writer, s: *Stream, plot: Plot) Error!void {
         const format = self.selection.format;
-        assert(sideFormat(format));
+        assert(files.hasRows(format));
+        assert(s.file != null);
         var rbuf: [buffer_len]u8 = undefined;
         var reader = s.file.?.reader(io, &rbuf);
-        switch (format) {
-            .binary => {
-                try rawfile.writeHeader(w, plot, .binary);
-                _ = try reader.interface.streamRemaining(w);
-                return;
-            },
-            .ascii => try rawfile.writeHeader(w, plot, .ascii),
-            .csv => try @import("csv.zig").writeHeader(w, plot),
-            .print => try @import("spice_print.zig").writeHeader(w, plot),
-            .touchstone, .psf, .fsdb, .sst2, .citi => unreachable, // `beginSide` opens only `sideFormat`s
+        try files.writeHeader(w, format, plot);
+        // Binary rows are the side file's bytes as they are.
+        if (format == .binary) {
+            _ = try reader.interface.streamRemaining(w);
+            return;
         }
         // Whole rows at a time, about 64 KiB of them.
         const stride = plot.stride();
@@ -431,21 +428,8 @@ pub const Session = struct {
             const k = @min(per, plot.result.npoints - pt);
             const chunk = rows[0 .. k * stride];
             try reader.interface.readSliceAll(std.mem.sliceAsBytes(chunk));
-            switch (format) {
-                .ascii => try @import("ascii_raw.zig").writeRows(w, plot.result.is_complex, stride, pt, chunk),
-                .csv => try @import("csv.zig").writeRows(w, stride, chunk),
-                .print => try @import("spice_print.zig").writeRows(w, stride, pt, chunk),
-                .binary, .touchstone, .psf, .fsdb, .sst2, .citi => unreachable, // binary returned above
-            }
+            try files.writeRows(w, format, plot, pt, chunk);
         }
-    }
-
-    /// The formats a side stream writes: a header, then rows.
-    fn sideFormat(format: Format) bool {
-        return switch (format) {
-            .binary, .ascii, .csv, .print => true,
-            .touchstone, .psf, .fsdb, .sst2, .citi => false,
-        };
     }
 };
 

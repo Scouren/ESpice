@@ -4,21 +4,25 @@
 //! Cites: RFC 4180 §2 (fields, quoting).
 //!
 //! Contents:
+//! - `pub const concatenates = false`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 //! - `pub fn writeHeader(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
-//! - `pub fn writeRows(w: *Io.Writer, stride: usize, rows: []const f64) Io.Writer.Error!void`
+//! - `pub fn writeRows(w: *Io.Writer, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void`
 
 const std = @import("std");
 const Io = std.Io;
 const assert = std.debug.assert;
 const Plot = @import("plot.zig").Plot;
 
+/// One table per file: a second header row would read as data.
+pub const concatenates = false;
+
 /// Writes `plot`, which must have passed `plot.validatePlot(.csv, ...)`.
 /// Asserts that it has variables and one sample row per point.
 pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
     assert(plot.result.data.len == plot.result.npoints * plot.stride());
     try writeHeader(w, plot);
-    try writeRows(w, plot.stride(), plot.result.data);
+    try writeRows(w, plot, 0, plot.result.data);
 }
 
 /// Writes the header row: what `encode` writes before the points. Asserts
@@ -36,11 +40,14 @@ pub fn writeHeader(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
     try w.writeByte('\n');
 }
 
-/// Writes one line per point of `rows` (`stride` f64s each): what `encode`
-/// writes after the header. Asserts that `rows` holds whole points.
-pub fn writeRows(w: *Io.Writer, stride: usize, rows: []const f64) Io.Writer.Error!void {
+/// Writes one line per point of `rows`: what `encode` writes after the
+/// header. `first`, the index of the first point, is not written: a CSV row
+/// carries none. Asserts that `rows` holds whole points of `plot`.
+pub fn writeRows(w: *Io.Writer, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void {
+    const stride = plot.stride();
     assert(stride > 0);
     assert(rows.len % stride == 0);
+    assert(first + rows.len / stride <= plot.result.npoints);
     for (0..rows.len / stride) |k| {
         for (rows[k * stride ..][0..stride], 0..) |x, i| {
             if (i > 0) try w.writeByte(',');

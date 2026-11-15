@@ -4,8 +4,10 @@
 //! Cites: ngspice 44 manual §17.5 (raw file format, `Values:`).
 //!
 //! Contents:
+//! - `pub const concatenates = true`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
-//! - `pub fn writeRows(w: *Io.Writer, complex: bool, stride: usize, first: usize, rows: []const f64) Io.Writer.Error!void`
+//! - `pub fn writeHeader(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
+//! - `pub fn writeRows(w: *Io.Writer, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void`
 
 const std = @import("std");
 const Io = std.Io;
@@ -13,20 +15,33 @@ const assert = std.debug.assert;
 const rawfile = @import("rawfile.zig");
 const Plot = @import("plot.zig").Plot;
 
+/// ngspice writes every plot of a deck into one raw file, back to back.
+pub const concatenates = true;
+
 /// Writes `plot`, which must have passed `plot.validatePlot(.ascii, ...)`.
 /// Asserts that it has variables and one sample row per point.
 pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
     assert(plot.result.varnames.len > 0);
     assert(plot.result.data.len == plot.result.npoints * plot.stride());
-    try rawfile.writeHeader(w, plot, .ascii);
-    try writeRows(w, plot.result.is_complex, plot.stride(), 0, plot.result.data);
+    try writeHeader(w, plot);
+    try writeRows(w, plot, 0, plot.result.data);
 }
 
-/// Writes the value lines of the points in `rows` (`stride` f64s each, a
-/// (real, imaginary) pair per variable when `complex`), the first numbered
-/// `first`: what `encode` writes after the header. Asserts that `rows` holds
-/// whole points and a complex stride is even.
-pub fn writeRows(w: *Io.Writer, complex: bool, stride: usize, first: usize, rows: []const f64) Io.Writer.Error!void {
+/// Writes the raw header through `Values:`: what `encode` writes before the
+/// points. Reads no samples. Asserts that `plot` has variables.
+pub fn writeHeader(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
+    assert(plot.result.varnames.len > 0);
+    assert(plot.stride() >= plot.result.varnames.len);
+    return rawfile.writeRawHeader(w, plot, .ascii);
+}
+
+/// Writes the value lines of the points in `rows` (a (real, imaginary) pair
+/// per variable when `plot` is complex), the first numbered `first`: what
+/// `encode` writes after the header. Asserts that `rows` holds whole points
+/// of `plot`.
+pub fn writeRows(w: *Io.Writer, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void {
+    const stride = plot.stride();
+    const complex = plot.result.is_complex;
     assert(stride > 0);
     assert(rows.len % stride == 0);
     if (complex) assert(stride % 2 == 0);

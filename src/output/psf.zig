@@ -10,12 +10,16 @@
 //! decimal point or a signed exponent.
 //!
 //! Contents:
+//! - `pub const concatenates = false`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 
 const std = @import("std");
 const Io = std.Io;
 const assert = std.debug.assert;
 const Plot = @import("plot.zig").Plot;
+
+/// One dataset per file.
+pub const concatenates = false;
 
 /// Writes `plot`, which must have passed `plot.validatePlot(.psf, ...)`.
 /// Asserts that it has variables and one sample row per point.

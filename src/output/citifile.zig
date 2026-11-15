@@ -6,6 +6,7 @@
 //! DATA, VAR_LIST_BEGIN, BEGIN/END), in the layout scikit-rf 1.9 reads.
 //!
 //! Contents:
+//! - `pub const concatenates = false`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 
 const std = @import("std");
@@ -13,6 +14,9 @@ const Io = std.Io;
 const assert = std.debug.assert;
 const plots = @import("plot.zig");
 const Plot = plots.Plot;
+
+/// One dataset per file.
+pub const concatenates = false;
 
 /// Writes `plot`, which must have passed `plot.validatePlot(.citi, ...)`.
 /// Asserts that it is complex with one sample row per point.

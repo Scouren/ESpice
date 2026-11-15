@@ -10,6 +10,7 @@
 //! Touchstone 1.1 (2003), "Data Lines" and "3-port and 4-port networks".
 //!
 //! Contents:
+//! - `pub const concatenates = false`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 
 const std = @import("std");
@@ -17,6 +18,9 @@ const Io = std.Io;
 const assert = std.debug.assert;
 const plots = @import("plot.zig");
 const Plot = plots.Plot;
+
+/// One dataset per file.
+pub const concatenates = false;
 
 /// Pairs of network data one data line may hold (Touchstone 1.1, "Data
 /// Lines", rule 1).
