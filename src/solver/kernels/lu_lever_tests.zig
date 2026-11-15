@@ -17,12 +17,15 @@ const SparseLu = @import("../sparse_lu.zig").SparseLu;
 const order = @import("../order.zig");
 const lu_runs = @import("../lu_runs.zig");
 
-const Case = struct {
+/// One test pattern: its CSC columns and rows and a column order. Shared
+/// with `tests.zig`'s `LuKernelTests`.
+pub const Case = struct {
     n: u32,
     col_ptr: []const u32,
     row_idx: []const u32,
     q: []const u32,
-    fn deinit(c: *Case, gpa: std.mem.Allocator) void {
+    /// Frees the three slices; only for a case `circuit` or `dense` built.
+    pub fn deinit(c: *Case, gpa: std.mem.Allocator) void {
         gpa.free(c.col_ptr);
         gpa.free(c.row_idx);
         gpa.free(c.q);
@@ -41,10 +44,11 @@ const Runner = enum { one, threads, in_val, blocks, blocks_small_cap };
 
 // ---- private ----
 
-// tests.zig's `LuKernelTests.circuit`, copied (it is private there): random
-// couplings in clusters of 6, a rail coupled to most unknowns (a wide U
-// column), a branch row with a zero diagonal, a void unknown; AMD order.
-fn circuit(gpa: std.mem.Allocator, n: u32, seed: u64) !Case {
+/// A circuit-like pattern of order `n` from `seed`: random couplings in
+/// clusters of 6, a rail coupled to most unknowns (a wide U column), a
+/// branch row with a zero diagonal, a void unknown; AMD order. Caller owns
+/// the result; free it with `Case.deinit`.
+pub fn circuit(gpa: std.mem.Allocator, n: u32, seed: u64) !Case {
     var rng = std.Random.DefaultPrng.init(seed);
     const r = rng.random();
     const v = n - 1;
@@ -105,9 +109,9 @@ fn dense(gpa: std.mem.Allocator, m: u32) !Case {
     return .{ .n = m, .col_ptr = col_ptr, .row_idx = row_idx, .q = q };
 }
 
-// `circuit`'s values (tests.zig's `values`); a dense case gets a dominant
-// diagonal.
-fn values(c: Case, is_dense: bool, r: std.Random, vals: []f64) void {
+/// Fills `vals` for a `circuit` case, or for a `dense` one (`is_dense`)
+/// with a dominant diagonal.
+pub fn values(c: Case, is_dense: bool, r: std.Random, vals: []f64) void {
     const v = c.n - 1;
     const br = 5;
     for (0..c.n) |j| for (c.col_ptr[j]..c.col_ptr[j + 1]) |p| {
@@ -118,10 +122,10 @@ fn values(c: Case, is_dense: bool, r: std.Random, vals: []f64) void {
     };
 }
 
-// tests.zig's `growBelowPivot`: scales by 1e20 the A entries below the
-// pivot of the first step from `from` on that has one, so that step fails
-// the growth limit.
-fn growBelowPivot(c: Case, lu: *const SparseLu, vals: []f64, from: u32) void {
+/// Scales by 1e20 the A entries below the pivot of the first step from
+/// `from` on that has one, so that step fails the growth limit. Asserts
+/// that such a step exists.
+pub fn growBelowPivot(c: Case, lu: *const SparseLu, vals: []f64, from: u32) void {
     var k = from;
     while (k < c.n) : (k += 1) {
         var hit = false;

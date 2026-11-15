@@ -3453,91 +3453,18 @@ const LuKernelTests = struct {
     const K = @import("kernels/lu.zig");
     const order = @import("order.zig");
 
-    const Case = struct {
-        n: u32,
-        col_ptr: []u32,
-        row_idx: []u32,
-        q: []u32,
-        fn deinit(c: *Case, gpa: std.mem.Allocator) void {
-            gpa.free(c.col_ptr);
-            gpa.free(c.row_idx);
-            gpa.free(c.q);
-        }
-    };
+    const fx = @import("kernels/lu_lever_tests.zig");
+    const Case = fx.Case;
+    const circuit = fx.circuit;
 
-    /// Circuit-like pattern: random local couplings, a rail node coupled
-    /// to most unknowns (a wide U column once AMD defers it), a branch row
-    /// with a zero diagonal, and a void unknown.
-    fn circuit(gpa: std.mem.Allocator, n: u32, seed: u64) !Case {
-        var rng = std.Random.DefaultPrng.init(seed);
-        const r = rng.random();
-        const v = n - 1;
-        const rail = n - 2;
-        const br = 5;
-        const dense = try gpa.alloc(bool, n * n);
-        defer gpa.free(dense);
-        @memset(dense, false);
-        for (0..n - 1) |j| {
-            dense[j * n + j] = true; // br's diagonal is a structural zero
-            // Couplings stay inside clusters of 6, so the rail's U column
-            // is wide and shallow, the shape the gather form is for.
-            for (0..2) |_| {
-                const i = @min(@as(u32, @intCast(j / 6 * 6)) + r.uintLessThan(u32, 6), n - 3);
-                dense[i * n + j] = true;
-                dense[j * n + i] = true;
-            }
-            if (j % 3 != 0) {
-                dense[rail * n + j] = true;
-                dense[j * n + rail] = true;
-            }
-        }
-        dense[v * n + v] = true;
-        dense[3 * n + v] = true;
-        dense[v * n + 3] = true;
-        dense[br * n + 2] = true;
-        dense[2 * n + br] = true;
-        var rows: std.ArrayList(u32) = .empty;
-        errdefer rows.deinit(gpa);
-        const col_ptr = try gpa.alloc(u32, n + 1);
-        errdefer gpa.free(col_ptr);
-        col_ptr[0] = 0;
-        for (0..n) |j| {
-            for (0..n) |i| if (dense[i * n + j]) try rows.append(gpa, @intCast(i));
-            col_ptr[j + 1] = @intCast(rows.items.len);
-        }
-        const q = try gpa.alloc(u32, n);
-        errdefer gpa.free(q);
-        const ws_buf = try gpa.alloc(u32, order.wsSize(n, col_ptr[n]));
-        defer gpa.free(ws_buf);
-        var ws = order.Ws.init(ws_buf);
-        const row_idx = try rows.toOwnedSlice(gpa);
-        errdefer gpa.free(row_idx);
-        try order.order(n, col_ptr, row_idx, q, &ws);
-        return .{ .n = n, .col_ptr = col_ptr, .row_idx = row_idx, .q = q };
-    }
-
+    /// `fx.values` for a circuit case.
     fn values(c: Case, r: std.Random, vals: []f64) void {
-        const v = c.n - 1;
-        const br = 5;
-        for (0..c.n) |j| for (c.col_ptr[j]..c.col_ptr[j + 1]) |p| {
-            const i = c.row_idx[p];
-            vals[p] = if (i == v or j == v) 0 else if (i == br or j == br) (if (i < j) 1 else if (i > j) -1 else 0) else if (i == j) 4 + r.float(f64) else r.float(f64) - 0.5;
-        };
+        fx.values(c, false, r, vals);
     }
 
-    /// Multiplies by 1e20 every A entry below its pivot (in `lu`'s order) in
-    /// the first step from 40 on that has one, so that step's refactor fails
-    /// the growth limit.
+    /// `fx.growBelowPivot` from step 40 on.
     fn growBelowPivot(c: Case, lu: *const SparseLu, vals: []f64) void {
-        var k: u32 = 40;
-        while (true) : (k += 1) {
-            var hit = false;
-            for (c.col_ptr[c.q[k]]..c.col_ptr[c.q[k] + 1]) |p| if (lu.prow[p] > k) {
-                vals[p] *= 1e20;
-                hit = true;
-            };
-            if (hit) break;
-        }
+        fx.growBelowPivot(c, lu, vals, 40);
     }
 
     /// Refactors `vals` with the oracle and with the kernels (1 and 4
