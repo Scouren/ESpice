@@ -16,8 +16,8 @@
 //! - `pub const Bounds`, `pub const Mode`, `pub const Stat`, `pub const Integral`
 //! - `pub fn line(x0: f64, y0: f64, x1: f64, y1: f64, at: f64) f64`
 //! - `pub fn almostEqualUlps(a: f64, b: f64) bool`
-//! - `pub const Cross` (`init`, `feed`, `finish`), `pub const At` (`feed`),
-//!   `pub const Extremum` (`Op`, `feed`, `stat`), `pub const Integ` (`feed`, `panel`, `result`)
+//! - `pub const Cross` (`init`, `feed`, `finish`), `pub const At` (`feed`, `result`),
+//!   `pub const Extremum` (`Op`, `feed`, `result`), `pub const Integ` (`feed`, `panel`, `result`)
 //! - `pub const Find` (`State`, `push`), `pub const Dev` (`Kind`, `feed`)
 //! - `pub const Program` (`max`, `Op`, `Code`, `eval`, `eql`)
 //! - `pub const DevColumns` (`none`, `read`, `eql`)
@@ -183,6 +183,11 @@ pub const At = extern struct {
         s.pv = v;
         return false;
     }
+
+    /// The value at `at`; NaN while no segment has held it.
+    pub fn result(s: At) f64 {
+        return s.value;
+    }
 };
 
 /// `Wave.extremum`.
@@ -238,7 +243,7 @@ pub const Extremum = extern struct {
     }
 
     /// The value so far. An average of no samples is 0; of one, 0/0.
-    pub fn stat(s: Extremum) Stat {
+    pub fn result(s: Extremum) Stat {
         return if (s.op == .avg) .{ .value = s.m / (if (s.first) s.span else 1), .at = s.xv } else .{ .value = s.m, .at = s.m_at };
     }
 };

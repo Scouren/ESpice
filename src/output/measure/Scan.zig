@@ -89,19 +89,15 @@ pub fn found(s: *Scan) core.Measured.Found {
             _ = c.finish(&s.time);
             break :blk .{ s.time[0], 0, 0 };
         },
-        .at => |a| .{ a.value, 0, 0 },
+        .at => |a| .{ a.result(), 0, 0 },
         .extremum => |e| blk: {
-            const r = e.stat();
+            const r = e.result();
             break :blk .{ r.value, r.at, 0 };
         },
-        .integ => |*g| blk: {
-            const r = g.result();
+        inline .integ, .em_avg => |*p| blk: {
+            const r = p.result();
             break :blk .{ r.value, r.from, r.to };
         },
-        .em_avg => |e| blk: {
-            const r = e.result();
-            break :blk .{ r.value, r.from, r.to };
-        },
-        .rel_error => |r| .{ r.value(), 0, 0 },
+        .rel_error => |r| .{ r.result(), 0, 0 },
     } };
 }

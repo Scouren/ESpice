@@ -12,7 +12,7 @@
 //! - fields `result`, `analysis`, `values`, `done`, `json`
 //! - `pub const Done = struct` with `pub fn take(*Done) error{NoSuchVector}![3]f64`
 //! - `pub const Error = error{NoSuchVector}`
-//! - `pub const Jitter`, `pub const EmAvg` and `pub const RelError` (each `pub fn feed`, `result`/`value`)
+//! - `pub const Jitter`, `pub const EmAvg` and `pub const RelError` (each `pub fn feed`, `result`)
 //! - `pub fn bounds(c: Clause) scan.Bounds`, `pub fn modeOf(analysis: Kind) scan.Mode`
 //! - `pub fn len(Wave) usize`, `pub fn scale(Wave) Column`, `pub fn col(Wave, usize, Part) Column`,
 //!   `pub fn column(Wave, []const u8, u8) Error!Column`,
@@ -21,7 +21,8 @@
 //! - `pub fn valueAt(Wave, Clause, f64) Error!f64`, `pub fn slopeAt(Wave, Clause, f64) Error!f64`
 //! - `pub fn relError(Wave, Clause, core.MeasureFunc) Error!f64`
 //! - `pub fn extremum(Wave, Clause, scan.Extremum.Op) Error!scan.Stat`
-//! - `pub fn jitter(Wave, Clause) error{ NoSuchVector, OutOfInterval }!Jitter`
+//! - `pub fn jitter(Wave, Clause) Error!Jitter`
+//! - `pub fn fftFigure(Wave, Clause, core.MeasureFunc) Error!f64`
 //! - `pub fn emAvg(Wave, Clause) Error!scan.Integral`, `pub fn rmsInteg(Wave, Clause, bool) Error!scan.Integral`
 //! - `pub fn record(Wave, []const u8, f64, results_json.Extra) Writer.Error!void`
 //! - `pub fn positiveArea(v0: f64, v1: f64, dx: f64) f64`
@@ -38,6 +39,7 @@ const Clause = core.MeasureClause;
 const Kind = core.query.Kind;
 const results_json = @import("json.zig");
 const Writer = std.Io.Writer;
+const Scan = @import("Scan.zig");
 const Wave = @import("Wave.zig");
 
 result: core.Result,
@@ -70,7 +72,8 @@ pub const Done = struct {
 pub const Error = error{NoSuchVector};
 
 /// `jitter`'s figures: the RMS and peak-to-peak time interval error, the
-/// recovered period and the events read.
+/// recovered period and the events read. Below three events there is no
+/// period to recover and the three figures are NaN.
 pub const Jitter = struct { rms: f64, pp: f64, period: f64, edges: u32 };
 
 /// `emAvg`'s pass.
@@ -131,7 +134,7 @@ pub const RelError = struct {
     }
 
     /// Returns the figure over the points read; NaN when none was.
-    pub fn value(s: RelError) f64 {
+    pub fn result(s: RelError) f64 {
         if (s.count == 0) return nan;
         return if (s.func == .err2) s.sum / s.count else @sqrt(s.sum / s.count);
     }
@@ -197,10 +200,7 @@ pub fn waveform(w: Wave, name: []const u8, ops: []const core.MeasureOp, vectype:
 /// Returns the scale value of the event `c` names; NaN when it never
 /// happens (ngspice com_measure_when).
 pub fn when(w: Wave, c: Clause) Error!f64 {
-    if (w.done) |d| return (try d.take())[0];
-    var t: [1]f64 = .{nan};
-    _ = try w.crossings(c, &t);
-    return t[0];
+    return (try w.pass(c, .{ .cross = .init(bounds(c), modeOf(w.analysis)) }, .waveform))[0];
 }
 
 /// Writes the events `c` names into `times`, in one scan: `times[k]` is
@@ -239,41 +239,29 @@ pub fn slopeAt(w: Wave, c: Clause, at: f64) Error!f64 {
 /// ERR3 takes e = +-log|M/C| / log(M), signed as M/C, reduced as ERR1.
 /// Points with |M| outside [ymin, ymax] are skipped; NaN when none is left.
 pub fn relError(w: Wave, c: Clause, func: core.MeasureFunc) Error!f64 {
-    if (w.done) |d| return (try d.take())[0];
-    const x = w.scale();
-    const mv = try w.waveform(c.vec, c.ops, c.vectype);
-    const cv = try w.column(c.vec2, c.vectype);
-    var s: RelError = .{ .c = c, .dc = w.analysis == .dc, .func = func };
-    for (0..w.len()) |i| if (s.feed(x.get(i), mv.get(i), cv.get(i))) break;
-    return s.value();
+    return (try w.pass(c, .{ .rel_error = .{ .c = c, .dc = w.analysis == .dc, .func = func } }, .column))[0];
 }
 
 /// Returns MIN/MAX (value, where) or AVG (trapezoidal mean, last scale
 /// read) over the window, without interpolating its ends (ngspice
 /// measure_minMaxAvg).
 pub fn extremum(w: Wave, c: Clause, op: scan.Extremum.Op) Error!scan.Stat {
-    if (w.done) |d| {
-        const v = try d.take();
-        return .{ .value = v[0], .at = v[1] };
-    }
-    const x = w.scale();
-    const y = try w.waveform(c.vec, c.ops, c.vectype);
-    var s: scan.Extremum = .{ .c = bounds(c), .dc = w.analysis == .dc, .op = op };
-    for (0..w.len()) |i| if (s.feed(x.get(i), y.get(i))) break;
-    return s.stat();
+    const v = try w.pass(c, .{ .extremum = .{ .c = bounds(c), .dc = w.analysis == .dc, .op = op } }, .none);
+    return .{ .value = v[0], .at = v[1] };
 }
 
 /// Returns the time interval error of the repeating event `c` names
 /// (rising edges unless it counts falls or crossings) after `c.td`: each
 /// event time minus the least-squares line through event time against
-/// index, the ideal clock the edges recover. `OutOfInterval` below three
-/// events. Reads the first `jitter_events_max` events.
-pub fn jitter(w: Wave, c: Clause) error{ NoSuchVector, OutOfInterval }!Jitter {
+/// index, the ideal clock the edges recover. Below three events the
+/// figures are NaN and `edges` says how many there were. Reads the first
+/// `jitter_events_max` events.
+pub fn jitter(w: Wave, c: Clause) Error!Jitter {
     var times: [jitter_events_max]f64 = undefined;
     var e = c;
     if (c.fall > 0) e.fall = 1 else if (c.cross > 0) e.cross = 1 else e.rise = 1;
     const n = try w.crossings(e, &times);
-    if (n < 3) return error.OutOfInterval;
+    if (n < 3) return .{ .rms = nan, .pp = nan, .period = nan, .edges = @intCast(n) };
     const count: f64 = @floatFromInt(n);
     var sx: f64 = 0;
     var st: f64 = 0;
@@ -309,15 +297,8 @@ pub fn jitter(w: Wave, c: Clause) error{ NoSuchVector, OutOfInterval }!Jitter {
 /// `c.val` (`.option em_recovery`) times min(I+, I-). The window ends are
 /// samples, as AVG's.
 pub fn emAvg(w: Wave, c: Clause) Error!scan.Integral {
-    if (w.done) |d| {
-        const v = try d.take();
-        return .{ .value = v[0], .from = v[1], .to = v[2] };
-    }
-    const x = w.scale();
-    const y = try w.waveform(c.vec, c.ops, c.vectype);
-    var s: EmAvg = .{ .c = c };
-    for (0..w.len()) |i| if (s.feed(x.get(i), y.get(i))) break;
-    return s.result();
+    const v = try w.pass(c, .{ .em_avg = .{ .c = c } }, .none);
+    return .{ .value = v[0], .from = v[1], .to = v[2] };
 }
 
 /// Returns the integral, or with `rms` the RMS, of the vector over [from,
@@ -325,15 +306,54 @@ pub fn emAvg(w: Wave, c: Clause) Error!scan.Integral {
 /// trapezoid panels as the sample spacing allows (ngspice
 /// measure_rms_integral).
 pub fn rmsInteg(w: Wave, c: Clause, rms: bool) Error!scan.Integral {
-    if (w.done) |d| {
-        const v = try d.take();
-        return .{ .value = v[0], .from = v[1], .to = v[2] };
+    const v = try w.pass(c, .{ .integ = .{ .c = bounds(c), .rms = rms } }, .none);
+    return .{ .value = v[0], .from = v[1], .to = v[2] };
+}
+
+/// Returns an FFT figure of merit of `c.vec`'s magnitude spectrum against
+/// the scale [SA Ch.15, CR .MEASURE FFT]. The fundamental is the largest
+/// non-DC bin; its harmonics are its bin multiples up to NBHARM (every one
+/// when 0) and MAXFREQ; BINSIZ bins either side of it count as signal. THD
+/// is the ratio sqrt(Σ harmonic²)/fundamental; SNR leaves the harmonics out
+/// of the noise, SNDR keeps them, both in dB over every other non-DC bin;
+/// ENOB is (SNDR − 1.76)/6.02; SFDR is the fundamental over the largest
+/// other bin in [MINFREQ, MAXFREQ], in dB. NaN for a spectrum with no
+/// non-DC bin. Asserts that `func` is one of the five FFT figures.
+pub fn fftFigure(w: Wave, c: Clause, func: core.MeasureFunc) Error!f64 {
+    const mag = try w.column(c.vec, 'm');
+    const freq = w.scale();
+    const n = w.len();
+    if (n < 2) return nan;
+    assert(n <= w.result.npoints);
+    var k0: usize = 0;
+    for (1..n) |k| if (k0 == 0 or mag.get(k) > mag.get(k0)) {
+        k0 = k;
+    };
+    if (k0 == 0) return nan;
+    assert(k0 < n);
+    const fund = mag.get(k0);
+    var harmonics: f64 = 0;
+    var noise: f64 = 0;
+    var spur: f64 = 0;
+    for (1..n) |k| {
+        const d = if (k > k0) k - k0 else k0 - k;
+        if (d <= c.binsiz) continue;
+        const v = mag.get(k);
+        const f = freq.get(k);
+        const h = k / k0;
+        const harmonic = k % k0 == 0 and (c.nbharm == 0 or h <= c.nbharm) and f <= c.to;
+        if (harmonic) harmonics += v * v else noise += v * v;
+        if (f >= c.from and f <= c.to) spur = @max(spur, v);
     }
-    const x = w.scale();
-    const y = try w.waveform(c.vec, c.ops, c.vectype);
-    var s: scan.Integ = .{ .c = bounds(c), .rms = rms };
-    for (0..w.len()) |i| if (s.feed(x.get(i), y.get(i))) break;
-    return s.result();
+    const sndr = 10 * std.math.log10(fund * fund / (harmonics + noise));
+    return switch (func) {
+        .thd => @sqrt(harmonics) / fund,
+        .snr => 10 * std.math.log10(fund * fund / noise),
+        .sndr => sndr,
+        .enob => (sndr - 1.76) / 6.02,
+        .sfdr => 20 * std.math.log10(fund / spur),
+        else => unreachable, // else: `fftFigure` is called with the five FFT functions only
+    };
 }
 
 /// Writes card `name`'s line to `json` too, when set.
@@ -352,13 +372,32 @@ pub fn positiveArea(v0: f64, v1: f64, dx: f64) f64 {
 
 // ---- private ----
 
-fn segment(w: Wave, c: Clause, pass: scan.At) Error!f64 {
+/// What pass `kind` finds over clause `c`, packed as `core.Measured.Found`
+/// packs it: what the card's run already found (`done`), else the pass fed
+/// every sample in order, as a `Stream` feeds it row by row, so both give
+/// the same bits. Asserts a pass other than AT, which `segment` runs: a DC
+/// sweep may fall, and a `Scan` stops an AT pass at the first sample past it.
+fn pass(w: Wave, c: Clause, kind: Scan.Pass, second: Scan.Second) Error![3]f64 {
+    assert(kind != .at);
+    if (w.done) |d| return d.take();
+    var sc: Scan = .init(w, c, kind, second);
+    if (sc.missing) return error.NoSuchVector;
+    assert(!sc.over);
+    const x = w.scale();
+    for (0..w.len()) |i| {
+        if (sc.over) break;
+        sc.feedValues(x.get(i), sc.y.get(i), if (sc.y2) |y2| y2.get(i) else nan);
+    }
+    return sc.found().v;
+}
+
+fn segment(w: Wave, c: Clause, at: scan.At) Error!f64 {
     if (w.done) |d| return (try d.take())[0];
     const x = w.scale();
     const y = try w.waveform(c.vec, c.ops, c.vectype);
-    var s = pass;
+    var s = at;
     for (0..w.len()) |i| if (s.feed(x.get(i), y.get(i))) break;
-    return s.value;
+    return s.result();
 }
 
 test "one crossings scan finds what when finds for each raised count" {
@@ -409,4 +448,22 @@ test "jitter: an ideal clock has none, an alternating one its residual" {
         try std.testing.expectApproxEqAbs(case[2], j.rms, 1e-12);
         try std.testing.expectApproxEqAbs(case[3], j.pp, 1e-12);
     }
+}
+
+test "fftFigure reads its own columns; jitter below three events has no figure" {
+    // Oracle, by hand: DC 5 (ignored), the fundamental 1 at bin 2, harmonics
+    // 0.1 at bins 4 and 6, noise 0.01 in every odd bin, so
+    // THD = sqrt(0.1^2 + 0.1^2) / 1 = sqrt(0.02).
+    const spectrum: core.Result = .{ .plotname = "fft", .varnames = &.{ "frequency", "v(o)" }, .is_complex = false, .npoints = 8, .data = &.{ 0, 5, 1, 0.01, 2, 1, 3, 0.01, 4, 0.1, 5, 0.01, 6, 0.1, 7, 0.01 } };
+    const f: Wave = .{ .result = spectrum, .analysis = .fft };
+    try std.testing.expectApproxEqRel(@sqrt(0.02), try f.fftFigure(.{ .vec = "v(o)", .to = 100 }, .thd), 1e-12);
+    try std.testing.expectError(error.NoSuchVector, f.fftFigure(.{ .vec = "v(z)", .to = 100 }, .thd));
+    // Oracle, by hand: two rising edges through 0.5 (at 0.55 and 2.55), one
+    // short of the three a period needs: no figure, and the count says why.
+    var data: [2 + 2 * 4 * 2]f64 = @splat(0);
+    for ([_]f64{ 0.55, 2.55 }, 0..) |e, k| data[2 + 8 * k ..][0..8].* = .{ e - 0.05, 0, e + 0.05, 1, e + 0.95, 1, e + 1.05, 0 };
+    const clock: core.Result = .{ .plotname = "t", .varnames = &.{ "time", "v(c)" }, .is_complex = false, .npoints = 9, .data = &data };
+    const j = try (Wave{ .result = clock, .analysis = .tran }).jitter(.{ .vec = "v(c)", .val = 0.5 });
+    try std.testing.expectEqual(2, j.edges);
+    try std.testing.expect(std.math.isNan(j.rms) and std.math.isNan(j.pp) and std.math.isNan(j.period));
 }

@@ -104,6 +104,8 @@ pub fn evaluate(out: *Writer, m: core.Measure, w: Wave) Error!f64 {
         },
         .jitter => {
             const j = try w.jitter(a);
+            // Fewer than three events recover no period.
+            if (j.edges < 3) return error.OutOfInterval;
             try out.print("{s:<20}=  {f} pp=  {f} period=  {f} edges=  {d}\n", .{ m.name, sci(j.rms, 6), sci(j.pp, 6), sci(j.period, 6), j.edges });
             try w.record(m.name, j.rms, .{});
             return j.rms;
@@ -153,7 +155,7 @@ pub fn evaluate(out: *Writer, m: core.Measure, w: Wave) Error!f64 {
             return v;
         },
         .thd, .snr, .sndr, .enob, .sfdr => {
-            const v = try defined(fftFigure(try w.column(a.vec, 'm'), w.scale(), w.len(), a, m.func));
+            const v = try defined(try w.fftFigure(a, m.func));
             try out.print("{s:<20}=  {f}\n", .{ m.name, sci(v, 6) });
             try w.record(m.name, v, .{});
             return v;
@@ -333,47 +335,6 @@ fn nth(c: Clause, k: i32) ?Clause {
     var r = c;
     if (c.rise > 0) r.rise = c.rise + k else if (c.fall > 0) r.fall = c.fall + k else if (c.cross > 0) r.cross = c.cross + k else if (!lastEvent(c)) r.cross = 1 + k;
     return r;
-}
-
-/// An FFT figure of merit over the magnitude spectrum `mag` on `freq`
-/// [SA Ch.15, CR .MEASURE FFT]. The fundamental is the largest non-DC bin;
-/// its harmonics are its bin multiples up to NBHARM (every one when 0) and
-/// MAXFREQ; BINSIZ bins either side of it count as signal. THD is the ratio
-/// sqrt(Σ harmonic²)/fundamental; SNR leaves the harmonics out of the noise,
-/// SNDR keeps them, both in dB over every other non-DC bin; ENOB is
-/// (SNDR − 1.76)/6.02; SFDR is the fundamental over the largest other bin
-/// in [MINFREQ, MAXFREQ], in dB. NaN for a spectrum with no non-DC bin.
-fn fftFigure(mag: columns.Column, freq: columns.Column, n: usize, c: Clause, func: core.MeasureFunc) f64 {
-    if (n < 2) return nan;
-    var k0: usize = 0;
-    for (1..n) |k| if (k0 == 0 or mag.get(k) > mag.get(k0)) {
-        k0 = k;
-    };
-    if (k0 == 0) return nan;
-    assert(k0 < n);
-    const fund = mag.get(k0);
-    var harmonics: f64 = 0;
-    var noise: f64 = 0;
-    var spur: f64 = 0;
-    for (1..n) |k| {
-        const d = if (k > k0) k - k0 else k0 - k;
-        if (d <= c.binsiz) continue;
-        const v = mag.get(k);
-        const f = freq.get(k);
-        const h = k / k0;
-        const harmonic = k % k0 == 0 and (c.nbharm == 0 or h <= c.nbharm) and f <= c.to;
-        if (harmonic) harmonics += v * v else noise += v * v;
-        if (f >= c.from and f <= c.to) spur = @max(spur, v);
-    }
-    const sndr = 10 * std.math.log10(fund * fund / (harmonics + noise));
-    return switch (func) {
-        .thd => @sqrt(harmonics) / fund,
-        .snr => 10 * std.math.log10(fund * fund / noise),
-        .sndr => sndr,
-        .enob => (sndr - 1.76) / 6.02,
-        .sfdr => 20 * std.math.log10(fund / spur),
-        else => unreachable, // else: `fftFigure` is called with the five FFT functions only
-    };
 }
 
 test "AT= naming an earlier result reads that result, _CONT too" {
