@@ -90,8 +90,10 @@ comptime {
 /// result there, in the same order, and a failed card a `null` one with
 /// its error.
 pub fn print(out: *Writer, err: *Writer, measures: []const core.Measure, analysis: Kind, result: core.Result, point: ?Point, json: ?Json) Writer.Error!void {
-    // As ngspice's measure.c, PARAM cards read every other card's result,
-    // so those are evaluated first; each card still prints in deck order.
+    // As ngspice's measure.c, PARAM cards read every other card's result:
+    // the first pass evaluates every card in deck order, so a clause may
+    // read an earlier PARAM card, and the second evaluates the PARAM cards
+    // again; each card still prints in deck order.
     var values: [cards_max]f64 = @splat(nan);
     var done: Wave.Done = undefined;
     // The first pass keeps each card's printed text (and error), so the
@@ -106,8 +108,15 @@ pub fn print(out: *Writer, err: *Writer, measures: []const core.Measure, analysi
     var kept: [cards_max]Kept = @splat(.fresh);
     var kept_len: [cards_max]u16 = @splat(0);
     var kept_json_len: [cards_max]u16 = @splat(0);
+    var discard_buf: [64]u8 = undefined;
+    var discard = quiet(&discard_buf);
     for (measures, 0..) |m, i| {
-        if (!card.targets(m, analysis, result) or m.func == .param or i >= values.len) continue;
+        if (!card.targets(m, analysis, result) or i >= values.len) continue;
+        if (m.func == .param) {
+            // Its value so far, for a later card's clause; the second pass prints it.
+            values[i] = card.evaluate(&discard.writer, m, card.cardWave(result, analysis, &values, i, &done)) catch nan;
+            continue;
+        }
         var w: Writer = .fixed(text[used..]);
         var jw: Writer = .fixed(json_text[json_used..]);
         var wave = card.cardWave(result, analysis, &values, i, &done);
@@ -115,8 +124,6 @@ pub fn print(out: *Writer, err: *Writer, measures: []const core.Measure, analysi
         const r = card.evaluate(&w, m, wave);
         if (r == error.WriteFailed) {
             // Out of buffer: the value as before, through a discarding writer.
-            var discard_buf: [64]u8 = undefined;
-            var discard = quiet(&discard_buf);
             values[i] = card.evaluate(&discard.writer, m, card.cardWave(result, analysis, &values, i, &done)) catch nan;
             continue;
         }
@@ -593,5 +600,36 @@ test "crossings, windows, NaN samples and a single point match ngspice 45" {
         const heading = "\n  Measurements for Transient Analysis\n\n";
         try std.testing.expectEqualStrings(heading, out.buffered()[0..heading.len]);
         try std.testing.expectEqualStrings(case[2], out.buffered()[heading.len..]);
+    }
+}
+
+test "a clause reads an earlier PARAM card, wherever its card sits in the listing" {
+    // Oracle: ngspice 45 prints `wd = 4.50000e+00` for `when v(a)=1 td=2.6`
+    // over these samples and `w0 = 1.50000e+00` without the delay (the
+    // goldens of "crossings, windows, NaN samples and a single point match
+    // ngspice 45"). Here TD names the PARAM card `td26` = mx * 1.3, and mx is
+    // 2 in the same golden, so the delay is the same 2.6. The card's place
+    // in the deck (third, or past the 256th, where `print` keeps no text)
+    // changes nothing: metamorphic.
+    const tri: core.Result = .{ .plotname = "t", .varnames = &.{ "time", "v(a)" }, .is_complex = false, .npoints = 9, .data = &.{ 0, 0, 1, 2, 2, 0, 3, 2, 4, 0, 5, 2, 6, 0, 7, 2, 8, 0 } };
+    const td26: []const core.MeasureOp = &.{.{ .measure = 1 }};
+    const wd: core.Measure = .{ .analysis = .tran, .name = "wd", .func = .when, .first = .{ .vec = "v(a)", .val = 1, .refs = &.{.{ .field = .td, .expr = td26 }} } };
+    var cards: [300]core.Measure = undefined;
+    cards[0] = .{ .analysis = .tran, .name = "mx", .func = .max, .first = .{ .vec = "v(a)", .from = 0.5, .to = 3.5 } };
+    cards[1] = .{ .analysis = .tran, .name = "td26", .func = .param, .first = .{}, .expr = &.{ .{ .measure = 0 }, .{ .num = 1.3 }, .mul } };
+    for ([_]usize{ 0, 290 }) |fillers| {
+        for (cards[2..][0..fillers]) |*c| c.* = .{ .analysis = .tran, .name = "f", .func = .max, .first = .{ .vec = "v(a)" } };
+        const n = 3 + fillers;
+        cards[n - 1] = wd;
+        var values: [300]f64 = undefined;
+        card.evaluateAll(cards[0..n], .tran, tri, values[0..n]);
+        try std.testing.expectEqual(4.5, values[n - 1]);
+        var out: Writer.Allocating = .init(std.testing.allocator);
+        defer out.deinit();
+        var err: Writer.Allocating = .init(std.testing.allocator);
+        defer err.deinit();
+        try print(&out.writer, &err.writer, cards[0..n], .tran, tri, null, null);
+        try std.testing.expect(std.mem.endsWith(u8, out.written(), "\nwd                  =   4.50000e+00\n"));
+        try std.testing.expectEqualStrings("", err.written());
     }
 }

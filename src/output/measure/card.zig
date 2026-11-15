@@ -168,10 +168,11 @@ pub fn evaluate(out: *Writer, m: core.Measure, w: Wave) Error!f64 {
 }
 
 /// Writes every card in `measures` that targets `analysis`, evaluated over
-/// `result`, into `out` (parallel to `measures`), PARAM cards last in deck
-/// order, as `print` does. A card that does not target the result, or
-/// whose event never happens, reads NaN. Asserts that
-/// `out.len == measures.len`.
+/// `result`, into `out` (parallel to `measures`): every card in deck order,
+/// so a clause may read an earlier PARAM card, then the PARAM cards once
+/// more, so one may read a card after it, as `print` does. A card that does
+/// not target the result, or whose event never happens, reads NaN. Asserts
+/// that `out.len == measures.len`.
 pub fn evaluateAll(measures: []const core.Measure, analysis: Kind, result: core.Result, out: []f64) void {
     evaluateOutcomes(measures, analysis, result, out, null);
 }
@@ -188,8 +189,8 @@ pub fn evaluateOutcomes(measures: []const core.Measure, analysis: Kind, result: 
     var discard_buf: [64]u8 = undefined;
     var discard = quiet(&discard_buf);
     var done: Wave.Done = undefined;
-    for ([_]bool{ false, true }) |param| for (measures, out, 0..) |m, *v, i| {
-        if (!targets(m, analysis, result) or (m.func == .param) != param) continue;
+    for ([_]bool{ false, true }) |again| for (measures, out, 0..) |m, *v, i| {
+        if (!targets(m, analysis, result) or (again and m.func != .param)) continue;
         v.* = evaluate(&discard.writer, m, cardWave(result, analysis, out, i, &done)) catch |e| blk: {
             if (e == error.NoSuchVector) if (missing) |ms| {
                 ms[i] = true;
