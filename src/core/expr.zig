@@ -1,9 +1,10 @@
 //! The one postfix expression tape and its one evaluator. In: a tape (`Op`
 //! rows over a constant pool) and an environment that answers its leaves
 //! and its distribution calls. Out: the tape's value, its stack depth, its
-//! subtrees and what it reads. A leaf, std only, no allocation: the frontend
-//! writes tapes, the elaborator rewrites them, the analysis and the output
-//! evaluate them.
+//! subtrees and what it reads. A leaf, std only: the frontend writes tapes,
+//! the elaborator rewrites them, the analysis and the output evaluate them.
+//! Nothing here allocates but `Tape`, the container a writer grows with the
+//! allocator it passes per call.
 //! Cites: docs/using/language.md "Expressions" (one meaning per operator
 //! and function); IEEE 754-2019 and C99 Annex F (`ieee` mode); ngspice
 //! measure.c:366-372, 459-466 (`strict` mode: a result that reads a failed
@@ -13,7 +14,9 @@
 //! - `pub const none: u32`
 //! - `pub const Code = enum(u8)`
 //! - `pub const Op = struct`
-//! - `pub const Shape = enum(u3)`, `pub const Site = enum(u2)`, `pub const Fact = struct`
+//! - `pub const Span = struct { start: u32, len: u32 }`
+//! - `pub const Tape = struct`: `deinit`, `append`, `num`, `slice`
+//! - `pub const Shape = enum(u3)`, `pub const Site = enum(u3)`, `pub const Fact = struct`
 //! - `pub const facts: std.EnumArray(Code, Fact)`
 //! - `pub fn fromName(text: []const u8) ?Code`
 //! - `pub fn pops(op: Op) u32`
@@ -27,6 +30,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
 
 /// An absent operand: the second net of a single-ended `v`.
 pub const none: u32 = std.math.maxInt(u32);
@@ -36,8 +40,8 @@ pub const none: u32 = std.math.maxInt(u32);
 pub const Code = enum(u8) {
     /// A constant: `a` is its row in the constant pool.
     num,
-    /// An identifier nobody has resolved yet: `a` is its `core.Name`.
-    name,
+    /// A parameter by name, not yet bound to a slot: `a` is its `core.Name`.
+    param,
     /// A parameter of the frame being evaluated: `a` is its slot.
     slot,
     /// A global parameter: `a` is its row.
@@ -56,6 +60,9 @@ pub const Code = enum(u8) {
     v,
     /// A branch current: `a` is the instance.
     i,
+    /// An operating-point variable of a device: `a` is the instance, `b`
+    /// the variable's `core.Name`.
+    op,
     /// The transient time.
     time,
     /// The circuit temperature in °C.
@@ -130,6 +137,24 @@ pub const Code = enum(u8) {
     unif,
     /// `limit(nom, abs)`.
     limit,
+    /// The unit step: 1 above zero, 0.5 at zero, 0 below.
+    u,
+    /// The ramp: x above zero, else 0.
+    uramp,
+    /// x held to 0 .. 1.
+    u2,
+    /// 1 when x is zero.
+    eq0,
+    /// 1 when x is not zero.
+    ne0,
+    /// 1 when x is above zero.
+    gt0,
+    /// 1 when x is below zero.
+    lt0,
+    /// 1 when x is zero or above.
+    ge0,
+    /// 1 when x is zero or below.
+    le0,
     /// `pwl(x, x1, y1, ...)`: `b` is the argument count, odd and at least 5.
     pwl,
     /// The smoothed table of a `table` form over x, the corner width, then
@@ -145,12 +170,62 @@ pub const Code = enum(u8) {
 /// code's doc comment says and are 0 where it names none.
 pub const Op = struct { code: Code, a: u32 = 0, b: u32 = 0 };
 
+/// Rows `start .. start + len` of a tape, or of any table.
+pub const Span = struct { start: u32 = 0, len: u32 = 0 };
+
+/// A tape being written: its rows and the constant pool they index. Start
+/// from `.{}`; free with `deinit`. Every expression of a file is a `Span`
+/// of `ops`.
+pub const Tape = struct {
+    ops: std.ArrayList(Op) = .empty,
+    consts: std.ArrayList(f64) = .empty,
+
+    /// Frees both columns; every slice of them dies.
+    pub fn deinit(t: *Tape, gpa: Allocator) void {
+        assert(t.ops.items.len <= none);
+        assert(t.consts.items.len <= none);
+        t.ops.deinit(gpa);
+        t.consts.deinit(gpa);
+        t.* = undefined;
+    }
+
+    /// Appends one row. Fails only with `OutOfMemory`, the tape unchanged.
+    /// Asserts a `num` row names a constant the pool holds.
+    pub fn append(t: *Tape, gpa: Allocator, op: Op) Allocator.Error!void {
+        assert(t.ops.items.len < none);
+        assert(op.code != .num or op.a < t.consts.items.len);
+        try t.ops.append(gpa, op);
+    }
+
+    /// Appends `value` to the constant pool and a `num` row that names it.
+    /// Fails only with `OutOfMemory`, the tape unchanged.
+    pub fn num(t: *Tape, gpa: Allocator, value: f64) Allocator.Error!void {
+        assert(t.ops.items.len < none);
+        assert(t.consts.items.len < none);
+        // Both reservations first: the appends below cannot fail.
+        try t.ops.ensureUnusedCapacity(gpa, 1);
+        try t.consts.ensureUnusedCapacity(gpa, 1);
+        t.ops.appendAssumeCapacity(.{ .code = .num, .a = @intCast(t.consts.items.len) });
+        t.consts.appendAssumeCapacity(value);
+    }
+
+    /// The rows of `span`. They are valid until the next `append` or `num`.
+    /// Asserts the span lies inside the tape.
+    pub fn slice(t: *const Tape, span: Span) []const Op {
+        assert(span.start <= t.ops.items.len);
+        assert(span.len <= t.ops.items.len - span.start);
+        return t.ops.items[span.start..][0..span.len];
+    }
+};
+
 /// How many values a code pops; a `variadic` code pops `Op.b`.
 pub const Shape = enum(u3) { leaf, unary, binary, ternary, variadic };
 
-/// Where a code may stand: anywhere, only in a behavioural source, or only
-/// in an expression over results.
-pub const Site = enum(u2) { any, behavioural, result };
+/// Where a code may stand. `any`: anywhere. `circuit`: where a circuit can
+/// be read, a behavioural source or a measured signal. `behavioural`: only
+/// a behavioural source. `signal`: only a measured signal. `result`: only
+/// an expression compiled over results.
+pub const Site = enum(u3) { any, circuit, behavioural, signal, result };
 
 /// The facts of one code.
 pub const Fact = struct {
@@ -163,7 +238,7 @@ pub const Fact = struct {
 /// Every code's facts. A code with no row fails to compile.
 pub const facts: std.EnumArray(Code, Fact) = .init(.{
     .num = .{ .shape = .leaf },
-    .name = .{ .shape = .leaf },
+    .param = .{ .shape = .leaf },
     .slot = .{ .shape = .leaf },
     .global = .{ .shape = .leaf },
     .live = .{ .shape = .leaf },
@@ -171,9 +246,10 @@ pub const facts: std.EnumArray(Code, Fact) = .init(.{
     .column = .{ .shape = .leaf, .site = .result },
     .scale = .{ .shape = .leaf, .site = .result },
     .soa_count = .{ .shape = .leaf, .site = .result },
-    .v = .{ .shape = .leaf, .site = .behavioural },
-    .i = .{ .shape = .leaf, .site = .behavioural },
-    .time = .{ .shape = .leaf, .site = .behavioural },
+    .v = .{ .shape = .leaf, .site = .circuit },
+    .i = .{ .shape = .leaf, .site = .circuit },
+    .op = .{ .shape = .leaf, .site = .signal },
+    .time = .{ .shape = .leaf, .site = .circuit },
     .temper = .{ .shape = .leaf },
     .hertz = .{ .shape = .leaf, .site = .behavioural },
     .neg = .{ .shape = .unary },
@@ -226,6 +302,15 @@ pub const facts: std.EnumArray(Code, Fact) = .init(.{
     .aunif = .{ .shape = .binary, .draws = true },
     .unif = .{ .shape = .binary, .draws = true },
     .limit = .{ .shape = .binary, .draws = true },
+    .u = .{ .shape = .unary, .site = .behavioural },
+    .uramp = .{ .shape = .unary, .site = .behavioural },
+    .u2 = .{ .shape = .unary, .site = .behavioural },
+    .eq0 = .{ .shape = .unary, .site = .behavioural },
+    .ne0 = .{ .shape = .unary, .site = .behavioural },
+    .gt0 = .{ .shape = .unary, .site = .behavioural },
+    .lt0 = .{ .shape = .unary, .site = .behavioural },
+    .ge0 = .{ .shape = .unary, .site = .behavioural },
+    .le0 = .{ .shape = .unary, .site = .behavioural },
     .pwl = .{ .shape = .variadic, .site = .behavioural },
     .table = .{ .shape = .variadic, .site = .behavioural },
     .ddt = .{ .shape = .unary, .site = .behavioural },
@@ -234,16 +319,16 @@ pub const facts: std.EnumArray(Code, Fact) = .init(.{
 
 /// What a tape reads, as flags.
 pub const Reads = packed struct(u8) {
-    /// A `name`: an identifier still unresolved.
-    names: bool = false,
+    /// A `param`: a parameter not yet bound to a slot.
+    params: bool = false,
     /// A `slot` or a `global`.
     frame: bool = false,
     /// A `live` value.
     live: bool = false,
     /// `temper`.
     temper: bool = false,
-    /// A code whose site is `behavioural`.
-    behavioural: bool = false,
+    /// A code whose site is `circuit`, `behavioural` or `signal`.
+    circuit: bool = false,
     /// A code whose site is `result`.
     result: bool = false,
     /// A distribution call.
@@ -289,7 +374,9 @@ const spellings = std.StaticStringMap(Code).initComptime(.{
     .{ "sgn", .sgn },     .{ "nint", .nint },   .{ "sqr", .sqr },       .{ "int", .int },
     .{ "idiv", .idiv },   .{ "mod", .mod },     .{ "agauss", .agauss }, .{ "gauss", .gauss },
     .{ "aunif", .aunif }, .{ "unif", .unif },   .{ "limit", .limit },   .{ "pwl", .pwl },
-    .{ "ddt", .ddt },
+    .{ "ddt", .ddt },     .{ "u", .u },         .{ "uramp", .uramp },   .{ "u2", .u2 },
+    .{ "eq0", .eq0 },     .{ "ne0", .ne0 },     .{ "gt0", .gt0 },       .{ "lt0", .lt0 },
+    .{ "ge0", .ge0 },     .{ "le0", .le0 },
 });
 
 comptime {
@@ -297,11 +384,12 @@ comptime {
     assert(@sizeOf(Code) == 1);
     assert(@sizeOf(Op) == 12);
     assert(@sizeOf(Reads) == 1);
+    assert(@sizeOf(Span) == 8);
 }
 
 /// The code a function name of the language spells, lower case as the
-/// language writes it; null for any other word (a user function, a
-/// prelude function such as `u`, a name in another case).
+/// language writes it; null for any other word (a user function, a probe,
+/// a name in another case).
 pub fn fromName(text: []const u8) ?Code {
     const got = spellings.get(text);
     if (got) |code| {
@@ -387,14 +475,14 @@ pub fn reads(ops: []const Op) Reads {
     for (ops) |op| {
         const fact = facts.get(op.code);
         switch (op.code) {
-            .name => r.names = true,
+            .param => r.params = true,
             .slot, .global => r.frame = true,
             .live => r.live = true,
             .temper => r.temper = true,
             .ucall => r.calls = true,
             else => {},
         }
-        if (fact.site == .behavioural) r.behavioural = true;
+        if (fact.site == .circuit or fact.site == .behavioural or fact.site == .signal) r.circuit = true;
         if (fact.site == .result) r.result = true;
         if (fact.draws) r.draws = true;
     }
@@ -512,8 +600,17 @@ fn apply(code: Code, args: []const f64) f64 {
         .int => @trunc(x),
         .min => if (std.math.isNan(x) or std.math.isNan(y)) nan else @min(x, y),
         .max => if (std.math.isNan(x) or std.math.isNan(y)) nan else @max(x, y),
+        .u => if (x > 0) 1 else if (x == 0) 0.5 else 0,
+        .uramp => if (x > 0) x else 0,
+        .u2 => if (x >= 1) 1 else if (x > 0) x else 0,
+        .eq0 => bool01(x == 0),
+        .ne0 => bool01(x != 0),
+        .gt0 => bool01(x > 0),
+        .lt0 => bool01(x < 0),
+        .ge0 => bool01(x >= 0),
+        .le0 => bool01(x <= 0),
         .ddt => nan,
-        .num, .name, .slot, .global, .live, .result, .column, .scale, .soa_count, .v, .i, .time, .temper, .hertz => unreachable,
+        .num, .param, .slot, .global, .live, .result, .column, .scale, .soa_count, .v, .i, .op, .time, .temper, .hertz => unreachable,
         .agauss, .gauss, .aunif, .unif, .limit => unreachable,
         .pwl, .table, .ucall => unreachable,
     };

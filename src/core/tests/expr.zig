@@ -61,10 +61,10 @@ test "a tape row is twelve bytes and every code has its facts" {
     // Oracle: the layout the spec states (a u8 code and two u32 operands).
     try testing.expectEqual(@as(usize, 12), @sizeOf(Op));
     try testing.expectEqual(@as(usize, 1), @sizeOf(Code));
-    // Oracle: hand-read from the code list. 14 leaves, 20 operators, 23
-    // functions of one argument, min and max, 5 distributions, pwl, table,
-    // ddt and ucall: 68 codes.
-    try testing.expectEqual(@as(usize, 68), std.enums.values(Code).len);
+    // Oracle: hand-read from the code list. 15 leaves, 20 operators, 23
+    // functions of one argument, min and max, 5 distributions, 9 step
+    // functions, pwl, table, ddt and ucall: 78 codes.
+    try testing.expectEqual(@as(usize, 78), std.enums.values(Code).len);
     var leaves: usize = 0;
     var draws: usize = 0;
     for (std.enums.values(Code)) |code| {
@@ -72,26 +72,32 @@ test "a tape row is twelve bytes and every code has its facts" {
         leaves += @intFromBool(fact.shape == .leaf);
         draws += @intFromBool(fact.draws);
     }
-    try testing.expectEqual(@as(usize, 14), leaves);
+    try testing.expectEqual(@as(usize, 15), leaves);
     try testing.expectEqual(@as(usize, 5), draws);
-    try testing.expectEqual(expr.Site.behavioural, expr.facts.get(.v).site);
+    try testing.expectEqual(expr.Site.circuit, expr.facts.get(.v).site);
+    try testing.expectEqual(expr.Site.circuit, expr.facts.get(.time).site);
+    try testing.expectEqual(expr.Site.behavioural, expr.facts.get(.hertz).site);
+    try testing.expectEqual(expr.Site.behavioural, expr.facts.get(.uramp).site);
+    try testing.expectEqual(expr.Site.signal, expr.facts.get(.op).site);
     try testing.expectEqual(expr.Site.result, expr.facts.get(.column).site);
     try testing.expectEqual(expr.Site.any, expr.facts.get(.temper).site);
     try testing.expectEqual(expr.Shape.ternary, expr.facts.get(.select).shape);
 }
 
-test "fromName: the language's 37 function names, and nothing else" {
-    // Oracle: docs/using/language.md "Expressions" (the Functions and
-    // Statistics rows and the behavioural row), plus `mod`, which replaces
-    // the `%` operator. `log` is the natural logarithm, as `ln` (l.173);
-    // `pow` is the real power and `pwr` sign(x)·|x|^y (l.167-170).
+test "fromName: the language's 46 function names, and nothing else" {
+    // Oracle: docs/using/language.md "Expressions": the Functions row (29
+    // names), the Statistics row (5), the behavioural row's functions (11),
+    // plus `mod`, which replaces the `%` operator: 46. `log` is the natural
+    // logarithm, as `ln` (l.173); `pow` is the real power and `pwr`
+    // sign(x)·|x|^y (l.167-170).
     const names = [_][]const u8{
         "sqrt",   "exp",   "ln",    "log",   "log10", "abs",  "floor", "ceil", "min",  "max",
         "pow",    "pwr",   "sin",   "cos",   "tan",   "atan", "tanh",  "sinh", "cosh", "asin",
         "acos",   "asinh", "acosh", "atanh", "sgn",   "nint", "sqr",   "int",  "idiv", "mod",
-        "agauss", "gauss", "aunif", "unif",  "limit", "pwl",  "ddt",
+        "agauss", "gauss", "aunif", "unif",  "limit", "u",    "uramp", "u2",   "eq0",  "ne0",
+        "gt0",    "lt0",   "ge0",   "le0",   "pwl",   "ddt",
     };
-    try testing.expectEqual(@as(usize, 37), names.len);
+    try testing.expectEqual(@as(usize, 46), names.len);
     for (names) |name| try testing.expect(expr.fromName(name) != null);
     try testing.expectEqual(@as(?Code, .ln), expr.fromName("log"));
     try testing.expectEqual(@as(?Code, .ln), expr.fromName("ln"));
@@ -99,11 +105,10 @@ test "fromName: the language's 37 function names, and nothing else" {
     try testing.expectEqual(@as(?Code, .pow_sgn), expr.fromName("pwr"));
     try testing.expectEqual(@as(?Code, .mod), expr.fromName("mod"));
     try testing.expectEqual(@as(?Code, .idiv), expr.fromName("idiv"));
-    // The nine step functions are prelude functions, not codes; operators,
-    // leaves and names in another case have no function spelling.
-    for ([_][]const u8{ "u", "uramp", "u2", "eq0", "ne0", "gt0", "lt0", "ge0", "le0" }) |name|
-        try testing.expectEqual(@as(?Code, null), expr.fromName(name));
-    for ([_][]const u8{ "POW", "Sqrt", "add", "select", "num", "v", "time", "table", "pow_abs", "ucall", "ternary_fcn", "arctan", "" }) |name|
+    try testing.expectEqual(@as(?Code, .u2), expr.fromName("u2"));
+    // Operators, leaves, probes, codes with no spelling and names in
+    // another case are no function.
+    for ([_][]const u8{ "POW", "Sqrt", "add", "select", "num", "param", "v", "i", "op", "time", "temper", "table", "pow_abs", "pow_real", "ucall", "ternary_fcn", "arctan", "" }) |name|
         try testing.expectEqual(@as(?Code, null), expr.fromName(name));
 }
 
@@ -411,9 +416,10 @@ test "codes the host does not evaluate pop their arguments and give NaN" {
     try testing.expect(std.math.isNan(run(.ieee, &.{ .{ .code = .num, .a = 0 }, .{ .code = .ddt } }, &c)));
     try testing.expect(std.math.isNan(run(.ieee, &.{ .{ .code = .num, .a = 0 }, .{ .code = .num, .a = 1 }, .{ .code = .ucall, .a = 7, .b = 2 } }, &c)));
     try testing.expect(std.math.isNan(run(.ieee, &.{.{ .code = .ucall, .a = 7, .b = 0 }}, &c)));
-    // A leaf nobody answers is NaN: `name`, `slot`, `time`.
-    try testing.expect(std.math.isNan(run(.ieee, &.{.{ .code = .name, .a = 3 }}, &c)));
+    // A leaf nobody answers is NaN: `param`, `time`, `op`.
+    try testing.expect(std.math.isNan(run(.ieee, &.{.{ .code = .param, .a = 3 }}, &c)));
     try testing.expect(std.math.isNan(run(.ieee, &.{.{ .code = .time }}, &c)));
+    try testing.expect(std.math.isNan(run(.ieee, &.{.{ .code = .op, .a = 1, .b = 2 }}, &c)));
 }
 
 test "leaves and draws come from the environment, with the op's row" {
@@ -469,14 +475,86 @@ test "reads flags what a tape reads" {
     const none_read: expr.Reads = .{};
     try testing.expectEqual(none_read, expr.reads(&.{}));
     try testing.expectEqual(none_read, expr.reads(&.{ .{ .code = .num }, .{ .code = .num }, .{ .code = .add } }));
-    try testing.expectEqual(expr.Reads{ .names = true }, expr.reads(&.{.{ .code = .name, .a = 1 }}));
+    try testing.expectEqual(expr.Reads{ .params = true }, expr.reads(&.{.{ .code = .param, .a = 1 }}));
     try testing.expectEqual(expr.Reads{ .frame = true }, expr.reads(&.{ .{ .code = .slot }, .{ .code = .global }, .{ .code = .mul } }));
     try testing.expectEqual(expr.Reads{ .live = true, .temper = true }, expr.reads(&.{ .{ .code = .live }, .{ .code = .temper }, .{ .code = .mul } }));
-    try testing.expectEqual(expr.Reads{ .behavioural = true }, expr.reads(&.{.{ .code = .v, .a = 1, .b = expr.none }}));
-    try testing.expectEqual(expr.Reads{ .behavioural = true }, expr.reads(&.{ .{ .code = .num }, .{ .code = .ddt } }));
+    try testing.expectEqual(expr.Reads{ .circuit = true }, expr.reads(&.{.{ .code = .v, .a = 1, .b = expr.none }}));
+    try testing.expectEqual(expr.Reads{ .circuit = true }, expr.reads(&.{ .{ .code = .num }, .{ .code = .ddt } }));
+    try testing.expectEqual(expr.Reads{ .circuit = true }, expr.reads(&.{.{ .code = .op, .a = 1, .b = 2 }}));
+    try testing.expectEqual(expr.Reads{ .circuit = true }, expr.reads(&.{ .{ .code = .num }, .{ .code = .u } }));
     try testing.expectEqual(expr.Reads{ .result = true }, expr.reads(&.{ .{ .code = .result }, .{ .code = .scale }, .{ .code = .add } }));
     try testing.expectEqual(expr.Reads{ .draws = true }, expr.reads(&.{ .{ .code = .num }, .{ .code = .num }, .{ .code = .unif } }));
     try testing.expectEqual(expr.Reads{ .calls = true }, expr.reads(&.{.{ .code = .ucall, .a = 2, .b = 0 }}));
+}
+
+test "the nine step functions" {
+    // Oracle: ngspice's B-source functions (ptfuncs.c:186-252), as
+    // src/frontend/Netlist/reader_subst.zig `builtin_funcs` transcribes
+    // them: u is 1 above zero, 0.5 at zero and 0 below; uramp is x above
+    // zero; u2 holds x to 0 .. 1; the six tests compare x with zero.
+    try testing.expectEqual(@as(f64, 1), call(.u, &.{2}));
+    try testing.expectEqual(@as(f64, 0.5), call(.u, &.{0}));
+    try testing.expectEqual(@as(f64, 0), call(.u, &.{-2}));
+    try testing.expectEqual(@as(f64, 3), call(.uramp, &.{3}));
+    try testing.expectEqual(@as(f64, 0), call(.uramp, &.{0}));
+    try testing.expectEqual(@as(f64, 0), call(.uramp, &.{-3}));
+    try testing.expectEqual(@as(f64, 0), call(.u2, &.{-1}));
+    try testing.expectEqual(@as(f64, 0), call(.u2, &.{0}));
+    try testing.expectEqual(@as(f64, 0.25), call(.u2, &.{0.25}));
+    try testing.expectEqual(@as(f64, 1), call(.u2, &.{1}));
+    try testing.expectEqual(@as(f64, 1), call(.u2, &.{5}));
+    const tests = [_]struct { Code, [3]f64 }{
+        // The code, then its value at x = -1, 0, 1.
+        .{ .eq0, .{ 0, 1, 0 } }, .{ .ne0, .{ 1, 0, 1 } }, .{ .gt0, .{ 0, 0, 1 } },
+        .{ .lt0, .{ 1, 0, 0 } }, .{ .ge0, .{ 0, 1, 1 } }, .{ .le0, .{ 1, 1, 0 } },
+    };
+    for (tests) |row| for ([_]f64{ -1, 0, 1 }, row[1]) |x, want|
+        try testing.expectEqual(want, call(row[0], &.{x}));
+}
+
+test "a Tape grows row by row and keeps its constants" {
+    // Oracle: by hand. 1 + 2*3 written through the builder is five rows
+    // over three constants and evaluates to 7; its last three rows are the
+    // product, 6.
+    const gpa = testing.allocator;
+    var tape: expr.Tape = .{};
+    defer tape.deinit(gpa);
+    try tape.num(gpa, 1);
+    try tape.num(gpa, 2);
+    try tape.num(gpa, 3);
+    try tape.append(gpa, .{ .code = .mul });
+    try tape.append(gpa, .{ .code = .add });
+    try testing.expectEqual(@as(usize, 5), tape.ops.items.len);
+    try testing.expectEqualSlices(f64, &.{ 1, 2, 3 }, tape.consts.items);
+    try testing.expectEqual(@as(u32, 2), tape.ops.items[2].a);
+    const whole = tape.slice(.{ .start = 0, .len = 5 });
+    try testing.expectEqual(@as(f64, 7), run(.ieee, whole, tape.consts.items));
+    const product = tape.slice(.{ .start = 1, .len = 3 });
+    try testing.expectEqual(@as(f64, 6), run(.ieee, product, tape.consts.items));
+    try testing.expectEqual(@as(usize, 0), tape.slice(.{ .start = 5, .len = 0 }).len);
+}
+
+test "a failed Tape.num leaves the tape as it was" {
+    // Oracle: the contract of `num`: on OutOfMemory neither column grew.
+    // Fail each allocation in turn until none is left to fail.
+    var fail_at: usize = 0;
+    while (fail_at < 16) : (fail_at += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        const gpa = failing.allocator();
+        var tape: expr.Tape = .{};
+        defer tape.deinit(gpa);
+        try tape.num(gpa, 1);
+        failing.fail_index = failing.alloc_index + fail_at;
+        // Seventeen more rows outgrow any first capacity.
+        var failed = false;
+        for (0..17) |k| tape.num(gpa, @floatFromInt(k)) catch {
+            failed = true;
+            break;
+        };
+        try testing.expectEqual(tape.ops.items.len, tape.consts.items.len);
+        for (tape.ops.items, 0..) |op, row| try testing.expectEqual(@as(u32, @intCast(row)), op.a);
+        if (!failed) break;
+    } else return error.SweepDidNotFinish;
 }
 
 test "depth and eval take a tape nested 200000 deep without recursion" {
