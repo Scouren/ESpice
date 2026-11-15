@@ -14,6 +14,8 @@
 //!   - `pub fn init(gpa: Allocator, n: u32, m: u32) Allocator.Error!Gmres`
 //!   - `pub fn deinit(self: *Gmres, gpa: Allocator) void`
 //!   - `pub fn solve(self: *Gmres, op: anytype, b: []const f64, x: []f64, tol: f64, max_restarts: u32) SolveResult`
+//! - `pub fn carve(rest: *[]f64, len: usize) []f64`
+//! - `pub fn backSolve(h: []const f64, m: usize, k: usize, g: []const f64, y: []f64) bool`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -66,25 +68,18 @@ pub const Gmres = struct {
         const mu: usize = m;
         const slab = try gpa.alloc(f64, (mu + 1) * (nu + mu) + 2 * nu + 4 * mu + 1);
         var rest = slab;
-        const take = struct {
-            fn f(buf: *[]f64, len: usize) []f64 {
-                const head = buf.*[0..len];
-                buf.* = buf.*[len..];
-                return head;
-            }
-        }.f;
         const self: Self = .{
             .n = n,
             .m = m,
             .slab = slab,
-            .v_basis = take(&rest, (mu + 1) * nu),
-            .h = take(&rest, (mu + 1) * mu),
-            .cs = take(&rest, mu),
-            .sn = take(&rest, mu),
-            .g = take(&rest, mu + 1),
-            .y = take(&rest, mu),
-            .w = take(&rest, nu),
-            .r = take(&rest, nu),
+            .v_basis = carve(&rest, (mu + 1) * nu),
+            .h = carve(&rest, (mu + 1) * mu),
+            .cs = carve(&rest, mu),
+            .sn = carve(&rest, mu),
+            .g = carve(&rest, mu + 1),
+            .y = carve(&rest, mu),
+            .w = carve(&rest, nu),
+            .r = carve(&rest, nu),
         };
         assert(rest.len == 0);
         return self;
@@ -205,7 +200,7 @@ pub const Gmres = struct {
             const k = j; // Arnoldi steps completed, at least 1
             assert(k >= 1);
             assert(k <= m);
-            const singular = self.solveUpperTriangular(k);
+            const singular = backSolve(self.h, m, k, self.g, self.y);
             self.updateSolution(x[0..n], k, op);
 
             // A rank-deficient R leaves g[k] blind to the part of the
@@ -253,36 +248,6 @@ pub const Gmres = struct {
         }
     }
 
-    /// y = H^-1 g over the leading k x k triangle. A diagonal at or below
-    /// eps times the largest (a singular operator; rounding rarely leaves
-    /// an exact zero) sets that component to zero. Returns whether one did.
-    fn solveUpperTriangular(self: *Self, k: u32) bool {
-        assert(k >= 1);
-        assert(k <= self.m);
-        const m: usize = self.m;
-        const ku: usize = k;
-        var d_max: f64 = 0;
-        for (0..ku) |i| d_max = @max(d_max, @abs(self.h[i * m + i]));
-        const floor = std.math.floatEps(f64) * d_max;
-        var singular = false;
-        @memcpy(self.y[0..ku], self.g[0..ku]);
-        var i: usize = ku;
-        while (i > 0) {
-            i -= 1;
-            for (i + 1..ku) |jj| {
-                self.y[i] -= self.h[i * m + jj] * self.y[jj];
-            }
-            const diag = self.h[i * m + i];
-            if (@abs(diag) <= floor) {
-                self.y[i] = 0;
-                singular = true;
-            } else {
-                self.y[i] /= diag;
-            }
-        }
-        return singular;
-    }
-
     /// x += M^-1 V_k y.
     fn updateSolution(
         self: *Self,
@@ -309,6 +274,49 @@ pub const Gmres = struct {
         }
     }
 };
+
+/// Cuts the first `len` entries off `rest` and returns them: how `Gmres`
+/// and `Gcrodr` carve their one slab into planes, in declaration order.
+/// Asserts that `rest` holds `len` entries.
+pub fn carve(rest: *[]f64, len: usize) []f64 {
+    assert(len <= rest.len);
+    const head = rest.*[0..len];
+    rest.* = rest.*[len..];
+    assert(head.len == len);
+    return head;
+}
+
+/// y = R^-1 g by back substitution over the leading k x k triangle of the
+/// row-major `h` (stride m), each row subtracting its terms in increasing
+/// column. A diagonal at or below eps times the largest (a singular
+/// operator; rounding rarely leaves an exact zero) sets its component to
+/// zero. Returns whether one did. `g` and `y` must not overlap. Asserts
+/// 1 <= k <= m and that `h`, `g` and `y` cover the triangle.
+pub fn backSolve(h: []const f64, m: usize, k: usize, g: []const f64, y: []f64) bool {
+    assert(k >= 1);
+    assert(k <= m);
+    assert(h.len >= (k - 1) * m + k);
+    assert(g.len >= k);
+    assert(y.len >= k);
+    var d_max: f64 = 0;
+    for (0..k) |i| d_max = @max(d_max, @abs(h[i * m + i]));
+    const floor = std.math.floatEps(f64) * d_max;
+    var singular = false;
+    var i: usize = k;
+    while (i > 0) {
+        i -= 1;
+        var s = g[i];
+        for (i + 1..k) |jj| s -= h[i * m + jj] * y[jj];
+        const diag = h[i * m + i];
+        if (@abs(diag) <= floor) {
+            y[i] = 0;
+            singular = true;
+        } else {
+            y[i] = s / diag;
+        }
+    }
+    return singular;
+}
 
 // ---- private ----
 
@@ -385,4 +393,50 @@ test "GMRES: the identity converges in one Arnoldi step to b exactly" {
     try testing.expect(res.converged);
     try testing.expectEqual(@as(u32, 1), res.iterations);
     for (b, x) |bi, xi| try testing.expectApproxEqRel(bi, xi, 4 * std.math.floatEps(f64));
+}
+
+test "backSolve: 2 x 2 triangles by hand, then random triangles against the written-out loop" {
+    // Oracle 1, by hand: R = [2 1; 0 4], g = [4, 8] gives y1 = 8 / 4 = 2 and
+    // y0 = (4 - 1 * 2) / 2 = 1. With R[1][1] = 1e-20 the floor is
+    // eps * 2 = 4.4e-16, so y1 = 0 and y0 = 4 / 2 = 2.
+    var y2: [2]f64 = undefined;
+    // Stride 3: one column and one row past the triangle, never read.
+    try testing.expect(!backSolve(&.{ 2, 1, 9, 0, 4, 9, 9, 9, 9 }, 3, 2, &.{ 4, 8 }, &y2));
+    try testing.expectEqualSlices(f64, &.{ 1, 2 }, &y2);
+    try testing.expect(backSolve(&.{ 2, 1, 9, 0, 1e-20, 9, 9, 9, 9 }, 3, 2, &.{ 4, 8 }, &y2));
+    try testing.expectEqualSlices(f64, &.{ 2, 0 }, &y2);
+    // Oracle 2: the textbook back substitution written out, bitwise, on
+    // random triangles of every order to 6 with stride 7.
+    const m = 7;
+    var prng = std.Random.DefaultPrng.init(0xbac5);
+    const r = prng.random();
+    var h: [(m + 1) * m]f64 = undefined;
+    var g: [m + 1]f64 = undefined;
+    for (1..m) |k| for (0..20) |_| {
+        for (&h) |*v| v.* = 2 * r.float(f64) - 1;
+        for (&g) |*v| v.* = 2 * r.float(f64) - 1;
+        var want: [m]f64 = undefined;
+        var i: usize = k;
+        while (i > 0) {
+            i -= 1;
+            var s = g[i];
+            for (i + 1..k) |jj| s -= h[i * m + jj] * want[jj];
+            want[i] = s / h[i * m + i];
+        }
+        var got: [m]f64 = undefined;
+        try testing.expect(!backSolve(&h, m, k, &g, &got));
+        try testing.expectEqualSlices(u64, @ptrCast(want[0..k]), @ptrCast(got[0..k]));
+    };
+}
+
+test "carve: cuts planes off the front in order and leaves the rest" {
+    // Oracle: the slices written out.
+    var buf = [_]f64{ 1, 2, 3, 4, 5 };
+    var rest: []f64 = &buf;
+    const a = carve(&rest, 2);
+    const b = carve(&rest, 3);
+    try testing.expectEqualSlices(f64, &.{ 1, 2 }, a);
+    try testing.expectEqualSlices(f64, &.{ 3, 4, 5 }, b);
+    try testing.expectEqual(@as(usize, 0), rest.len);
+    try testing.expectEqual(@as(usize, 0), carve(&rest, 0).len);
 }
