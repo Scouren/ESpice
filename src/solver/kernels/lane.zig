@@ -616,9 +616,6 @@ test "lane_kernels refactor and solveNeg over N lanes are bitwise LaneLu(W)'s la
         defer lead.deinit();
         lead.factor(sys.vals, .{}) catch continue;
         const lu = lead.sparse() orelse continue;
-        // LaneLu refuses a fabricated pivot outright; the bodies replay it
-        // as `SparseLu.refactor` does, so those trials have no lane oracle.
-        if (std.mem.indexOfScalar(bool, lu.void_col, true) != null) continue;
         var ll = try LaneLu(W).init(gpa, lu);
         defer ll.deinit(gpa);
         const built = try buildTab(gpa, lu, sys.col_ptr, lead.params.refactor_growth_limit, direct.pivot_tol);

@@ -6,8 +6,10 @@
 //! Lanes that fail a pivot guard are reported in a mask and substituted with
 //! a unit divisor so the surviving lanes stay exact; the caller re-solves
 //! them on the scalar path (freq_solve.zig `solveBatch`) or holds them
-//! (`factorEach`). In: a factored SparseLu and W lanes of values. Out: W
-//! lanes of L and U, and W-lane solves. Cites no outside source.
+//! (`factorEach`). A fabricated (void) pivot of the tape is replayed in
+//! every lane as SparseLu replays it; a lane with a nonzero value in that
+//! pivot's row or column is masked. In: a factored SparseLu and W lanes of
+//! values. Out: W lanes of L and U, and W-lane solves. Cites no outside source.
 //!
 //! Contents:
 //! - `pub fn LaneLu(comptime W: usize) type`
@@ -103,12 +105,13 @@ pub fn LaneLu(comptime W: usize) type {
         /// time through `load(c, w, prow)`, which must write column c's
         /// entries into `w` exactly as `Plane.load` would; a source that
         /// computes them on the fly (freq_solve.zig `Stacked`) holds no
-        /// value plane. Returns the mask of lanes whose pivot was zero,
-        /// non-finite or below `growth_limit` times its column max, or that
-        /// stored a non-finite L or U entry (bit l = lane l); their factors
-        /// are garbage. A void pivot in the base fails every lane. Asserts
-        /// that `base` is factored and still has the L/U lengths `init`
-        /// sized the planes for.
+        /// value plane. `src.col_ptr` is the CSC column pointer array of
+        /// the matrix `load` fills. Returns the mask of lanes whose pivot
+        /// was zero, non-finite or below `growth_limit` times its column
+        /// max, that stored a non-finite L or U entry, or that hold a
+        /// nonzero value in a fabricated pivot's row or column (bit l =
+        /// lane l); their factors are garbage. Asserts that `base` is
+        /// factored and still has the L/U lengths `init` sized the planes for.
         pub fn refactor(self: *Self, src: anytype, growth_limit: f64) u64 {
             const b = self.base;
             assert(b.factored);
@@ -135,9 +138,20 @@ pub fn LaneLu(comptime W: usize) type {
             // bits of x - x, as SparseLu's replay ORs them. Folded into
             // `bad` once, at the end.
             var nonfinite: @Vector(W, u64) = @splat(0);
+            const has_void = std.mem.indexOfScalar(bool, void_col, true) != null;
+            const cp: []const u32 = src.col_ptr;
+            assert(cp.len == @as(usize, self.n) + 1);
 
             for (0..self.n) |k| {
-                src.load(q[k], w, prow);
+                const c = q[k];
+                src.load(c, w, prow);
+                // `SparseLu.refactor`'s precheck, per lane and as the column
+                // loads (a source may hold no value plane): an entry in a
+                // fabricated pivot's row or column must be zero.
+                if (has_void) for (cp[c]..cp[c + 1]) |p| {
+                    const r = prow[p];
+                    if (void_col[k] or void_col[r]) bad |= maskBits(w[r] != zero);
+                };
 
                 // Triangular solve in stored topological order; each slot is
                 // zeroed as it is consumed.
@@ -150,10 +164,22 @@ pub fn LaneLu(comptime W: usize) type {
                     for (lp[i]..lp[i + 1]) |pl| w[li[pl]] -= lx[pl] * uki;
                 }
 
-                // The void-pivot logic stays on the scalar path.
+                // The fabricated pivot, as `Replay.columnWith` replays it:
+                // unit pivot, no L, and every row this column's flops or its
+                // own entries touched back to zero (a masked lane may hold
+                // values there).
                 if (void_col[k]) {
-                    @memset(w, zero);
-                    return all_lanes;
+                    udiag[k] = one;
+                    for (lp[k]..lp[k + 1]) |p| {
+                        lx[p] = zero;
+                        w[li[p]] = zero;
+                    }
+                    w[k] = zero;
+                    for (ui[up[k]..up[k + 1]]) |i| for (li[lp[i]..lp[i + 1]]) |row| {
+                        w[row] = zero;
+                    };
+                    for (cp[c]..cp[c + 1]) |p| w[prow[p]] = zero;
+                    continue;
                 }
                 var d = w[k];
                 w[k] = zero;

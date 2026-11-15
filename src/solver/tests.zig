@@ -2518,7 +2518,7 @@ const LaneLuTests = struct {
         }
     }
 
-    test "LaneLu(W): a void pivot fails every lane and leaves w zero" {
+    test "LaneLu(W): a void pivot is replayed in every lane and leaves w zero" {
         // Unknown 2 appears in no equation: its only structural entry is a
         // zero-valued diagonal, so SparseLu fabricates a unit pivot for it.
         const gpa = testing.allocator;
@@ -2537,8 +2537,7 @@ const LaneLuTests = struct {
         defer ll.deinit(gpa);
         var lvals: [5]LW.V = undefined;
         for (&lvals, vals) |*o, v| o.* = @splat(v);
-        const all: u64 = std.math.maxInt(@Int(.unsigned, W));
-        try testing.expectEqual(all, ll.refactor(LW.Plane{ .col_ptr = &col_ptr, .vals = &lvals }, 1e-12));
+        try testing.expectEqual(@as(u64, 0), ll.refactor(LW.Plane{ .col_ptr = &col_ptr, .vals = &lvals }, 1e-12));
         try expectZero(W, ll.w);
     }
     test "LaneLu(64): the mask reaches bit 63 and a dead lane leaves its neighbours exact" {
