@@ -125,8 +125,10 @@ pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Claus
         .check_level => n = try levelViolations(w, out, name, c, k, x, y),
         .dout => for (k.expect) |e| {
             const v = try w.valueAt(c, e[0]);
+            // A NaN `v` (a time outside the run) is neither state: both
+            // comparisons are false, so it is a violation whichever is expected.
             const one = if (k.lo == k.hi) v > k.hi else v >= k.hi;
-            const zero = if (k.lo == k.hi) !one else v <= k.lo;
+            const zero = v <= k.lo;
             if (if (e[1] == 1) one else zero) continue;
             n += 1;
             try out.print("  {s} violation: expected {d} at {f}, got {f}\n", .{ name, @as(u8, @intFromFloat(e[1])), sci(e[0], 6), sci(v, 6) });
@@ -193,4 +195,33 @@ test "a slow edge, a forbidden edge and a level excursion each count once" {
     out = .fixed(&buf);
     try std.testing.expectEqual(1, try violations(w, &out, "l", d, .{}, .check_level, .{ .min = 0, .max = 0.75 }));
     try std.testing.expectEqualStrings("  l violation: from 2.500000e+00 to the end\n", out.buffered());
+}
+
+test "DOUT counts a state it cannot read, whichever state is expected" {
+    // Oracle, by hand: v(q) is 1 V at every sample of t = 0..4. A state
+    // expected at t = 9, outside the run, has no sample to compare, and a
+    // comparison that cannot be made is a violation for 0 and for 1 alike,
+    // with one threshold as with two. Inside the run (t = 2) only the wrong
+    // state, 0, is a violation.
+    const data = [_]f64{ 0, 1, 1, 1, 2, 1, 3, 1, 4, 1 };
+    const r: core.Result = .{ .plotname = "t", .varnames = &.{ "time", "v(q)" }, .is_complex = false, .npoints = 5, .data = &data };
+    const w: Wave = .{ .result = r, .analysis = .tran };
+    const q: Clause = .{ .vec = "v(q)" };
+    // lo, hi, time, expected state, violations.
+    const cases = [_][5]f64{
+        .{ 0.5, 0.5, 9, 0, 1 },
+        .{ 0.5, 0.5, 9, 1, 1 },
+        .{ 0.3, 0.7, 9, 0, 1 },
+        .{ 0.3, 0.7, 9, 1, 1 },
+        .{ 0.5, 0.5, 2, 0, 1 },
+        .{ 0.5, 0.5, 2, 1, 0 },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        var out: Writer = .fixed(&buf);
+        const expect = [_][2]f64{.{ case[2], case[3] }};
+        const check: core.Check = .{ .lo = case[0], .hi = case[1], .expect = &expect };
+        const want: u32 = @intFromFloat(case[4]);
+        try std.testing.expectEqual(want, try violations(w, &out, "d", q, .{}, .dout, check));
+    }
 }
