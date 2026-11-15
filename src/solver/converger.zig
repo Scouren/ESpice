@@ -436,7 +436,8 @@ pub fn plausibleLimit(sys: anytype, x: anytype, f: anytype, vals: anytype) @Type
 }
 
 /// Solves with `newton`, or with `jfnk` under an `ESPICE_SOLVER` pin (falling
-/// back to `newton` when it fails). Clears device limiting on exit.
+/// back to `newton` when `jfnk` does not converge; an error `jfnk` returns is
+/// returned). Clears device limiting on exit.
 pub fn run(
     sys: anytype,
     ws: *Workspace,
@@ -452,9 +453,8 @@ pub fn run(
     const pin = ws.knobs.pin;
     // JFNK takes its own damped step and cannot honour `dv`: direct runs it.
     if ((pin == .jfnk or pin == .jfnk_nolu) and sys.n > 0 and !(opts.dv < inf)) {
-        if (jfnk_mod.jfnk(sys, ws, x, t, opts, hook)) |r| {
-            if (r.converged) return r;
-        } else |err| if (err == error.QueryCancelled) return err;
+        const r = try jfnk_mod.jfnk(sys, ws, x, t, opts, hook);
+        if (r.converged) return r;
     }
     // Direct Newton is the default because it was faster on every fixture
     // size, both backends, op and tran alike (best-of-2 wall seconds):

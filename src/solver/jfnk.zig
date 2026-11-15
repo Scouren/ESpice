@@ -24,7 +24,9 @@ const sqrt_eps: f64 = 0x1p-26; // sqrt(f64 machine epsilon)
 /// ESPICE_SOLVER=jfnk-nolu). A cycle that stops short is taken as it stands.
 /// Same gates as `newton`, with the residual gate on F, but a converged `x`
 /// is x_k+1. A failed checkpoint returns `error.QueryCancelled`; the first
-/// call on a workspace allocates its GMRES scratch (`error.OutOfMemory`).
+/// call on a workspace allocates its GMRES scratch, and an allocation that
+/// fails there or in the preconditioner's factor returns
+/// `error.OutOfMemory` with `x_full` at the last iterate (#83).
 /// Asserts that `ws` and `x_full` are sized for `sys` and that `sys` has an
 /// unknown.
 pub fn jfnk(
@@ -112,10 +114,12 @@ pub fn jfnk(
         // Before the factor, which may overwrite `v`.
         const load_ok = if (comptime @hasDecl(S, "loadCheck")) sys.loadCheck(x, v, f0, opts.reltol, opts.abstol) else true;
         buildDiagPreconditioner(sys, v, diag);
-        // A failed factor leaves `s.factored` false, and `applyPreconditioner`
-        // then falls back to the Jacobi diagonal: every error is handled there.
+        // A factor that fails numerically leaves `s.factored` false, and
+        // `applyPreconditioner` then falls back to the Jacobi diagonal. An
+        // allocation failure is the caller's, not a numerical one (#83).
         if (slv) |s| s.factor(v, newton_sys.executionOf(sys)) catch |err| switch (err) {
-            error.SingularMatrix, error.OutOfMemory, error.OutOfWorkspace => assert(!s.factored),
+            error.SingularMatrix, error.OutOfWorkspace => assert(!s.factored),
+            error.OutOfMemory => return err,
         };
 
         // ||M^-1 f0||: the preconditioned step already within abstol.
