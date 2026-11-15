@@ -8,7 +8,7 @@
 //!
 //! Contents:
 //! - `pub const gpa: std.mem.Allocator`
-//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `sss`, `form`, `testing`, `perf`
+//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `sss`, `form`, `testing`, `perf`, `expr`
 //! - deck (`deck.zig`): `Deck`, `Ic`, `AcOverride`, `NoiseGap`, `Topology`, `Temper`, `Variants`, `QueryBindings`,
 //!   `SaveOp`, `Mosra`, `MosraModel`, `Stim`, `Soa`, `SoaLimit`, `OpVar`
 //! - measures (`measure_card.zig`): `Measure`, `MeasureClause`, `GoalBound`,
@@ -48,6 +48,8 @@ pub const form = @import("form.zig");
 pub const testing = @import("testing.zig");
 /// The performance levers under evaluation (`ESPICE_PERF`).
 pub const perf = @import("perf.zig");
+/// The one postfix expression tape and its evaluator.
+pub const expr = @import("expr.zig");
 
 /// The process-wide general-purpose allocator. SmpAllocator does not build
 /// single-threaded (the wasm playground), so there it is the page allocator,
@@ -106,6 +108,7 @@ test {
     _ = sss;
     _ = form;
     _ = perf;
+    _ = expr;
     _ = query;
     _ = @import("query/card_names.zig");
     _ = @import("query/periodic.zig");
