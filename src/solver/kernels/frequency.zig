@@ -13,7 +13,7 @@
 //!     - `pub fn fill(slot: usize, l: usize, n_lanes: usize, n_points: usize, offsets: P(u32), g: P(f64), c: P(f64), point: P(u32), omega: P(f64), a: P(f64)) void`
 //!     - `pub fn solve(t: lk.LaneTab, indices: P(u32), lx: P(f64), ux: P(f64), diag: P(f64), rhs: P(f64), y: P(f64), out: P(f64), n_lanes: usize, l: usize, adjoint: bool) void`
 //!     - `pub fn complexFill(slot: usize, l: usize, n_lanes: usize, n_points: usize, nnz: usize, g: P(f64), c: P(f64), point: P(u32), omega: P(f64), a: P(f64)) void`
-//!     - `pub fn complexRefactor(t: lk.LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), d: P(f64), w: P(f64), n_lanes: u32, l: u32) bool`
+//!     - `pub fn complexRefactor(t: lk.LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), d: P(f64), w: P(f64), n_lanes: usize, l: usize) bool`
 //!     - `pub fn complexSolve(t: lk.LaneTab, x: P(u32), lx: P(f64), ux: P(f64), d: P(f64), rhs: P(f64), y: P(f64), out: P(f64), n_lanes: usize, l: usize, adjoint: bool) void`
 //! - `pub fn positions(src_col_ptr: []const u32, out: []u32) void`
 
@@ -80,7 +80,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// imaginary one: `a` 2·nnz rows (`complexFill`), `lx` 2·nnz_l,
         /// `ux` 2·nnz_u, `d` (pivot reciprocals) and `w` 2n; `w` is zero
         /// on entry and on exit.
-        pub fn complexRefactor(t: lk.LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), d: P(f64), w: P(f64), n_lanes: u32, l: u32) bool {
+        pub fn complexRefactor(t: lk.LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), d: P(f64), w: P(f64), n_lanes: usize, l: usize) bool {
             const N: usize = n_lanes;
             const L: usize = l;
             const n: usize = t.n;
