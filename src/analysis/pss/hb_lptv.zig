@@ -327,6 +327,7 @@ test "Lin.sideband offsets the signed band by M" {
 }
 
 test {
-    // mhb_lptv.zig is reached only through here.
+    // mhb_lptv.zig and entry_tests.zig are reached only through here.
     _ = mhb_lptv;
+    _ = @import("entry_tests.zig");
 }
