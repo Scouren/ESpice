@@ -81,23 +81,16 @@ pub fn fit(scales: []const f64, trials: []const u64, failures: []const u64) Erro
         }
     }
     if (used < 3) return error.TooFewScales;
-    // A = L Lᵀ; a pivot this small is a rank the scales cannot carry.
-    var l: [3][3]f64 = @splat(@splat(0));
+    // A = L Lᵀ, in place; a pivot this small is a rank the scales cannot carry.
     const trace = a[0][0] + a[1][1] + a[2][2];
-    for (0..3) |j| {
-        var d = a[j][j];
-        for (0..j) |k| d -= l[j][k] * l[j][k];
-        if (!(d > 1e-14 * trace)) return error.Singular;
-        l[j][j] = @sqrt(d);
-        for (j + 1..3) |i| {
-            var v = a[i][j];
-            for (0..j) |k| v -= l[i][k] * l[j][k];
-            l[i][j] = v / l[j][j];
-        }
-    }
+    const l: *[9]f64 = @ptrCast(&a);
+    if (!numerics.choleskyFactor(l, 3, 1e-14 * trace)) return error.Singular;
     // θ = A⁻¹ b, and Var(x₀ᵀθ) = x₀ᵀ A⁻¹ x₀ = |L⁻¹ x₀|² at x₀ = [1, 0, -1].
-    const theta = backward(l, forward(l, b));
-    const t = forward(l, .{ 1, 0, -1 });
+    var theta = b;
+    numerics.choleskyForward(l, 3, &theta);
+    numerics.choleskyBackward(l, 3, &theta);
+    var t = [3]f64{ 1, 0, -1 };
+    numerics.choleskyForward(l, 3, &t);
     return .{
         .alpha = theta[0],
         .beta = theta[1],
@@ -108,30 +101,6 @@ pub fn fit(scales: []const f64, trials: []const u64, failures: []const u64) Erro
 }
 
 // ---- private ----
-
-/// Solves L y = v.
-fn forward(l: [3][3]f64, v: [3]f64) [3]f64 {
-    var y: [3]f64 = undefined;
-    for (0..3) |i| {
-        var r = v[i];
-        for (0..i) |k| r -= l[i][k] * y[k];
-        y[i] = r / l[i][i];
-    }
-    return y;
-}
-
-/// Solves Lᵀ x = y.
-fn backward(l: [3][3]f64, y: [3]f64) [3]f64 {
-    var x: [3]f64 = undefined;
-    var i: usize = 3;
-    while (i > 0) {
-        i -= 1;
-        var r = y[i];
-        for (i + 1..3) |k| r -= l[k][i] * x[k];
-        x[i] = r / l[i][i];
-    }
-    return x;
-}
 
 /// The 3×3 determinant by cofactors along the first row.
 fn det3(m: [3][3]f64) f64 {
