@@ -58,7 +58,7 @@ pub const DeckError = Error || error{
 };
 
 /// Row fields, by name, that every query kind having one must keep below n.
-const row_fields = .{ "out_node", "out_neg", "out_pos", "osc_node", "output_node", "output_neg", "output_branch", "source_node", "ac_source_node", "probe_p", "probe_n", "probe_branch", "input_branch", "in_branch", "in_pos", "in_neg", "drive_branch", "drive2_branch", "local_gnd", "in_nodes", "input_nodes" };
+const row_fields = .{ "out_node", "out_neg", "out_pos", "osc_node", "output_node", "output_neg", "output_branch", "ac_source_node", "probe_p", "probe_n", "probe_branch", "input_branch", "in_branch", "in_pos", "in_neg", "drive_branch", "drive2_branch", "local_gnd", "in_nodes", "input_nodes" };
 /// Counts and iteration limits that must be non-zero.
 const count_fields = .{ "n_samples", "n_time_samples", "pss_n_samples", "n_trials", "max_steps", "max_iter", "max_newton", "max_shooting_iter", "carrier_steps_per_period", "periods_per_outer_step", "min_periods_per_step", "max_periods_per_step", "max_outer_steps", "max_points", "m_max", "gmres_restart", "gmres_max_restarts", "max_newton_iter", "pss_max_newton_iter", "pss_shoot_max_iter", "pss_newton_max_iter", "qr_max_iter" };
 /// Times and frequencies that must be positive (`Temp` excepted: its
@@ -68,6 +68,35 @@ const positive_fields = .{ "f0", "f1", "f2", "f_lo", "f_fundamental", "period", 
 const tol_fields = .{ "shooting_tol", "fd_epsilon", "newton_tol", "gmres_tol", "hb_tol", "pss_newton_tol", "pss_shoot_tol", "krylov_tol", "qr_tol", "fd_eps", "envelope_reltol" };
 /// Fundamentals: their period must be a usable time step.
 const freq_fields = .{ "f0", "f1", "f2", "f_lo", "f_fundamental" };
+/// `u32` fields that are neither a row nor a count: a lane index, a Monte
+/// Carlo index, and a sample count its own kind bounds (`.fft`).
+const plain_fields = .{ "lane", "sample", "np" };
+
+// The tables above are keyed by field name, so they are checked against the
+// option structs at compile time, both ways.
+comptime {
+    @setEvalBranchQuota(200_000);
+    const payloads = @typeInfo(requests.Query).@"union".field_types;
+    // A table name that no option struct has is a dead row: a field was
+    // renamed or removed and its check went with it.
+    for (row_fields ++ count_fields ++ positive_fields ++ tol_fields ++ freq_fields ++ plain_fields) |name| {
+        const used = for (payloads) |T| {
+            if (@hasField(T, name)) break true;
+        } else false;
+        if (!used) @compileError("validate: table name '" ++ name ++ "' is no field of any query option struct");
+    }
+    // A row-typed field that no table names would go unchecked.
+    for (payloads) |T| {
+        const s = @typeInfo(T).@"struct";
+        for (s.field_names, s.field_types) |name, F| {
+            if (F != u32 and F != ?u32 and F != ?[2]u32) continue;
+            const known = for (row_fields ++ count_fields ++ plain_fields) |listed| {
+                if (std.mem.eql(u8, name, listed)) break true;
+            } else false;
+            if (!known) @compileError("validate: " ++ @typeName(T) ++ "." ++ name ++ " is a u32 that row_fields, count_fields and plain_fields do not classify");
+        }
+    }
+}
 
 /// Checks `query` against a circuit of `n` unknowns: finite options, valid
 /// tolerances, in-range node and branch indices, positive steps and counts,
@@ -337,7 +366,6 @@ fn checkKind(query: requests.Query, n: u32) Error!void {
         },
         .tran_noise => |o| {
             if (o.dt_max < o.dt_min or o.dt_min > o.dt_init or o.max_steps == std.math.maxInt(u32)) return error.InvalidQueryOptions;
-            if (o.out_node >= n or o.out_neg >= n) return error.InvalidQueryOptions;
             if (o.sde) _ = try elements(&.{ n, n });
             try timeStep(o.dt_min);
             try timeStep(o.dt_init);
@@ -346,7 +374,6 @@ fn checkKind(query: requests.Query, n: u32) Error!void {
         .pac, .pxf => |o| {
             if (!std.math.isPowerOfTwo(o.n_time_samples) or @as(u32, o.n_time_samples) < 2 * (2 * @as(u32, o.n_harmonics) + 1))
                 return error.InvalidQueryOptions;
-            if (o.out_node >= n) return error.InvalidQueryOptions;
             try timeStep((1 / o.f_lo) / @as(f64, @floatFromInt(o.n_time_samples)));
             const bands = 2 * @as(usize, o.n_harmonics) + 1;
             _ = try elements(&.{ bands, n, bands, n });
@@ -448,8 +475,6 @@ fn checkKind(query: requests.Query, n: u32) Error!void {
             _ = try elements(&.{ o.sweep.count(), n, 4 });
         },
         inline .dcxf, .acxf => |o| {
-            if (o.output_neg >= n) return error.InvalidQueryOptions;
-            if (o.output_branch) |br| if (br >= n) return error.InvalidQueryOptions;
             for (o.sources) |s| {
                 if (s.branch) |br| if (br >= n) return error.InvalidQueryOptions;
                 if (s.nodes[0] >= n or s.nodes[1] >= n) return error.InvalidQueryOptions;
@@ -461,7 +486,6 @@ fn checkKind(query: requests.Query, n: u32) Error!void {
             // Bounds first: `isPowerOfTwo` asserts a positive argument.
             if (o.np < 4 or o.np > 1 << 27 or !std.math.isPowerOfTwo(o.np)) return error.InvalidQueryOptions;
             if (!(o.start >= 0) or !(o.stop > o.start) or o.stop > o.tran.t_stop) return error.InvalidQueryOptions;
-            if (o.out_pos >= n or o.out_neg >= n) return error.InvalidQueryOptions;
             try validate(.{ .tran = o.tran }, n);
         },
         // The AC form's sweep takes `.ac`'s checks; its drive rows are rows.
@@ -684,4 +708,38 @@ test ".hblin is held to the HB checks of its siblings" {
     try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .hblin = .{ .f0 = 1e9, .n_harmonics = 0, .sweep = grid, .ports = &.{} } }, 4));
     // A well-formed one still validates.
     try validate(.{ .hblin = .{ .f0 = 1e9, .sweep = grid, .ports = &.{} } }, 4);
+}
+
+test "an output row past the circuit is refused on every kind that names one" {
+    // Oracle: `validate`'s contract ("in-range node and branch indices"),
+    // on the fields `checkKind` used to test a second time. Green before
+    // and after the second test is deleted; the spec author checked that it
+    // goes red when `row_fields` loses one of these names.
+    const t = std.testing;
+    const n: u32 = 4;
+    const grid: requests.FreqSweep = .{ .f_start = 1, .f_stop = 10 };
+    const tran: requests.Tran = .{ .t_stop = 1e-6 };
+    const bad = [_]requests.Query{
+        .{ .tran_noise = .{ .t_stop = 1e-6, .out_node = n } },
+        .{ .tran_noise = .{ .t_stop = 1e-6, .out_neg = n } },
+        .{ .pac = .{ .f_lo = 1e3, .out_node = n, .sweep = grid } },
+        .{ .pxf = .{ .f_lo = 1e3, .out_node = n, .sweep = grid } },
+        .{ .dcxf = .{ .output_node = 1, .output_neg = n, .sources = &.{} } },
+        .{ .dcxf = .{ .output_node = 1, .output_branch = n, .sources = &.{} } },
+        .{ .acxf = .{ .sweep = grid, .output_node = 1, .output_neg = n, .sources = &.{} } },
+        .{ .acxf = .{ .sweep = grid, .output_node = 1, .output_branch = n, .sources = &.{} } },
+        .{ .fft = .{ .tran = tran, .out_pos = n, .start = 0, .stop = 1e-6, .label = "v(x)" } },
+        .{ .fft = .{ .tran = tran, .out_pos = 1, .out_neg = n, .start = 0, .stop = 1e-6, .label = "v(x)" } },
+    };
+    for (bad) |q| try t.expectError(error.InvalidQueryOptions, validate(q, n));
+    // The same queries with every row in range validate.
+    const good = [_]requests.Query{
+        .{ .tran_noise = .{ .t_stop = 1e-6, .out_node = 3, .out_neg = 3 } },
+        .{ .pac = .{ .f_lo = 1e3, .out_node = 3, .sweep = grid } },
+        .{ .pxf = .{ .f_lo = 1e3, .out_node = 3, .sweep = grid } },
+        .{ .dcxf = .{ .output_node = 1, .output_neg = 3, .output_branch = 3, .sources = &.{} } },
+        .{ .acxf = .{ .sweep = grid, .output_node = 1, .output_neg = 3, .output_branch = 3, .sources = &.{} } },
+        .{ .fft = .{ .tran = tran, .out_pos = 3, .out_neg = 3, .start = 0, .stop = 1e-6, .label = "v(x)" } },
+    };
+    for (good) |q| try validate(q, n);
 }
