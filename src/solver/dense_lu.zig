@@ -3,8 +3,10 @@
 //! (stride n) and right-hand sides in, its in-place factors and solutions
 //! of A x = b and A^T x = b out.
 //!
-//! From n = 40 elimination runs in rank-8 panels; the unblocked loops are
-//! its bitwise oracle (same multipliers, same update order per entry).
+//! From n = 40 elimination runs in rank-8 panels; below it the same pivot
+//! step (`panelStep`) updates each row to n. Both give every entry the same
+//! multipliers in the same order, so they are bitwise the textbook loop
+//! (`tests.zig` `luOracle`).
 //! Cites: LAPACK dgetrf's pivot convention (`piv[k]` is the row swapped with
 //! row k at step k); the void-unknown pin #160.
 //!
@@ -81,22 +83,8 @@ pub fn factorize(n: usize, a: []f64, piv: []u32) Error!void {
     assert(a.len >= n * n);
     assert(piv.len >= n);
     if (n >= blocked_min) return eliminateBlocked(n, a, piv, &.{}, .factor);
-    for (0..n) |k| {
-        const max_row = pivotRow(n, a, k);
-        piv[k] = @intCast(max_row);
-        if (max_row != k) swapRows(a, n, k, max_row);
-
-        const pivot = a[k * n + k];
-        if (badPivot(pivot)) return error.Singular;
-        const inv_pivot = @as(f64, 1.0) / pivot;
-        const row_k = a[k * n ..][0..n];
-        for (k + 1..n) |ii| {
-            const factor = a[ii * n + k] * inv_pivot;
-            a[ii * n + k] = factor;
-            const row_i = a[ii * n ..][0..n];
-            elimRow(row_i, row_k, factor, k + 1, n);
-        }
-    }
+    // Below the crossover: one panel as wide as the matrix.
+    for (0..n) |k| if (!panelStep(n, a, piv, &.{}, k, n, .factor)) return error.Singular;
 }
 
 /// Solves A x = b from `factorize` output. `b` and `x` may alias. Asserts that
@@ -233,32 +221,17 @@ fn factorizeSolveImpl(n: usize, a: []f64, b: []const f64, x: []f64, comptime neg
         return backSubstitute(n, a, x);
     }
 
-    for (0..n) |k| {
-        const max_row = pivotRow(n, a, k);
-        if (badPivot(a[max_row * n + k])) return error.Singular;
-        if (max_row != k) {
-            swapRows(a, n, k, max_row);
-            std.mem.swap(f64, &x[k], &x[max_row]);
-        }
-        const pivot = a[k * n + k];
-        const inv_pivot = @as(f64, 1.0) / pivot;
-        const row_k = a[k * n ..][0..n];
-        for (k + 1..n) |ii| {
-            const factor = a[ii * n + k] * inv_pivot;
-            const row_i = a[ii * n ..][0..n];
-            elimRow(row_i, row_k, factor, k + 1, n);
-            x[ii] -= factor * x[k];
-        }
-    }
+    // Below the crossover: one panel as wide as the matrix.
+    for (0..n) |k| if (!panelStep(n, a, &.{}, x, k, n, .solve)) return error.Singular;
 
     backSubstitute(n, a, x);
 }
 
 /// Blocked right-looking elimination. A panel of `block` columns is
-/// factored as in the unblocked loops, then each trailing row takes
-/// all the panel's updates in one pass while the panel's U rows stay
-/// in L1. Every entry still gets `a -= l * u` in increasing k with the
-/// same multipliers, so results are bitwise the unblocked loops'.
+/// factored by `panelStep`, then each trailing row takes all the panel's
+/// updates in one pass while the panel's U rows stay in L1. Every entry
+/// still gets `a -= l * u` in increasing k with the same multipliers, so
+/// results are bitwise those of `panelStep` run to n at every step.
 /// `.factor` records swaps in `piv`; `.solve` carries `x` instead.
 fn eliminateBlocked(n: usize, a: []f64, piv: []u32, x: []f64, comptime mode: Mode) Error!void {
     assert(n >= blocked_min);
@@ -278,9 +251,11 @@ fn eliminateBlocked(n: usize, a: []f64, piv: []u32, x: []f64, comptime mode: Mod
     }
 }
 
-/// Pivot step k of `eliminateBlocked`: the unblocked body with the
-/// row update stopped at the panel edge `kb`. Always stores the
-/// multiplier, which `panelUpdate` reads. False on a singular pivot.
+/// Pivot step k: search the pivot, swap, store each multiplier and update
+/// the rows below over columns k + 1 to `kb`, the panel edge under
+/// `eliminateBlocked` and n for the whole elimination below the crossover.
+/// Always stores the multiplier, which `panelUpdate` reads. False on a
+/// singular pivot, before the row swap.
 inline fn panelStep(n: usize, a: []f64, piv: []u32, x: []f64, k: usize, kb: usize, comptime mode: Mode) bool {
     assert(k < kb);
     assert(kb <= n);
@@ -529,5 +504,75 @@ test "a NaN or inf entry anywhere fails the factor, blocked and unblocked" {
         @memcpy(a2, a);
         try testing.expectError(error.Singular, factorizeSolve(n, a, b, x));
         try testing.expectError(error.Singular, factorize(n, a2, piv));
+    };
+}
+
+test "below the crossover, factorize and the fused solve are bitwise the textbook elimination" {
+    // Oracle: the textbook right-looking loop written out here: the first
+    // largest pivot of the column, reciprocal-pivot multipliers stored in L,
+    // each row updated in increasing column, the right-hand side carried
+    // along. Every order below blocked_min, random entries, then the same
+    // with a zero diagonal so that every step swaps.
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5e9d);
+    const r = prng.random();
+    for (1..blocked_min) |n| for (0..2) |trial| {
+        const buf = try gpa.alloc(f64, 3 * n * n + 3 * n);
+        defer gpa.free(buf);
+        const a0 = buf[0 .. n * n];
+        const ao = buf[n * n .. 2 * n * n];
+        const ak = buf[2 * n * n .. 3 * n * n];
+        const b = buf[3 * n * n ..][0..n];
+        const xo = buf[3 * n * n + n ..][0..n];
+        const xk = buf[3 * n * n + 2 * n ..][0..n];
+        const piv = try gpa.alloc(u32, 2 * n);
+        defer gpa.free(piv);
+        const po = piv[0..n];
+        const pk = piv[n..];
+        for (a0) |*v| v.* = 2 * r.float(f64) - 1;
+        if (trial == 1) for (0..n) |i| {
+            a0[i * n + i] = 0;
+        };
+        for (b) |*v| v.* = 2 * r.float(f64) - 1;
+
+        @memcpy(ao, a0);
+        @memcpy(xo, b);
+        var singular = false;
+        for (0..n) |k| {
+            var p = k;
+            for (k + 1..n) |i| {
+                if (@abs(ao[i * n + k]) > @abs(ao[p * n + k])) p = i;
+            }
+            po[k] = @intCast(p);
+            if (@abs(ao[p * n + k]) < singular_tol) {
+                singular = true;
+                break;
+            }
+            if (p != k) {
+                for (0..n) |j| std.mem.swap(f64, &ao[k * n + j], &ao[p * n + j]);
+                std.mem.swap(f64, &xo[k], &xo[p]);
+            }
+            const inv = 1.0 / ao[k * n + k];
+            for (k + 1..n) |i| {
+                const f = ao[i * n + k] * inv;
+                ao[i * n + k] = f;
+                for (k + 1..n) |j| ao[i * n + j] -= f * ao[k * n + j];
+                xo[i] -= f * xo[k];
+            }
+        }
+
+        @memcpy(ak, a0);
+        if (factorize(n, ak, pk)) |_| {
+            try testing.expect(!singular);
+            try testing.expectEqualSlices(u32, po, pk);
+            try testing.expectEqualSlices(u64, @ptrCast(ao), @ptrCast(ak));
+        } else |_| try testing.expect(singular);
+
+        @memcpy(ak, a0);
+        if (factorizeSolve(n, ak, b, xk)) |_| {
+            try testing.expect(!singular);
+            backSubstitute(n, ao, xo);
+            try testing.expectEqualSlices(u64, @ptrCast(xo), @ptrCast(xk));
+        } else |_| try testing.expect(singular);
     };
 }
