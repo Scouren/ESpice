@@ -124,8 +124,9 @@ pub const SparseLu = struct {
     w: []f64,
     /// Solve workspace; also panel scratch during `factor`.
     y: []f64,
-    /// rscale[r] = 1 / max_j |A[r][j]| (1 for an all-zero or non-finite
-    /// row), by original row. Recomputed by each `factor`.
+    /// rscale[r] = 1 / max_j |A[r][j]|, by original row; 0 for an all-zero
+    /// row, which is how `lu_factor.voidUnknown` knows equation r holds no
+    /// unknown. Recomputed by each `factor`.
     rscale: []f64,
     /// Full-factor scratch: `want[c]` is the row column c tries first,
     /// `want_of` its inverse. When column c pivots on row r != want[c],

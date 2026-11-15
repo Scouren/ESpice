@@ -64,4 +64,5 @@ test {
     _ = @import("subtree.zig");
     _ = @import("jfnk.zig");
     _ = @import("newton_sys.zig");
+    _ = @import("lu_void_tests.zig");
 }
