@@ -95,6 +95,7 @@ test {
     _ = @import("eigen/arnoldi.zig");
     _ = @import("par_eval.zig");
     _ = @import("session.zig");
+    _ = @import("frame_tests.zig");
 
     // Imported for semantic analysis only: Zig never type-checks an
     // unreferenced function, and the test step does not link the executor's

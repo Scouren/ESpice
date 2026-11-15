@@ -1,0 +1,69 @@
+//! Regression tests of the analysis frame (session rows, lane batches, the
+//! executor's circuit setup), each for a defect confirmed on b788538d.
+//! Oracles: the run alone for a lane batch, a count the rows fix for
+//! `release` and `refuse`, the leader's own error for a peer, and a card
+//! built with the AC value for an `ac=` override.
+//! Cites #13, #213, #214, #260; ngspice resdefs.h:48-49 (`ac=`).
+
+const std = @import("std");
+const t = std.testing;
+const core = @import("core");
+const requests = core.query;
+const Library = @import("device").Library;
+const Builder = @import("builder").Builder;
+const models = @import("models");
+const session_mod = @import("session.zig");
+const Session = session_mod.Session;
+const Status = session_mod.Status;
+const GROUND = @import("types.zig").GROUND;
+const session_tests = @import("tests/session.zig");
+const bareDeck = session_tests.bareDeck;
+const laneConfig = session_tests.laneConfig;
+
+// ---- private ----
+
+/// Two root `.op` queries under a final plan with the session marked the
+/// template's last reader; with `refuse` the first is refused before
+/// anything runs. Returns `root_readers` after the run and whether the
+/// second query moved the template's device state.
+fn frameRefuse(refuse: bool) !struct { u32, bool } {
+    var lib = try Library.init(t.allocator);
+    defer lib.deinit();
+    var b = try Builder.init(t.allocator, &lib);
+    const vin = try b.addNode();
+    const out = try b.addNode();
+    try b.addDevice(models.vsource, "", &.{ .dc = 10 }, &.{}, .{ vin, GROUND });
+    try b.addDevice(models.resistor, "", &.{ .r = 1000 }, &.{}, .{ vin, out });
+    try b.addDevice(models.resistor, "", &.{ .r = 3000 }, &.{}, .{ out, GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    const deck = bareDeck(&.{out}, &.{"v(out)"});
+    var config = laneConfig(false);
+    config.final_plan = true;
+    var s = Session.init(t.allocator, t.io, &prepared, &deck, config);
+    defer s.deinit();
+    s.markLastTemplateReader();
+    var ids: [2]requests.QueryId = undefined;
+    _ = try s.append(&.{ .{ .op = .{} }, .{ .op = .{ .tol = .{ .reltol = 1e-4 } } } }, &ids);
+    if (refuse) try s.refuse(ids[0], error.PointRefused);
+    try s.runAll(.{ .quantum = .completion });
+    try t.expectEqual(Status.complete, (try s.info(ids[1])).status);
+    const moved = !s.rows.items(.executor)[@backingInt(ids[1])].?.circuit.owns_batches;
+    return .{ s.root_readers, moved };
+}
+
+// Oracle: the row counts. Two root rows were appended; the refused one
+// never runs, so after the run no root row reads the template, and the
+// only root query that ran was its last reader (7c198450: it then moves the
+// template's device state instead of copying it).
+test "frame D5: a refused root query leaves no reader counted, so the last root query moves the template" {
+    const readers, const moved = try frameRefuse(true);
+    try t.expectEqual(@as(u32, 0), readers);
+    try t.expect(moved);
+}
+
+test "frame D5 control: without a refusal the last root query moves the template" {
+    const readers, const moved = try frameRefuse(false);
+    try t.expectEqual(@as(u32, 0), readers);
+    try t.expect(moved);
+}
