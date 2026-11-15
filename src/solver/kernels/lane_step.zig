@@ -416,13 +416,13 @@ pub fn stepEndA(s: anytype, gate: lk.Gate, query: u32, lte: [2]f64, ops: anytype
         s.event = step_idle;
         return;
     }
-    if (gate.bits & 32 != 0) {
+    if (gate.bits & lk.gate_handback != 0) {
         s.status = step_parked;
         s.event = step_idle;
         return;
     }
-    const singular = gate.bits & 8 != 0;
-    const converged = !singular and gate.bits & 4 != 0;
+    const singular = gate.bits & lk.gate_singular != 0;
+    const converged = !singular and gate.bits & lk.gate_converged != 0;
     const iterations: u64 = if (singular) 0 else @min(gate.iterations, s.max_iter);
     const t = s.t;
     const dt = s.dt;

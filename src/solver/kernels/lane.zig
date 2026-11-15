@@ -41,6 +41,7 @@
 //! - `pub const stepEndB = lane_step.stepEndB`
 //! - `pub const lteFix = lane_lte.lteFix`, `pub const lte_zero_src = lane_lte.lte_zero_src`
 //! - `pub const Gate = extern struct`
+//! - `pub const gate_active: u32 = 1`, `gate_init_fix = 2`, `gate_converged = 4`, `gate_singular = 8`, `gate_passed = 16`, `gate_handback = 32`
 //! - `pub const NewtonOpts = extern struct`
 //! - `pub const SimState = extern struct`
 //! - `pub fn Bodies(comptime P: fn (type) type) type`
@@ -231,6 +232,25 @@ pub const NewtonOpts = extern struct {
     /// the launch. Zero: `gmin` for every lane and scale 1.
     per_lane: u32 = 0,
 };
+
+/// `Gate.bits`: the lane is still in this Newton solve.
+pub const gate_active: u32 = 1;
+
+/// `Gate.bits`: the INITFIX pass is still to run.
+pub const gate_init_fix: u32 = 2;
+
+/// `Gate.bits`: the lane converged.
+pub const gate_converged: u32 = 4;
+
+/// `Gate.bits`: the lane's factor failed.
+pub const gate_singular: u32 = 8;
+
+/// `Gate.bits`: the plausibility and residual gates passed this tick.
+pub const gate_passed: u32 = 16;
+
+/// `Gate.bits`: a device asked to reject the step or bound the next one,
+/// which hands the lane back to the host.
+pub const gate_handback: u32 = 32;
 
 comptime {
     // Passed by value to the tick kernels, which compile this same
