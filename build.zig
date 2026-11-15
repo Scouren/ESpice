@@ -384,6 +384,50 @@ pub fn build(b: *Build) void {
     const nldump = b.addExecutable(.{ .name = "nldump", .root_module = M.make(b.path("tools/nldump.zig"), &.{ .{ .name = "core", .module = g.core }, .{ .name = "netlist", .module = g.netlist } }), .use_llvm = use_llvm });
     b.step("nldump", "Install nldump, the reader's golden: one hash of the parsed netlist per deck").dependOn(&b.addInstallArtifact(nldump, .{}).step);
 
+    // The golden of binding and planning, and the oracle that compares two
+    // input texts for one circuit (TESTING.md): `prepdump DECK...` prints
+    // one row per deck, the full and the semantic hash of its bound
+    // circuit, plan, report and unreached rows. Test-root `.hdl` paths
+    // (HdlPaths), so it runs from the build root and is the same bytes in
+    // every worktree. `zig build goldens` runs it over the corpus, one
+    // process per deck (tools/golden.sh), and reruns when it or a corpus
+    // file changes; the `.hdl` loader's build cache under /tmp is the one
+    // undeclared thing it reads and writes.
+    const prepdump_imports = [_]Import{
+        .{ .name = "core", .module = g.core },
+        .{ .name = "netlist", .module = g.netlist },
+        .{ .name = "frontend", .module = g.tests.frontend },
+    };
+    // Its leaves have tests of their own, without the device objects.
+    for ([_]*Build.Step.Run{
+        t.run(M.make(b.path("tools/flat_name.zig"), &.{}), &.{}, false),
+        t.run(M.make(b.path("tools/prepdump_text.zig"), &.{}), &.{}, false),
+        t.run(M.make(b.path("tools/prepdump_value.zig"), prepdump_imports[0..1]), &.{}, false),
+    }) |r| test_step.dependOn(&r.step);
+    const prepdump_mod = M.make(b.path("tools/prepdump.zig"), &prepdump_imports);
+    prepdump_mod.link_libc = true;
+    for (g.objs) |o| prepdump_mod.addObject(o);
+    const prepdump = b.addExecutable(.{ .name = "prepdump", .root_module = prepdump_mod, .use_llvm = exe.use_llvm, .use_lld = exe.use_lld });
+    b.step("prepdump", "Install prepdump: the hashes of a deck's bound circuit, plan, report and unreached rows").dependOn(&b.addInstallArtifact(prepdump, .{}).step);
+    // Type-checked alone and without a binary, as a test root is (`check-<root>`).
+    const prepdump_check_mod = M.make(b.path("tools/prepdump.zig"), &prepdump_imports);
+    prepdump_check_mod.link_libc = true;
+    const prepdump_check = b.addExecutable(.{ .name = "check", .root_module = prepdump_check_mod, .use_llvm = false });
+    t.check.dependOn(&prepdump_check.step);
+    b.step("check-tools-prepdump", "Type-check tools/prepdump.zig alone (the edit loop)").dependOn(&prepdump_check.step);
+    const goldens = b.addSystemCommand(&.{"bash"});
+    goldens.setCwd(b.path("."));
+    goldens.addFileArg(b.path("tools/golden.sh"));
+    goldens.addArgs(&.{ "run", "--zig", b.graph.zig_exe });
+    goldens.addArtifactArg2(prepdump, .{});
+    goldens.addArg("tests/conformance/tests/netlist");
+    for (test_data) |f| goldens.addFileInput(f);
+    const goldens_step = b.step("goldens", "Write zig-out/golden/golden-{bound,plan,report,rows}.tsv: prepdump over the SPICE corpus");
+    for ([_][]const u8{ "bound", "plan", "report", "rows" }) |dump| {
+        const file = goldens.addOutputFileArg2(b.fmt("golden-{s}.tsv", .{dump}), .{});
+        goldens_step.dependOn(&b.addInstallFile(file, b.fmt("golden/golden-{s}.tsv", .{dump})).step);
+    }
+
     checkModuleGraph(b, exe.root_module);
     checkModuleGraph(b, c_api_mod);
 }
