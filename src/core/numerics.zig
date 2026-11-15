@@ -22,6 +22,9 @@
 //! - `pub fn sum(buf: []const f64) f64`
 //! - `pub fn normInf(buf: []const f64) f64`
 //! - `pub fn norm2(buf: []const f64) f64`
+//! - `pub fn choleskyFactor(a: []f64, n: usize, floor: f64) bool`
+//! - `pub fn choleskyForward(l: []const f64, n: usize, b: []f64) void`
+//! - `pub fn choleskyBackward(l: []const f64, n: usize, b: []f64) void`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -316,6 +319,58 @@ pub fn norm2(buf: []const f64) f64 {
     return amax * @sqrt(acc);
 }
 
+/// Factors the symmetric positive definite `a` (n x n, row-major) in place
+/// as L·Lᵀ: L replaces the diagonal and the lower triangle, and the strict
+/// upper triangle is left alone. False, with `a` partly overwritten, when a
+/// pivot is not above `floor`: 0 refuses a matrix that is not positive
+/// definite, a positive floor one too close to singular, a NaN floor every
+/// matrix. O(n³), every sum in index order. Asserts that `a` holds n·n
+/// entries and that `floor` is not negative.
+pub fn choleskyFactor(a: []f64, n: usize, floor: f64) bool {
+    assert(a.len == n * n);
+    assert(!(floor < 0));
+    for (0..n) |j| {
+        var d = a[j * n + j];
+        for (0..j) |k| d -= a[j * n + k] * a[j * n + k];
+        if (!(d > floor)) return false;
+        d = @sqrt(d);
+        a[j * n + j] = d;
+        for (j + 1..n) |i| {
+            var v = a[i * n + j];
+            for (0..j) |k| v -= a[i * n + k] * a[j * n + k];
+            a[i * n + j] = v / d;
+        }
+    }
+    return true;
+}
+
+/// Solves L·y = b in place of `b`, L being the lower triangle that
+/// `choleskyFactor` left in `l`. Asserts n·n entries in `l` and n in `b`.
+pub fn choleskyForward(l: []const f64, n: usize, b: []f64) void {
+    assert(l.len == n * n);
+    assert(b.len == n);
+    for (0..n) |i| {
+        var v = b[i];
+        for (0..i) |k| v -= l[i * n + k] * b[k];
+        b[i] = v / l[i * n + i];
+    }
+}
+
+/// Solves Lᵀ·x = y in place of `b`: after `choleskyForward` on the same
+/// `b`, it holds the solution of A·x = b. Asserts n·n entries in `l` and n
+/// in `b`.
+pub fn choleskyBackward(l: []const f64, n: usize, b: []f64) void {
+    assert(l.len == n * n);
+    assert(b.len == n);
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        var v = b[i];
+        for (i + 1..n) |k| v -= l[k * n + i] * b[k];
+        b[i] = v / l[i * n + i];
+    }
+}
+
 // ---- private ----
 
 /// Reduces `fold_lanes` accumulators by pairwise halving, a fixed order.
@@ -517,4 +572,33 @@ test "norm2 agrees with the plain square root of the ordered sum, and scales by 
             try t.expectApproxEqRel(@abs(c) * base, norm2(y[0..len]), 1e-13);
         }
     }
+}
+
+test "choleskyFactor and its solves: a system worked by hand, to the bit" {
+    // Oracle: by hand, in exact binary arithmetic. L = [2 0 0; 1 2 0;
+    // 0.5 1.5 1] gives A = L·Lᵀ = [4 2 1; 2 5 3.5; 1 3.5 3.5], and
+    // x = [1, -2, 4] gives b = A·x = [4, 6, 8]; the forward solve leaves
+    // y = [2, 2, 4]. Every intermediate is a dyadic rational, so each
+    // equality is exact.
+    var a = [_]f64{ 4, 2, 1, 2, 5, 3.5, 1, 3.5, 3.5 };
+    try std.testing.expect(choleskyFactor(&a, 3, 0));
+    // The lower triangle is L; the strict upper triangle is A's, untouched.
+    try std.testing.expectEqualSlices(f64, &.{ 2, 2, 1, 1, 2, 3.5, 0.5, 1.5, 1 }, &a);
+    var b = [_]f64{ 4, 6, 8 };
+    choleskyForward(&a, 3, &b);
+    try std.testing.expectEqualSlices(f64, &.{ 2, 2, 4 }, &b);
+    choleskyBackward(&a, 3, &b);
+    try std.testing.expectEqualSlices(f64, &.{ 1, -2, 4 }, &b);
+    // Indefinite (eigenvalues 3 and -1): the second pivot is 1 - 4 = -3.
+    var indefinite = [_]f64{ 1, 2, 2, 1 };
+    try std.testing.expect(!choleskyFactor(&indefinite, 2, 0));
+    // A pivot at the floor is refused; above it, kept: sqrt(0.25) = 0.5.
+    var thin = [_]f64{ 1, 0, 0, 0.25 };
+    try std.testing.expect(!choleskyFactor(&thin, 2, 0.25));
+    thin = .{ 1, 0, 0, 0.25 };
+    try std.testing.expect(choleskyFactor(&thin, 2, 0.125));
+    try std.testing.expectEqual(@as(f64, 0.5), thin[3]);
+    // A NaN floor refuses, as a NaN pivot does: no comparison holds.
+    thin = .{ 1, 0, 0, 0.25 };
+    try std.testing.expect(!choleskyFactor(&thin, 2, std.math.nan(f64)));
 }
