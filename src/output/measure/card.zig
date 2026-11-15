@@ -315,7 +315,8 @@ fn evaluateCont(out: *Writer, card: core.Measure, w: Wave) Error!f64 {
                 one.second = nth(m.second, k) orelse break;
             },
             .when => one.first = nth(m.first, k) orelse break,
-            else => return evaluate(out, one, w), // else: a function without event vectors runs once
+            // A function without event vectors runs once.
+            .avg, .min, .max, .min_at, .max_at, .pp, .rms, .integ, .param, .err, .err1, .err2, .err3, .thd, .snr, .sndr, .enob, .sfdr, .em_avg, .jitter, .check_slew, .check_forbid, .check_require, .check_level, .dout => return evaluate(out, one, w),
         }
         const v = evaluate(out, one, w) catch |e| switch (e) {
             error.OutOfInterval => break,

@@ -349,7 +349,8 @@ fn start(s: *Stream, m: core.Measure, c: *Card, data: []const f64) void {
         .rms, .integ => c.scans[0] = .init(w, a, .{ .integ = .{ .c = Wave.bounds(a), .rms = m.func == .rms } }, .none),
         .em_avg => c.scans[0] = .init(w, a, .{ .em_avg = .{ .c = a } }, .none),
         .err, .err1, .err2, .err3 => c.scans[0] = .init(w, a, .{ .rel_error = .{ .c = a, .dc = false, .func = m.func } }, .column),
-        else => unreachable, // else: `ruleOf` gives every other function `.end`
+        // `ruleOf` gives PARAM `.param`, which returned above, and the others `.end`.
+        .param, .jitter, .thd, .snr, .sndr, .enob, .sfdr, .check_slew, .check_forbid, .check_require, .check_level, .dout => unreachable,
     }
     c.n = 1;
     s.catchUp(c, data);

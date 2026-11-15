@@ -46,7 +46,8 @@ pub fn ruleOf(measures: []const core.Measure, i: usize) Rule {
         // The value at the event reads rows before it, as far back as a
         // window start or the last event.
         .find, .deriv => m.first.at == core.measure_no_at and (m.second.td != 0 or m.second.from != 0 or card.lastEvent(m.second)),
-        else => false, // else: every other function reads each row once
+        // Every other function reads each row once.
+        .when, .avg, .min, .max, .min_at, .max_at, .pp, .rms, .integ, .param, .err, .err1, .err2, .err3, .thd, .snr, .sndr, .enob, .sfdr, .em_avg, .jitter, .check_slew, .check_forbid, .check_require, .check_level, .dout => false,
     };
     const by_rows: Rule = if (recorded) .replay else .scan;
     return switch (m.func) {
@@ -54,7 +55,8 @@ pub fn ruleOf(measures: []const core.Measure, i: usize) Rule {
         .when, .trig_targ, .avg, .min, .max, .min_at, .max_at, .pp, .rms, .integ, .em_avg, .err, .err1, .err2, .err3 => by_rows,
         // A bare FIND reads a one-row plot.
         .find, .deriv => if (m.first.at != core.measure_no_at or at_ref or m.second.vec.len != 0) by_rows else .end,
-        else => .end, // else: JITTER, the FFT figures, the checks and DOUT read the whole run
+        // JITTER, the FFT figures, the checks and DOUT read the whole run.
+        .jitter, .thd, .snr, .sndr, .enob, .sfdr, .check_slew, .check_forbid, .check_require, .check_level, .dout => .end,
     };
 }
 
