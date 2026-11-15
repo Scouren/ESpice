@@ -12,7 +12,10 @@
 //! - `pub fn write(io: Io, path: []const u8, format: Format, plot: Plot) Error!void`
 //! - `pub fn isDevice(io: Io, path: []const u8) bool`
 //! - `pub fn concatenates(format: Format) bool`
+//! - `pub fn hasRows(format: Format) bool`
 //! - `pub fn encode(w: *Io.Writer, format: Format, plot: Plot) Io.Writer.Error!void`
+//! - `pub fn writeHeader(w: *Io.Writer, format: Format, plot: Plot) Io.Writer.Error!void`
+//! - `pub fn writeRows(w: *Io.Writer, format: Format, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void`
 
 const std = @import("std");
 const Io = std.Io;
@@ -26,6 +29,22 @@ const Plot = plots.Plot;
 /// with what it was sent.
 pub const Error = plots.ValidationError || Io.File.OpenError || Io.Dir.CreateFileAtomicError ||
     Io.File.Atomic.ReplaceError || Io.Writer.Error;
+
+/// The file that writes each format, one row per `Format` tag. A tag with
+/// no row here fails to compile where the functions below look it up. Each
+/// file declares `concatenates` and `encode`; the row formats also declare
+/// `writeHeader` and `writeRows`.
+const by_format = .{
+    .binary = @import("rawfile.zig"),
+    .ascii = @import("ascii_raw.zig"),
+    .csv = @import("csv.zig"),
+    .touchstone = @import("touchstone.zig"),
+    .psf = @import("psf.zig"),
+    .fsdb = @import("fsdb.zig"),
+    .sst2 = @import("sst2.zig"),
+    .citi = @import("citifile.zig"),
+    .print = @import("spice_print.zig"),
+};
 
 /// Replaces `path` with `plot` encoded as `format`.
 pub fn write(io: Io, path: []const u8, format: Format, plot: Plot) Error!void {
@@ -60,8 +79,16 @@ pub fn isDevice(io: Io, path: []const u8) bool {
 /// formats hold one dataset per file.
 pub fn concatenates(format: Format) bool {
     return switch (format) {
-        .binary, .ascii, .print => true,
-        .csv, .touchstone, .psf, .fsdb, .sst2, .citi => false,
+        inline else => |f| @field(by_format, @tagName(f)).concatenates,
+    };
+}
+
+/// Whether `format` is written as a header, then rows: the formats a side
+/// stream can fill row by row (`writeHeader`, `writeRows`). The others are
+/// written whole, by `encode` alone.
+pub fn hasRows(format: Format) bool {
+    return switch (format) {
+        inline else => |f| @hasDecl(@field(by_format, @tagName(f)), "writeRows"),
     };
 }
 
@@ -71,15 +98,34 @@ pub fn concatenates(format: Format) bool {
 pub fn encode(w: *Io.Writer, format: Format, plot: Plot) Io.Writer.Error!void {
     assert(plot.result.varnames.len > 0 or format == .binary);
     return switch (format) {
-        .binary => @import("rawfile.zig").encode(w, plot),
-        .ascii => @import("ascii_raw.zig").encode(w, plot),
-        .csv => @import("csv.zig").encode(w, plot),
-        .touchstone => @import("touchstone.zig").encode(w, plot),
-        .psf => @import("psf.zig").encode(w, plot),
-        .fsdb => @import("fsdb.zig").encode(w, plot),
-        .sst2 => @import("sst2.zig").encode(w, plot),
-        .citi => @import("citifile.zig").encode(w, plot),
-        .print => @import("spice_print.zig").encode(w, plot),
+        inline else => |f| @field(by_format, @tagName(f)).encode(w, plot),
+    };
+}
+
+/// Writes what `encode` writes before `plot`'s points, reading no samples.
+/// Asserts `hasRows(format)`.
+pub fn writeHeader(w: *Io.Writer, format: Format, plot: Plot) Io.Writer.Error!void {
+    assert(hasRows(format));
+    assert(plot.result.varnames.len > 0 or format == .binary);
+    return switch (format) {
+        inline else => |f| {
+            const file = @field(by_format, @tagName(f));
+            return if (@hasDecl(file, "writeRows")) file.writeHeader(w, plot) else unreachable;
+        },
+    };
+}
+
+/// Writes the points in `rows` (`plot.stride()` f64s each), the first
+/// numbered `first`, as `encode` writes them after the header. Asserts
+/// `hasRows(format)` and that `rows` holds whole points.
+pub fn writeRows(w: *Io.Writer, format: Format, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void {
+    assert(hasRows(format));
+    assert(rows.len % @max(plot.stride(), 1) == 0);
+    return switch (format) {
+        inline else => |f| {
+            const file = @field(by_format, @tagName(f));
+            return if (@hasDecl(file, "writeRows")) file.writeRows(w, plot, first, rows) else unreachable;
+        },
     };
 }
 
@@ -125,4 +171,44 @@ test "write replaces the file" {
     const got = try tmp.dir.readFileAlloc(io, "out.txt", a, .unlimited);
     defer a.free(got);
     try std.testing.expectEqualStrings(one.written(), got);
+}
+
+test "each format's file states whether it concatenates and whether it writes rows" {
+    // Oracle: the two hand-written switches this table replaces, as they
+    // stood at b788538d: `concatenates` (ngspice writes every plot of a deck
+    // into one raw file, and a .print listing is a sequence of tables) and
+    // `Session.sideFormat` (the formats that are a header, then rows).
+    const concatenating = [_]Format{ .binary, .ascii, .print };
+    const with_rows = [_]Format{ .binary, .ascii, .csv, .print };
+    inline for (@typeInfo(Format).@"enum".field_values) |value| {
+        const format: Format = @fromBackingInt(@intCast(value));
+        try std.testing.expectEqual(std.mem.indexOfScalar(Format, &concatenating, format) != null, concatenates(format));
+        try std.testing.expectEqual(std.mem.indexOfScalar(Format, &with_rows, format) != null, hasRows(format));
+    }
+}
+
+test "a header, then rows in two calls, are the bytes of the whole plot" {
+    // Oracle: metamorphic. `encode` of the whole plot is the reference; the
+    // rows are handed over one point, then the other two, as a side stream
+    // hands them over in chunks.
+    const a = std.testing.allocator;
+    const data = [_]f64{ 0, 1.5, -2, 0.25, 1e-9, 3, 4, -0.5, 2e-9, 5, 6, 7 };
+    for ([_]Format{ .binary, .ascii, .csv, .print }) |format| for ([_]bool{ false, true }) |complex| {
+        const plot: Plot = .{ .title = "t", .result = .{
+            .plotname = "p",
+            .varnames = if (complex) &.{ "frequency", "v(a)" } else &.{ "time", "v(a)", "i(b)", "v(c)" },
+            .is_complex = complex,
+            .npoints = 3,
+            .data = &data,
+        } };
+        var whole: Io.Writer.Allocating = .init(a);
+        defer whole.deinit();
+        try encode(&whole.writer, format, plot);
+        var parts: Io.Writer.Allocating = .init(a);
+        defer parts.deinit();
+        try writeHeader(&parts.writer, format, plot);
+        try writeRows(&parts.writer, format, plot, 0, data[0..4]);
+        try writeRows(&parts.writer, format, plot, 1, data[4..]);
+        try std.testing.expectEqualSlices(u8, whole.written(), parts.written());
+    };
 }

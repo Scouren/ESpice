@@ -125,8 +125,10 @@ pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Claus
         .check_level => n = try levelViolations(w, out, name, c, k, x, y),
         .dout => for (k.expect) |e| {
             const v = try w.valueAt(c, e[0]);
+            // A NaN `v` (a time outside the run) is neither state: both
+            // comparisons are false, so it is a violation whichever is expected.
             const one = if (k.lo == k.hi) v > k.hi else v >= k.hi;
-            const zero = if (k.lo == k.hi) !one else v <= k.lo;
+            const zero = v <= k.lo;
             if (if (e[1] == 1) one else zero) continue;
             n += 1;
             try out.print("  {s} violation: expected {d} at {f}, got {f}\n", .{ name, @as(u8, @intFromFloat(e[1])), sci(e[0], 6), sci(v, 6) });
@@ -139,7 +141,9 @@ pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Claus
 // ---- private ----
 
 /// `check_level`: excursions out of [min, max] inside the window lasting
-/// past `dur` (every one when `dur` is 0).
+/// past `dur` (every one when `dur` is 0). An excursion is clipped to the
+/// window: it starts no earlier than `c.from` and ends no later than a
+/// nonzero `c.to`.
 fn levelViolations(w: Wave, out: *Writer, name: []const u8, c: Clause, k: core.Check, x: columns.Column, y: columns.Waveform) Error!u32 {
     var n: u32 = 0;
     var entered: ?f64 = null;
@@ -148,9 +152,17 @@ fn levelViolations(w: Wave, out: *Writer, name: []const u8, c: Clause, k: core.C
         const live = x.get(i) >= c.from and (c.to == 0 or x.get(i) <= c.to);
         const outside = live and (v < k.min or v > k.max);
         if (outside and entered == null) {
-            entered = if (i == 0) x.get(0) else crossing(x.get(i - 1), y.get(i - 1), x.get(i), v, if (v > k.max) k.max else k.min);
+            // It starts where the waveform left the band, or at the window's
+            // start when it was already out of the band there.
+            const prev_in = i > 0 and y.get(i - 1) >= k.min and y.get(i - 1) <= k.max;
+            const start = if (i == 0) x.get(0) else if (prev_in) crossing(x.get(i - 1), y.get(i - 1), x.get(i), v, if (v > k.max) k.max else k.min) else x.get(i - 1);
+            entered = @max(start, c.from);
         } else if (!outside and entered != null) {
-            const left = crossing(x.get(i - 1), y.get(i - 1), x.get(i), v, if (y.get(i - 1) > k.max) k.max else k.min);
+            // It ends where the waveform came back, or at the window's end
+            // when it was still out of the band there.
+            const back_in = v >= k.min and v <= k.max;
+            const end = if (back_in) crossing(x.get(i - 1), y.get(i - 1), x.get(i), v, if (y.get(i - 1) > k.max) k.max else k.min) else x.get(i);
+            const left = if (c.to != 0) @min(end, c.to) else end;
             if (left - entered.? > k.dur or k.dur == 0) {
                 n += 1;
                 try out.print("  {s} violation: from {f} to {f}\n", .{ name, sci(entered.?, 6), sci(left, 6) });
@@ -193,4 +205,68 @@ test "a slow edge, a forbidden edge and a level excursion each count once" {
     out = .fixed(&buf);
     try std.testing.expectEqual(1, try violations(w, &out, "l", d, .{}, .check_level, .{ .min = 0, .max = 0.75 }));
     try std.testing.expectEqualStrings("  l violation: from 2.500000e+00 to the end\n", out.buffered());
+}
+
+test "DOUT counts a state it cannot read, whichever state is expected" {
+    // Oracle, by hand: v(q) is 1 V at every sample of t = 0..4. A state
+    // expected at t = 9, outside the run, has no sample to compare, and a
+    // comparison that cannot be made is a violation for 0 and for 1 alike,
+    // with one threshold as with two. Inside the run (t = 2) only the wrong
+    // state, 0, is a violation.
+    const data = [_]f64{ 0, 1, 1, 1, 2, 1, 3, 1, 4, 1 };
+    const r: core.Result = .{ .plotname = "t", .varnames = &.{ "time", "v(q)" }, .is_complex = false, .npoints = 5, .data = &data };
+    const w: Wave = .{ .result = r, .analysis = .tran };
+    const q: Clause = .{ .vec = "v(q)" };
+    // lo, hi, time, expected state, violations.
+    const cases = [_][5]f64{
+        .{ 0.5, 0.5, 9, 0, 1 },
+        .{ 0.5, 0.5, 9, 1, 1 },
+        .{ 0.3, 0.7, 9, 0, 1 },
+        .{ 0.3, 0.7, 9, 1, 1 },
+        .{ 0.5, 0.5, 2, 0, 1 },
+        .{ 0.5, 0.5, 2, 1, 0 },
+    };
+    for (cases) |case| {
+        var buf: [256]u8 = undefined;
+        var out: Writer = .fixed(&buf);
+        const expect = [_][2]f64{.{ case[2], case[3] }};
+        const check: core.Check = .{ .lo = case[0], .hi = case[1], .expect = &expect };
+        const want: u32 = @intFromFloat(case[4]);
+        try std.testing.expectEqual(want, try violations(w, &out, "d", q, .{}, .dout, check));
+    }
+}
+
+test "a level excursion is clipped to the window it is checked in" {
+    // Oracle, by hand. v(a) = 2 + 0.1 t on t = 0..4 is above max = 1 at
+    // every sample, so in the window [1.5, 2.5] it is out of band from the
+    // window's start to its end: one excursion, 1.5 to 2.5, 1.0 long. It
+    // counts when every excursion does (dur = 0) and when one must last past
+    // 0.5; not when one must last past 2.
+    // v(c) = 0, 2, 0, 0, 0 is above 1 from t = 0.5 to t = 1.5 (the crossings
+    // of its two ramps). A window holding both keeps both; a window that
+    // starts at 0.75 or ends at 1.25 cuts the excursion there.
+    const data = [_]f64{ 0, 2, 0, 1, 2.1, 2, 2, 2.2, 0, 3, 2.3, 0, 4, 2.4, 0 };
+    const r: core.Result = .{ .plotname = "t", .varnames = &.{ "time", "v(a)", "v(c)" }, .is_complex = false, .npoints = 5, .data = &data };
+    const w: Wave = .{ .result = r, .analysis = .tran };
+    const band: core.Check = .{ .max = 1 };
+    var buf: [256]u8 = undefined;
+    var out: Writer = .fixed(&buf);
+    const a: Clause = .{ .vec = "v(a)", .from = 1.5, .to = 2.5 };
+    try std.testing.expectEqual(1, try violations(w, &out, "b", a, .{}, .check_level, band));
+    try std.testing.expectEqualStrings("  b violation: from 1.500000e+00 to 2.500000e+00\n", out.buffered());
+    out = .fixed(&buf);
+    try std.testing.expectEqual(1, try violations(w, &out, "b", a, .{}, .check_level, .{ .max = 1, .dur = 0.5 }));
+    out = .fixed(&buf);
+    try std.testing.expectEqual(0, try violations(w, &out, "b", a, .{}, .check_level, .{ .max = 1, .dur = 2 }));
+    const cases = [_]struct { f64, f64, []const u8 }{
+        .{ 0.25, 3.5, "  b violation: from 5.000000e-01 to 1.500000e+00\n" },
+        .{ 0.75, 3.5, "  b violation: from 7.500000e-01 to 1.500000e+00\n" },
+        .{ 0.25, 1.25, "  b violation: from 5.000000e-01 to 1.250000e+00\n" },
+    };
+    for (cases) |case| {
+        out = .fixed(&buf);
+        const c: Clause = .{ .vec = "v(c)", .from = case[0], .to = case[1] };
+        try std.testing.expectEqual(1, try violations(w, &out, "b", c, .{}, .check_level, band));
+        try std.testing.expectEqualStrings(case[2], out.buffered());
+    }
 }

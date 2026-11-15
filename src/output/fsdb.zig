@@ -7,12 +7,16 @@
 //! is required.
 //!
 //! Contents:
+//! - `pub const concatenates = false`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 
 const std = @import("std");
 const Io = std.Io;
 const assert = std.debug.assert;
 const Plot = @import("plot.zig").Plot;
+
+/// One dataset per file.
+pub const concatenates = false;
 
 const magic = "FSDB";
 const version: u32 = 0x0300;

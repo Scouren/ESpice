@@ -7,6 +7,7 @@
 //! more. Match a real HSPICE file when a reader rejects this one.
 //!
 //! Contents:
+//! - `pub const concatenates = false`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 
 const std = @import("std");
@@ -16,6 +17,9 @@ const plots = @import("plot.zig");
 const Plot = plots.Plot;
 
 const names_max = plots.sst2_names_max;
+
+/// One dataset per file.
+pub const concatenates = false;
 
 /// Width of one name slot; names are cut to 15 bytes plus a NUL.
 const name_slot = 16;

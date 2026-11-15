@@ -22,6 +22,7 @@
 //! - `pub fn portCount(schema: Schema) ValidationError!u32`
 //! - `pub fn sStart(names: []const []const u8) usize`
 //! - `pub fn sParameter(name: []const u8) ?[2]u32`
+//! - `pub fn parseFormat(s: []const u8) ?Format`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -99,6 +100,17 @@ pub const QueryError = error{
     /// sst2 or fsdb past its fixed limits.
     FormatLimitExceeded,
 };
+
+const format_names: std.StaticStringMap(Format) = .initComptime(.{
+    .{ "binary", .binary },         .{ "raw", .binary },
+    .{ "ascii", .ascii },           .{ "csv", .csv },
+    .{ "touchstone", .touchstone }, .{ "snp", .touchstone },
+    .{ "s2p", .touchstone },        .{ "psf", .psf },
+    .{ "fsdb", .fsdb },             .{ "sst2", .sst2 },
+    .{ "hspice", .sst2 },           .{ "citi", .citi },
+    .{ "citifile", .citi },         .{ "print", .print },
+    .{ "text", .print },
+});
 
 /// Checks that `format` can hold `plot`: `validateSchema`, then the data
 /// length, fsdb's string limits and Touchstone's `z0`. Every encoder assumes
@@ -204,6 +216,12 @@ pub fn sParameter(name: []const u8) ?[2]u32 {
     return .{ m, n };
 }
 
+/// Returns the `Format` a user-facing format name or alias names, or null
+/// for an unknown name so the caller owns the diagnostic.
+pub fn parseFormat(s: []const u8) ?Format {
+    return format_names.get(s);
+}
+
 // ---- private ----
 
 fn sampleCount(schema: Schema, npoints: usize) ValidationError!usize {
@@ -223,6 +241,13 @@ fn citiLayout(schema: Schema) ValidationError!void {
         found = true;
     }
     if (!found) return error.NotSParameterData;
+}
+
+test "every Format arm is reachable by its own name" {
+    const info = @typeInfo(Format).@"enum";
+    inline for (info.field_names, info.field_values) |name, value| {
+        try std.testing.expectEqual(@as(?Format, @fromBackingInt(@intCast(value))), parseFormat(name));
+    }
 }
 
 test "output schemas validate unknown sizes, checked dimensions and S-parameter layout" {

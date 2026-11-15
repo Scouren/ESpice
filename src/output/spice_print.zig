@@ -3,21 +3,25 @@
 //! Cites: none (SPICE3 listing layout, as ngspice's `print` shows it).
 //!
 //! Contents:
+//! - `pub const concatenates = true`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 //! - `pub fn writeHeader(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
-//! - `pub fn writeRows(w: *Io.Writer, stride: usize, first: usize, rows: []const f64) Io.Writer.Error!void`
+//! - `pub fn writeRows(w: *Io.Writer, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void`
 
 const std = @import("std");
 const Io = std.Io;
 const assert = std.debug.assert;
 const Plot = @import("plot.zig").Plot;
 
+/// A `.print` listing is a sequence of tables, each led by its plot line.
+pub const concatenates = true;
+
 /// Writes `plot`, which must have passed `plot.validatePlot(.print, ...)`.
 /// Asserts that it has variables and one sample row per point.
 pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
     assert(plot.result.data.len == plot.result.npoints * plot.stride());
     try writeHeader(w, plot);
-    try writeRows(w, plot.stride(), 0, plot.result.data);
+    try writeRows(w, plot, 0, plot.result.data);
 }
 
 /// Writes the plot line, header row and rule: what `encode` writes before
@@ -36,10 +40,11 @@ pub fn writeHeader(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
     try w.writeByte('\n');
 }
 
-/// Writes the rows of the points in `rows` (`stride` f64s each), the first
-/// numbered `first`: what `encode` writes after the header. Asserts that
-/// `rows` holds whole points.
-pub fn writeRows(w: *Io.Writer, stride: usize, first: usize, rows: []const f64) Io.Writer.Error!void {
+/// Writes the rows of the points in `rows`, the first numbered `first`:
+/// what `encode` writes after the header. Asserts that `rows` holds whole
+/// points of `plot`.
+pub fn writeRows(w: *Io.Writer, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void {
+    const stride = plot.stride();
     assert(stride > 0);
     assert(rows.len % stride == 0);
     for (0..rows.len / stride) |k| {

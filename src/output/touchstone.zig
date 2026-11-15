@@ -3,11 +3,14 @@
 //! Touchstone 1.0 (`# Hz S RI R z0`); ports with different ones write
 //! Touchstone 2.0 with a `[Reference]` line, which 1.0 cannot express. A
 //! two-port result's `.lin` NFMIN, GAMMA_OPT and RN columns follow as the
-//! noise block.
+//! noise block. Three ports and more write one matrix row per line, the
+//! frequency leading the first, at most four pairs to a line.
 //! Cites: Touchstone File Format Specification 2.0 (IBIS, 2009): option
-//! line, `[Two-Port Data Order]`, `[Reference]`, noise parameters.
+//! line, `[Two-Port Data Order]`, `[Reference]`, noise parameters;
+//! Touchstone 1.1 (2003), "Data Lines" and "3-port and 4-port networks".
 //!
 //! Contents:
+//! - `pub const concatenates = false`
 //! - `pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void`
 
 const std = @import("std");
@@ -15,6 +18,13 @@ const Io = std.Io;
 const assert = std.debug.assert;
 const plots = @import("plot.zig");
 const Plot = plots.Plot;
+
+/// One dataset per file.
+pub const concatenates = false;
+
+/// Pairs of network data one data line may hold (Touchstone 1.1, "Data
+/// Lines", rule 1).
+const pairs_per_line = 4;
 
 /// Writes `plot`, which must have passed `plot.validatePlot(.touchstone,
 /// ...)`: the complete matrix `portCount` checks for, and `z0` empty or one
@@ -55,10 +65,11 @@ pub fn encode(w: *Io.Writer, plot: Plot) Io.Writer.Error!void {
             }
             try w.writeByte('\n');
         } else {
-            // n-port: the frequency alone, then one matrix row per line.
-            try w.writeByte('\n');
+            // n-port: the frequency leads the first matrix row, each row
+            // starts a line, and a line holds at most four pairs.
             for (0..n_ports) |m| {
                 for (0..n_ports) |n| {
+                    if (n > 0 and n % pairs_per_line == 0) try w.writeByte('\n');
                     const vi = first + m * n_ports + n;
                     try w.print(" {e} {e}", .{ row[2 * vi], row[2 * vi + 1] });
                 }
@@ -144,7 +155,39 @@ test "Touchstone 1-port, 3-port matrix rows and a mismatched z0" {
         .npoints = 1,
         .data = &data,
     } });
-    try std.testing.expectEqualStrings("! s3p\n# Hz S RI R 75\n0e0\n 2e0 3e0 4e0 5e0 6e0 7e0\n 8e0 9e0 1e1 1.1e1 1.2e1 1.3e1\n 1.4e1 1.5e1 1.6e1 1.7e1 1.8e1 1.9e1\n", w.buffered());
+    // Oracle: Touchstone 1.1, "3-port and 4-port networks": the frequency
+    // leads the first matrix row, `<frequency value> <N11> <N12> <N13>`, and
+    // each further row is a line. scikit-rf 2.2.0 reads this layout back
+    // value for value and refuses the frequency on a line of its own
+    // ("cannot reshape array").
+    try std.testing.expectEqualStrings("! s3p\n# Hz S RI R 75\n0e0 2e0 3e0 4e0 5e0 6e0 7e0\n 8e0 9e0 1e1 1.1e1 1.2e1 1.3e1\n 1.4e1 1.5e1 1.6e1 1.7e1 1.8e1 1.9e1\n", w.buffered());
+}
+
+test "Touchstone wraps a matrix row after four pairs" {
+    // Oracle: Touchstone 1.1, "Data Lines", rule 1: "No more than four pairs
+    // of network data are allowed per data line", and each matrix row starts
+    // a line. The j-th f64 of the plot is j, so the five rows' pairs are
+    // (2,3)..(10,11), (12,13)..(20,21), and so on; scikit-rf 2.2.0 reads the
+    // wrapped rows of a five-port file back value for value.
+    const names = comptime blk: {
+        var n: [26][]const u8 = undefined;
+        n[0] = "frequency";
+        for (0..5) |m| for (0..5) |k| {
+            n[1 + m * 5 + k] = std.fmt.comptimePrint("S({d},{d})", .{ m + 1, k + 1 });
+        };
+        break :blk n;
+    };
+    var data: [2 * 26]f64 = undefined;
+    for (&data, 0..) |*x, i| x.* = @floatFromInt(i);
+    var buf: [1024]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try encode(&w, .{ .title = "s5p", .result = .{ .plotname = "sp", .varnames = &names, .is_complex = true, .npoints = 1, .data = &data } });
+    try std.testing.expectEqualStrings("! s5p\n# Hz S RI R 50\n" ++
+        "0e0 2e0 3e0 4e0 5e0 6e0 7e0 8e0 9e0\n 1e1 1.1e1\n" ++
+        " 1.2e1 1.3e1 1.4e1 1.5e1 1.6e1 1.7e1 1.8e1 1.9e1\n 2e1 2.1e1\n" ++
+        " 2.2e1 2.3e1 2.4e1 2.5e1 2.6e1 2.7e1 2.8e1 2.9e1\n 3e1 3.1e1\n" ++
+        " 3.2e1 3.3e1 3.4e1 3.5e1 3.6e1 3.7e1 3.8e1 3.9e1\n 4e1 4.1e1\n" ++
+        " 4.2e1 4.3e1 4.4e1 4.5e1 4.6e1 4.7e1 4.8e1 4.9e1\n 5e1 5.1e1\n", w.buffered());
 }
 
 test "Touchstone writes the S block past an .sp plot's probes" {
