@@ -51,15 +51,23 @@ test {
     _ = @import("lane/lanes.zig");
     _ = @import("lane/solver.zig");
     _ = @import("lane/system.zig");
+    _ = @import("lane/void_tests.zig");
+    _ = @import("lane/lu_tests.zig");
+    _ = @import("lane/clu_tests.zig");
+    _ = @import("lane/solver_tests.zig");
+    _ = @import("lane/system_tests.zig");
     _ = @import("kernels/lane.zig");
     _ = @import("kernels/frequency.zig");
     _ = @import("kernels/gmres.zig");
     _ = @import("kernels/periodic.zig");
     _ = @import("kernels/lu_lever_tests.zig");
+    _ = @import("kernels/lane_oracle_tests.zig");
+    _ = @import("kernels/lane_step_tests.zig");
     _ = @import("tridiag.zig");
     _ = @import("order.zig");
     _ = @import("bbd.zig");
     _ = @import("subtree.zig");
     _ = @import("jfnk.zig");
     _ = @import("newton_sys.zig");
+    _ = @import("lu_void_tests.zig");
 }

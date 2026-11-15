@@ -2518,7 +2518,7 @@ const LaneLuTests = struct {
         }
     }
 
-    test "LaneLu(W): a void pivot fails every lane and leaves w zero" {
+    test "LaneLu(W): a void pivot is replayed in every lane and leaves w zero" {
         // Unknown 2 appears in no equation: its only structural entry is a
         // zero-valued diagonal, so SparseLu fabricates a unit pivot for it.
         const gpa = testing.allocator;
@@ -2537,8 +2537,7 @@ const LaneLuTests = struct {
         defer ll.deinit(gpa);
         var lvals: [5]LW.V = undefined;
         for (&lvals, vals) |*o, v| o.* = @splat(v);
-        const all: u64 = std.math.maxInt(@Int(.unsigned, W));
-        try testing.expectEqual(all, ll.refactor(LW.Plane{ .col_ptr = &col_ptr, .vals = &lvals }, 1e-12));
+        try testing.expectEqual(@as(u64, 0), ll.refactor(LW.Plane{ .col_ptr = &col_ptr, .vals = &lvals }, 1e-12));
         try expectZero(W, ll.w);
     }
     test "LaneLu(64): the mask reaches bit 63 and a dead lane leaves its neighbours exact" {
@@ -3101,7 +3100,7 @@ const SparseTests = struct {
             const f = r.float(f64) * 8 - 4;
             SparseLu.test_access.scatterAxpy(&got, &idx, &src, 0, @intCast(len), f);
             for (0..len) |p| want[idx[p]] -= src[p] * f;
-            try testing.expectEqualSlices(f64, &want, &got);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(@as([]const f64, &want)), std.mem.sliceAsBytes(@as([]const f64, &got)));
         }
     }
 
@@ -3169,9 +3168,9 @@ const SparseTests = struct {
         const ud = try gpa.dupe(f64, lu.udiag);
         defer gpa.free(ud);
         try lu.refactor(&col_ptr, vals.items, 0);
-        try testing.expectEqualSlices(f64, lx, lu.lx.items);
-        try testing.expectEqualSlices(f64, ux, lu.ux.items);
-        try testing.expectEqualSlices(f64, ud, lu.udiag);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(lx), std.mem.sliceAsBytes(lu.lx.items));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ux), std.mem.sliceAsBytes(lu.ux.items));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ud), std.mem.sliceAsBytes(lu.udiag));
         for (lu.w) |wi| try testing.expectEqual(@as(f64, 0), wi);
 
         // The reach is complete: A x = b holds for the factored system.
@@ -3256,9 +3255,9 @@ const SparseTests = struct {
             const rb = SparseLu.test_access.refactorColumns(&b, &col_ptr, vals, 1e-12);
             if (ra) |_| {
                 try rb;
-                try testing.expectEqualSlices(f64, b.lx.items, a.lx.items);
-                try testing.expectEqualSlices(f64, b.ux.items, a.ux.items);
-                try testing.expectEqualSlices(f64, b.udiag, a.udiag);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(b.lx.items), std.mem.sliceAsBytes(a.lx.items));
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(b.ux.items), std.mem.sliceAsBytes(a.ux.items));
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(b.udiag), std.mem.sliceAsBytes(a.udiag));
                 // Solve: zeros and signed zeros exercise the skip.
                 var rhs: [n]f64 = undefined;
                 for (&rhs, 0..) |*x, i| x.* = switch (i % 5) {
@@ -3325,9 +3324,9 @@ const SparseTests = struct {
         defer fresh.deinit(gpa);
         try lu.factor(gpa, &csc.col_ptr, csc.row_idx[0..csc.nnz()], csc.vals[0..csc.nnz()], 1e-3);
         try fresh.factor(gpa, &csc.col_ptr, csc.row_idx[0..csc.nnz()], csc.vals[0..csc.nnz()], 1e-3);
-        try testing.expectEqualSlices(f64, fresh.lx.items, lu.lx.items);
-        try testing.expectEqualSlices(f64, fresh.ux.items, lu.ux.items);
-        try testing.expectEqualSlices(f64, fresh.udiag, lu.udiag);
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fresh.lx.items), std.mem.sliceAsBytes(lu.lx.items));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fresh.ux.items), std.mem.sliceAsBytes(lu.ux.items));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(fresh.udiag), std.mem.sliceAsBytes(lu.udiag));
     }
 
     test "an off-diagonal pivot hands its diagonal to the column that lost one" {
@@ -3453,91 +3452,18 @@ const LuKernelTests = struct {
     const K = @import("kernels/lu.zig");
     const order = @import("order.zig");
 
-    const Case = struct {
-        n: u32,
-        col_ptr: []u32,
-        row_idx: []u32,
-        q: []u32,
-        fn deinit(c: *Case, gpa: std.mem.Allocator) void {
-            gpa.free(c.col_ptr);
-            gpa.free(c.row_idx);
-            gpa.free(c.q);
-        }
-    };
+    const fx = @import("kernels/lu_lever_tests.zig");
+    const Case = fx.Case;
+    const circuit = fx.circuit;
 
-    /// Circuit-like pattern: random local couplings, a rail node coupled
-    /// to most unknowns (a wide U column once AMD defers it), a branch row
-    /// with a zero diagonal, and a void unknown.
-    fn circuit(gpa: std.mem.Allocator, n: u32, seed: u64) !Case {
-        var rng = std.Random.DefaultPrng.init(seed);
-        const r = rng.random();
-        const v = n - 1;
-        const rail = n - 2;
-        const br = 5;
-        const dense = try gpa.alloc(bool, n * n);
-        defer gpa.free(dense);
-        @memset(dense, false);
-        for (0..n - 1) |j| {
-            dense[j * n + j] = true; // br's diagonal is a structural zero
-            // Couplings stay inside clusters of 6, so the rail's U column
-            // is wide and shallow, the shape the gather form is for.
-            for (0..2) |_| {
-                const i = @min(@as(u32, @intCast(j / 6 * 6)) + r.uintLessThan(u32, 6), n - 3);
-                dense[i * n + j] = true;
-                dense[j * n + i] = true;
-            }
-            if (j % 3 != 0) {
-                dense[rail * n + j] = true;
-                dense[j * n + rail] = true;
-            }
-        }
-        dense[v * n + v] = true;
-        dense[3 * n + v] = true;
-        dense[v * n + 3] = true;
-        dense[br * n + 2] = true;
-        dense[2 * n + br] = true;
-        var rows: std.ArrayList(u32) = .empty;
-        errdefer rows.deinit(gpa);
-        const col_ptr = try gpa.alloc(u32, n + 1);
-        errdefer gpa.free(col_ptr);
-        col_ptr[0] = 0;
-        for (0..n) |j| {
-            for (0..n) |i| if (dense[i * n + j]) try rows.append(gpa, @intCast(i));
-            col_ptr[j + 1] = @intCast(rows.items.len);
-        }
-        const q = try gpa.alloc(u32, n);
-        errdefer gpa.free(q);
-        const ws_buf = try gpa.alloc(u32, order.wsSize(n, col_ptr[n]));
-        defer gpa.free(ws_buf);
-        var ws = order.Ws.init(ws_buf);
-        const row_idx = try rows.toOwnedSlice(gpa);
-        errdefer gpa.free(row_idx);
-        try order.order(n, col_ptr, row_idx, q, &ws);
-        return .{ .n = n, .col_ptr = col_ptr, .row_idx = row_idx, .q = q };
-    }
-
+    /// `fx.values` for a circuit case.
     fn values(c: Case, r: std.Random, vals: []f64) void {
-        const v = c.n - 1;
-        const br = 5;
-        for (0..c.n) |j| for (c.col_ptr[j]..c.col_ptr[j + 1]) |p| {
-            const i = c.row_idx[p];
-            vals[p] = if (i == v or j == v) 0 else if (i == br or j == br) (if (i < j) 1 else if (i > j) -1 else 0) else if (i == j) 4 + r.float(f64) else r.float(f64) - 0.5;
-        };
+        fx.values(c, false, r, vals);
     }
 
-    /// Multiplies by 1e20 every A entry below its pivot (in `lu`'s order) in
-    /// the first step from 40 on that has one, so that step's refactor fails
-    /// the growth limit.
+    /// `fx.growBelowPivot` from step 40 on.
     fn growBelowPivot(c: Case, lu: *const SparseLu, vals: []f64) void {
-        var k: u32 = 40;
-        while (true) : (k += 1) {
-            var hit = false;
-            for (c.col_ptr[c.q[k]]..c.col_ptr[c.q[k] + 1]) |p| if (lu.prow[p] > k) {
-                vals[p] *= 1e20;
-                hit = true;
-            };
-            if (hit) break;
-        }
+        fx.growBelowPivot(c, lu, vals, 40);
     }
 
     /// Refactors `vals` with the oracle and with the kernels (1 and 4

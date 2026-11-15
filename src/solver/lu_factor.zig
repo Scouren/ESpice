@@ -13,7 +13,8 @@
 //! - `pub fn holdScratch(self: *SparseLu, gpa: Allocator) Allocator.Error!void`
 //! - `pub fn dropScratch(self: *SparseLu, gpa: Allocator) void`
 //! - `pub fn factorPass(self: *SparseLu, gpa: Allocator, col_ptr: []const u32, row_idx: []const u32, vals: []const f64, pivot_tol: f64, cap: usize, keep_prev: bool) SparseLu.FactorError!bool`
-//! - `pub fn voidUnknown(self: *const SparseLu, col_ptr: []const u32, row_idx: []const u32, vals: []const f64, c: u32) bool`
+//! - `pub var void_work: u64 = 0`
+//! - `pub fn voidUnknown(self: *const SparseLu, col_ptr: []const u32, vals: []const f64, c: u32) bool`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -32,6 +33,10 @@ const lu_census = @import("lu_census.zig");
 pub const scratch_u32 = .{ "flag", "topo", "stack", "pstack", "want", "want_of", "lend", "sn_of", "sn_slot", "sn_end" };
 
 const NONE: u32 = std.math.maxInt(u32);
+
+/// Matrix entries `voidUnknown` has examined since a test last zeroed it.
+/// Counted in test builds only; 0 everywhere else.
+pub var void_work: u64 = 0;
 
 /// Allocates the full factor's scratch (`scratch_u32` and `rscale`), freed
 /// by `dropScratch`. Asserts that none is held; on failure nothing is.
@@ -99,8 +104,11 @@ pub fn factorPass(
         for (col_ptr[j]..col_ptr[j + 1]) |p|
             self.rscale[row_idx[p]] = @max(self.rscale[row_idx[p]], @abs(vals[p]));
     }
+    // 0 marks an all-zero row (`voidUnknown`). The values are finite here,
+    // and such a row's entries stay zero through the elimination, so every
+    // product with its scale is 0 whether the scale is 0 or 1.
     for (self.rscale) |*s|
-        s.* = if (s.* > 0 and std.math.isFinite(s.*)) 1 / s.* else 1;
+        s.* = if (s.* > 0 and std.math.isFinite(s.*)) 1 / s.* else 0;
 
     // Locals, not fields: a store through any slice may alias `self`,
     // and field access would reload the slice pointers per element.
@@ -253,7 +261,7 @@ pub fn factorPass(
                 // fails the Newton residual gate instead of solving
                 // silently. Without this, devices/hicum2_output paid the
                 // whole continuation ladder at each of 1809 DC points.
-                if (!voidUnknown(self, col_ptr, row_idx, vals, c)) {
+                if (!voidUnknown(self, col_ptr, vals, c)) {
                     // `w` still holds this column's values; restore
                     // the all-zero invariant.
                     for (topo[0..nt]) |r| w[r] = 0;
@@ -400,24 +408,20 @@ pub fn factorPass(
 /// True when unpivoted unknown `c` appears in no equation and
 /// equation `c` holds no unknown. Zero-valued structural entries count
 /// as absent: a disabled branch keeps its slots, only its values
-/// vanish. O(nnz); runs only on a failed pivot.
+/// vanish. O(column c): row c is all-zero exactly when `factorPass` left
+/// its row scale at 0. Runs only on a failed pivot, inside `factorPass`.
 pub fn voidUnknown(
     self: *const SparseLu,
     col_ptr: []const u32,
-    row_idx: []const u32,
     vals: []const f64,
     c: u32,
 ) bool {
     assert(c < self.n);
+    assert(self.rscale.len == self.n);
     if (self.pinv[c] != NONE) return false;
     for (col_ptr[c]..col_ptr[c + 1]) |p| {
+        if (@import("builtin").is_test) void_work += 1;
         if (vals[p] != 0) return false;
     }
-    for (0..self.n) |j| {
-        if (j == c) continue;
-        for (col_ptr[j]..col_ptr[j + 1]) |p| {
-            if (row_idx[p] == c and vals[p] != 0) return false;
-        }
-    }
-    return true;
+    return self.rscale[c] == 0;
 }

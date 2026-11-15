@@ -10,7 +10,7 @@
 //! Contents:
 //! - `pub const Shape = extern struct`
 //! - `pub const Rows = struct`
-//!   - `pub fn init(a: std.mem.Allocator, col_ptr: []const u32, row_idx: []const u32) !Rows`
+//!   - `pub fn init(a: std.mem.Allocator, col_ptr: []const u32, row_idx: []const u32) std.mem.Allocator.Error!Rows`
 //!   - `pub fn deinit(self: Rows, a: std.mem.Allocator) void`
 //! - `pub fn Bodies(comptime P: fn (type) type) type`
 //!     - `pub fn inverse(t: Shape, row: usize, p: usize, active: P(u8), inv: P(f64), x: P(f64), time: P(f64)) void`
@@ -42,7 +42,7 @@ pub const Rows = struct {
     slots: []u32,
 
     /// Transposes the CSC pattern's slots into rows, O(n + nnz).
-    pub fn init(a: std.mem.Allocator, col_ptr: []const u32, row_idx: []const u32) !Rows {
+    pub fn init(a: std.mem.Allocator, col_ptr: []const u32, row_idx: []const u32) std.mem.Allocator.Error!Rows {
         const n = col_ptr.len - 1;
         const nz = col_ptr[n];
         const ptr = try a.alloc(u32, n + 1);

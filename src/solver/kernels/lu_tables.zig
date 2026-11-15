@@ -9,7 +9,7 @@
 //! - `pub const Options = struct`
 //! - `pub const Tables = struct`
 //!   - `pub fn deinit(self: *Tables, gpa: std.mem.Allocator) void`
-//! - `pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Options) !Tables`
+//! - `pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Options) std.mem.Allocator.Error!Tables`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -101,7 +101,7 @@ const tail_step_cost = 1;
 /// means the tables passed u32 offsets. Caller owns the result; free with
 /// `Tables.deinit`. A later `factor` of `lu` (new `pattern_epoch`) makes
 /// them stale.
-pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Options) !Tables {
+pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Options) std.mem.Allocator.Error!Tables {
     const lanes = klu.refactor_block;
     assert(lu.factored);
     assert(col_ptr.len == @as(usize, lu.n) + 1);

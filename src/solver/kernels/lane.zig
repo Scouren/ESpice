@@ -41,22 +41,23 @@
 //! - `pub const stepEndB = lane_step.stepEndB`
 //! - `pub const lteFix = lane_lte.lteFix`, `pub const lte_zero_src = lane_lte.lte_zero_src`
 //! - `pub const Gate = extern struct`
+//! - `pub const gate_active: u32 = 1`, `gate_init_fix = 2`, `gate_converged = 4`, `gate_singular = 8`, `gate_passed = 16`, `gate_handback = 32`
 //! - `pub const NewtonOpts = extern struct`
 //! - `pub const SimState = extern struct`
 //! - `pub fn Bodies(comptime P: fn (type) type) type`
-//!     - `pub fn refactor(t: LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), udiag: P(f64), w: P(f64), n_lanes: u32, l: u32) bool`
-//!     - `pub fn solveNeg(t: LaneTab, x: P(u32), lx: P(f64), ux: P(f64), udiag: P(f64), rhs: P(f64), y: P(f64), dx: P(f64), n_lanes: u32, l: u32) void`
+//!     - `pub fn refactor(t: LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), udiag: P(f64), w: P(f64), n_lanes: usize, l: usize) bool`
+//!     - `pub fn solveNeg(t: LaneTab, x: P(u32), lx: P(f64), ux: P(f64), udiag: P(f64), rhs: P(f64), y: P(f64), dx: P(f64), n_lanes: usize, l: usize) void`
 //!     - `pub fn luSolve(comptime neg: bool, t: LaneTab, x: P(u32), lx: P(f64), ux: P(f64), udiag: P(f64), rhs: P(f64), y: P(f64), out: P(f64), n_lanes: usize, l: usize) void`
-//!     - `pub fn gminRow(i: usize, gmin: f64, x: P(f64), rhs: P(f64), a: P(f64), diag: P(u32), n_lanes: u32, l: u32) void`
-//!     - `pub fn loadExtras(n_stamps: u32, stamps: P(GminStamp), gmin: f64, n_force: u32, force: P(ForceRow), scale: f64, x: P(f64), rhs: P(f64), a: P(f64), n_lanes: u32, l: u32) void`
-//!     - `pub fn clampUpdate(n: u32, dx: P(f64), current_row: P(u8), dv: f64, n_lanes: u32, l: u32) bool`
-//!     - `pub fn updateNorm(n: u32, x: P(f64), dx: P(f64), x_old: P(f64), current_row: P(u8), reltol: f64, abstol: f64, vntol: f64, n_lanes: u32, l: u32) f64`
-//!     - `pub fn plausible(n: u32, x: P(f64), limit: f64, n_lanes: u32, l: u32) bool`
-//!     - `pub fn residual(n: u32, opts: NewtonOpts, x: P(f64), rhs: P(f64), vals: P(f64), diag: P(u32), n_lanes: u32, l: u32) bool`
-//!     - `pub fn plausibleLimit(n: u32, x: P(f64), f: P(f64), vals: P(f64), diag: P(u32), n_lanes: u32, l: u32) f64`
-//!     - `pub fn companionRow(i: usize, method: u8, ag0: f64, ag1: f64, ag2: f64, rhs: P(f64), q: P(f64), ring: P(f64), perm: P(u8), n_hist: u32, n: u32, i_prev: P(f64), n_lanes: u32, l: u32) void`
-//!     - `pub fn combineSlot(p: usize, ag0: f64, g: P(f64), c: P(f64), a: P(f64), n_lanes: u32, l: u32) void`
-//! - `pub fn buildTab(gpa: std.mem.Allocator, lu: anytype, col_ptr: []const u32, growth: f64, pivot_tol: f64) !struct { idx: []u32, tab: LaneTab }`
+//!     - `pub fn gminRow(i: usize, gmin: f64, x: P(f64), rhs: P(f64), a: P(f64), diag: P(u32), n_lanes: usize, l: usize) void`
+//!     - `pub fn loadExtras(n_stamps: u32, stamps: P(GminStamp), gmin: f64, n_force: u32, force: P(ForceRow), scale: f64, x: P(f64), rhs: P(f64), a: P(f64), n_lanes: usize, l: usize) void`
+//!     - `pub fn clampUpdate(n: u32, dx: P(f64), current_row: P(u8), dv: f64, n_lanes: usize, l: usize) bool`
+//!     - `pub fn updateNorm(n: u32, x: P(f64), dx: P(f64), x_old: P(f64), current_row: P(u8), reltol: f64, abstol: f64, vntol: f64, n_lanes: usize, l: usize) f64`
+//!     - `pub fn plausible(n: u32, x: P(f64), limit: f64, n_lanes: usize, l: usize) bool`
+//!     - `pub fn residual(n: u32, opts: NewtonOpts, x: P(f64), rhs: P(f64), vals: P(f64), diag: P(u32), n_lanes: usize, l: usize) bool`
+//!     - `pub fn plausibleLimit(n: u32, x: P(f64), f: P(f64), vals: P(f64), diag: P(u32), n_lanes: usize, l: usize) f64`
+//!     - `pub fn companionRow(i: usize, method: u8, ag0: f64, ag1: f64, ag2: f64, rhs: P(f64), q: P(f64), ring: P(f64), perm: P(u8), n_hist: u32, n: u32, i_prev: P(f64), n_lanes: usize, l: usize) void`
+//!     - `pub fn combineSlot(p: usize, ag0: f64, g: P(f64), c: P(f64), a: P(f64), n_lanes: usize, l: usize) void`
+//! - `pub fn buildTab(gpa: std.mem.Allocator, lu: anytype, col_ptr: []const u32, growth: f64, pivot_tol: f64) std.mem.Allocator.Error!struct { idx: []u32, tab: LaneTab }`
 //! - `pub fn HostP(comptime T: type) type`
 
 const std = @import("std");
@@ -232,6 +233,25 @@ pub const NewtonOpts = extern struct {
     per_lane: u32 = 0,
 };
 
+/// `Gate.bits`: the lane is still in this Newton solve.
+pub const gate_active: u32 = 1;
+
+/// `Gate.bits`: the INITFIX pass is still to run.
+pub const gate_init_fix: u32 = 2;
+
+/// `Gate.bits`: the lane converged.
+pub const gate_converged: u32 = 4;
+
+/// `Gate.bits`: the lane's factor failed.
+pub const gate_singular: u32 = 8;
+
+/// `Gate.bits`: the plausibility and residual gates passed this tick.
+pub const gate_passed: u32 = 16;
+
+/// `Gate.bits`: a device asked to reject the step or bound the next one,
+/// which hands the lane back to the host.
+pub const gate_handback: u32 = 32;
+
 comptime {
     // Passed by value to the tick kernels, which compile this same
     // declaration: six f64 and four u32, no padding.
@@ -256,12 +276,14 @@ pub const SimState = extern struct {
 /// lanes may run in any order or at once.
 pub fn Bodies(comptime P: fn (type) type) type {
     return struct {
-        /// `LaneLu.refactor` for lane l, plus `LaneSolver.wideMultipliers`:
+        /// `SparseLu.refactor` for lane l, plus `LaneSolver.wideMultipliers`:
         /// true when lane l must peel (dead or non-finite pivot, growth,
-        /// a non-finite L/U entry, a wide multiplier, or a void column).
+        /// a non-finite L/U entry, a wide multiplier, or a nonzero value in
+        /// a fabricated pivot's row or column). A void column whose slots
+        /// are zero is replayed as `SparseLu.refactor` replays it.
         /// `a` is A lane-major in pattern order (nnz rows); `w` is n rows of
         /// zeros on entry and on exit.
-        pub fn refactor(t: LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), udiag: P(f64), w: P(f64), n_lanes: u32, l: u32) bool {
+        pub fn refactor(t: LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), udiag: P(f64), w: P(f64), n_lanes: usize, l: usize) bool {
             const N: usize = n_lanes;
             const L: usize = l;
             var bad = false;
@@ -335,7 +357,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `LaneLu.solve` of -rhs for lane l: dx = -A_l^-1 rhs_l, bitwise
         /// `LaneSolver.factorSolveNeg`'s vector lane. `y` is n rows of
         /// scratch.
-        pub fn solveNeg(t: LaneTab, x: P(u32), lx: P(f64), ux: P(f64), udiag: P(f64), rhs: P(f64), y: P(f64), dx: P(f64), n_lanes: u32, l: u32) void {
+        pub fn solveNeg(t: LaneTab, x: P(u32), lx: P(f64), ux: P(f64), udiag: P(f64), rhs: P(f64), y: P(f64), dx: P(f64), n_lanes: usize, l: usize) void {
             luSolve(true, t, x, lx, ux, udiag, rhs, y, dx, n_lanes, l);
         }
 
@@ -368,7 +390,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `rhs[i] += gmin * x[i]`, then `gmin` on the row's diagonal. One
         /// (row, lane) per thread; a gmin that is not positive loads
         /// nothing, as the host's guard.
-        pub fn gminRow(i: usize, gmin: f64, x: P(f64), rhs: P(f64), a: P(f64), diag: P(u32), n_lanes: u32, l: u32) void {
+        pub fn gminRow(i: usize, gmin: f64, x: P(f64), rhs: P(f64), a: P(f64), diag: P(u32), n_lanes: usize, l: usize) void {
             if (!(gmin > 0)) return;
             const N: usize = n_lanes;
             const L: usize = l;
@@ -385,7 +407,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `force_g * (x[row] - value * scale)`: `scale` is source
         /// stepping's lambda (`op_ladder`'s holds scale with the sources),
         /// 1 otherwise, and value * 1 is value exactly.
-        pub fn loadExtras(n_stamps: u32, stamps: P(GminStamp), gmin: f64, n_force: u32, force: P(ForceRow), scale: f64, x: P(f64), rhs: P(f64), a: P(f64), n_lanes: u32, l: u32) void {
+        pub fn loadExtras(n_stamps: u32, stamps: P(GminStamp), gmin: f64, n_force: u32, force: P(ForceRow), scale: f64, x: P(f64), rhs: P(f64), a: P(f64), n_lanes: usize, l: usize) void {
             const N: usize = n_lanes;
             const L: usize = l;
             if (gmin > 0) {
@@ -404,7 +426,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// untouched, a NaN passed through. True when a row clamped: the
         /// tick is limited and never accepted. dv = inf returns false at
         /// once, one branch per lane per tick, so dx keeps today's bits.
-        pub fn clampUpdate(n: u32, dx: P(f64), current_row: P(u8), dv: f64, n_lanes: u32, l: u32) bool {
+        pub fn clampUpdate(n: u32, dx: P(f64), current_row: P(u8), dv: f64, n_lanes: usize, l: usize) bool {
             if (!(dv < std.math.inf(f64))) return false;
             const N: usize = n_lanes;
             const L: usize = l;
@@ -422,7 +444,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
 
         /// `converger.updateAndNorm` at W = 1 for lane l: x_old = x,
         /// x += dx, the delta score. Same operations in the same order.
-        pub fn updateNorm(n: u32, x: P(f64), dx: P(f64), x_old: P(f64), current_row: P(u8), reltol: f64, abstol: f64, vntol: f64, n_lanes: u32, l: u32) f64 {
+        pub fn updateNorm(n: u32, x: P(f64), dx: P(f64), x_old: P(f64), current_row: P(u8), reltol: f64, abstol: f64, vntol: f64, n_lanes: usize, l: usize) f64 {
             const N: usize = n_lanes;
             const L: usize = l;
             const inf = std.math.inf(f64);
@@ -443,14 +465,14 @@ pub fn Bodies(comptime P: fn (type) type) type {
         }
 
         /// `plausible` for lane l: every |x_i| finite and <= limit.
-        pub fn plausible(n: u32, x: P(f64), limit: f64, n_lanes: u32, l: u32) bool {
+        pub fn plausible(n: u32, x: P(f64), limit: f64, n_lanes: usize, l: usize) bool {
             for (0..n) |i| if (!(@abs(x[i * @as(usize, n_lanes) + l]) <= limit)) return false;
             return true;
         }
 
         /// The row-scaled residual gate, including the finite gate used by
         /// shooting PSS. A NaN residual fails even with an infinite floor.
-        pub fn residual(n: u32, opts: NewtonOpts, x: P(f64), rhs: P(f64), vals: P(f64), diag: P(u32), n_lanes: u32, l: u32) bool {
+        pub fn residual(n: u32, opts: NewtonOpts, x: P(f64), rhs: P(f64), vals: P(f64), diag: P(u32), n_lanes: usize, l: usize) bool {
             const N: usize = n_lanes;
             for (0..n) |i| {
                 const scale = @abs(vals[@as(usize, diag[i]) * N + l]);
@@ -463,7 +485,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
 
         /// `plausibleLimit` for lane l: the runaway bound read off the
         /// solve's first assembly (x, residual f, matrix values).
-        pub fn plausibleLimit(n: u32, x: P(f64), f: P(f64), vals: P(f64), diag: P(u32), n_lanes: u32, l: u32) f64 {
+        pub fn plausibleLimit(n: u32, x: P(f64), f: P(f64), vals: P(f64), diag: P(u32), n_lanes: usize, l: usize) f64 {
             const N: usize = n_lanes;
             var g: f64 = 1;
             for (0..n) |i| g = @max(g, @abs(vals[@as(usize, diag[i]) * N + l]));
@@ -482,7 +504,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `combineGC(ag0)` per slot. `method`: 0 BE, 1 trap, 2 gear-2.
         /// q1/q2 are the ring's logical slots 1 and 2 (`ring` physical
         /// slots via `perm`).
-        pub fn companionRow(i: usize, method: u8, ag0: f64, ag1: f64, ag2: f64, rhs: P(f64), q: P(f64), ring: P(f64), perm: P(u8), n_hist: u32, n: u32, i_prev: P(f64), n_lanes: u32, l: u32) void {
+        pub fn companionRow(i: usize, method: u8, ag0: f64, ag1: f64, ag2: f64, rhs: P(f64), q: P(f64), ring: P(f64), perm: P(u8), n_hist: u32, n: u32, i_prev: P(f64), n_lanes: usize, l: usize) void {
             const N: usize = n_lanes;
             const L: usize = l;
             const s1: usize = perm[L * n_hist + 1];
@@ -500,7 +522,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
 
         /// A = G + ag0 C at slot p for lane l (`combinePlanes`'s order:
         /// g + alpha * c).
-        pub fn combineSlot(p: usize, ag0: f64, g: P(f64), c: P(f64), a: P(f64), n_lanes: u32, l: u32) void {
+        pub fn combineSlot(p: usize, ag0: f64, g: P(f64), c: P(f64), a: P(f64), n_lanes: usize, l: usize) void {
             const i = p * @as(usize, n_lanes) + l;
             a[i] = g[i] + ag0 * c[i];
         }
@@ -511,7 +533,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
 /// CSC column pointers `col_ptr`, its index arrays concatenated into one
 /// buffer the caller owns. `growth` is the solver's refactor growth limit,
 /// `pivot_tol` `direct.pivot_tol`.
-pub fn buildTab(gpa: std.mem.Allocator, lu: anytype, col_ptr: []const u32, growth: f64, pivot_tol: f64) !struct { idx: []u32, tab: LaneTab } {
+pub fn buildTab(gpa: std.mem.Allocator, lu: anytype, col_ptr: []const u32, growth: f64, pivot_tol: f64) std.mem.Allocator.Error!struct { idx: []u32, tab: LaneTab } {
     const n = lu.n;
     const nnz = col_ptr[n];
     const nl: u32 = @intCast(lu.li.items.len);
@@ -594,9 +616,6 @@ test "lane_kernels refactor and solveNeg over N lanes are bitwise LaneLu(W)'s la
         defer lead.deinit();
         lead.factor(sys.vals, .{}) catch continue;
         const lu = lead.sparse() orelse continue;
-        // LaneLu refuses a fabricated pivot outright; the bodies replay it
-        // as `SparseLu.refactor` does, so those trials have no lane oracle.
-        if (std.mem.indexOfScalar(bool, lu.void_col, true) != null) continue;
         var ll = try LaneLu(W).init(gpa, lu);
         defer ll.deinit(gpa);
         const built = try buildTab(gpa, lu, sys.col_ptr, lead.params.refactor_growth_limit, direct.pivot_tol);
