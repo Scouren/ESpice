@@ -294,6 +294,16 @@ fn checkKind(query: requests.Query, n: u32) Error!void {
             const outer = if (!o.hasOuter()) 1 else if (o.points2.len > 0) o.points2.len else try sweep(o.start2, o.stop2, o.step2);
             _ = try elements(&.{ inner, outer, o.tangents.len + 1, @as(u64, n) + 1 });
             if (o.lane) |k| if (k >= o.segments()) return error.InvalidQueryOptions;
+            // A temperature axis stays above absolute zero, as `.temp`'s
+            // does: the frontend's rule, here for a query the API builds.
+            if (o.target == .temp) {
+                try kelvin(@min(o.start, o.stop));
+                for (o.points) |p| try kelvin(p);
+            }
+            if (o.target2) |outer_target| if (outer_target == .temp) {
+                try kelvin(@min(o.start2, o.stop2));
+                for (o.points2) |p| try kelvin(p);
+            };
         },
         .temp => |o| {
             // The current temperature driver and numPoints are ascending only.
@@ -387,10 +397,15 @@ fn checkKind(query: requests.Query, n: u32) Error!void {
             _ = try elements(&.{ o.pss_n_samples, n, n });
             try frequency(o.sweep.f_stop + @as(f64, @floatFromInt(o.n_sidebands)) * o.f_fundamental);
         },
-        .hblin => |o| for (o.ports) |p| {
-            // `.hblin` reads each port in its band, with no mode basis.
-            if (p.balanced != null) return error.InvalidQueryOptions;
-            try port(p, n, false);
+        .hblin => |o| {
+            for (o.ports) |p| {
+                // `.hblin` reads each port in its band, with no mode basis.
+                if (p.balanced != null) return error.InvalidQueryOptions;
+                try port(p, n, false);
+            }
+            // The orbit and its conversion matrix are `.hbac`'s, so its
+            // harmonic, size and frequency checks apply.
+            try validate(.{ .hbac = o.lptv() }, n);
         },
         .hb => |o| try hb(o, n),
         .qpss => |o| {
@@ -644,4 +659,29 @@ test "a non-finite float anywhere in a query refuses it, inside slices and optio
     var bad = disto;
     bad.ac_phase = std.math.inf(f64);
     try t.expectError(error.InvalidQueryOptions, validate(.{ .disto = bad }, 4));
+}
+
+test "a .dc temperature sweep below absolute zero is refused, as .temp is" {
+    // Oracle: absolute zero is -273.15 degC, and `.temp` already refuses
+    // the same range (the control). Red at b788538d: the `.dc` form passed
+    // (confirmed by run, CD-1).
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .temp = .{ .t_start = -300, .t_stop = -280, .t_step = 10 } }, 2));
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .dc = .{ .target = .temp, .start = -300, .stop = -280, .step = 10 } }, 2));
+    // The outer axis and an explicit grid are held to the same floor.
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .dc = .{ .start = 0, .stop = 1, .step = 1, .target2 = .temp, .start2 = -300, .stop2 = -280, .step2 = 10 } }, 2));
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .dc = .{ .target = .temp, .points = &.{ 27, -273.15 } } }, 2));
+    // Above the floor it runs, and a device sweep may go as low as it likes.
+    try validate(.{ .dc = .{ .target = .temp, .start = -273, .stop = -270, .step = 1 } }, 2);
+    try validate(.{ .dc = .{ .start = -300, .stop = -280, .step = 10 } }, 2);
+}
+
+test ".hblin is held to the HB checks of its siblings" {
+    // Oracle: `.hbac` linearizes about the same `.hb` orbit and already
+    // refuses each of these (the controls). Red at b788538d: `.hblin`
+    // passed with no harmonics (confirmed by run, CD-1).
+    const grid: requests.FreqSweep = .{ .f_start = 1, .f_stop = 10 };
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .hbac = .{ .f0 = 1e9, .n_harmonics = 0, .out_node = 1, .sweep = grid } }, 4));
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .hblin = .{ .f0 = 1e9, .n_harmonics = 0, .sweep = grid, .ports = &.{} } }, 4));
+    // A well-formed one still validates.
+    try validate(.{ .hblin = .{ .f0 = 1e9, .sweep = grid, .ports = &.{} } }, 4);
 }
