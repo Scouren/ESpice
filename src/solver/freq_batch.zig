@@ -242,13 +242,27 @@ pub fn complexChunkTape(self: *FreqSolver, sp: *FreqSolver.Sparse, omegas: []con
     const centre = base + cnt / 2;
     const g = sp.g_vals;
     const c = sp.c_vals;
-    for (cx.proxy, g, c) |*v, gv, cv| v.* = std.math.hypot(gv, omegas[centre] * cv);
-    if (dyn.slots.len != 0) {
-        // Add dyn as complex terms, then take the modulus again.
+    assert(centre < omegas.len);
+    assert(cx.proxy.len == g.len);
+    if (dyn.slots.len == 0) {
+        for (cx.proxy, g, c) |*v, gv, cv| v.* = std.math.hypot(gv, omegas[centre] * cv);
+    } else {
+        // Every term of a slot is summed before the modulus, in entry order,
+        // as the fills add them (`ComplexFill.load`). `sp.vals` is free
+        // between scalar fills: its first 2 nnz entries hold the sums.
+        assert(sp.vals.len >= 2 * g.len);
+        const re = sp.vals[0..g.len];
+        const im = sp.vals[g.len..][0..g.len];
+        for (re, im, g, c) |*r, *i, gv, cv| {
+            r.* = gv;
+            i.* = omegas[centre] * cv;
+        }
         for (dyn.slots, 0..) |slot, e| if (slot < g.len) {
             const t = dyn.at(e, centre);
-            cx.proxy[slot] = std.math.hypot(g[slot] + t.re, omegas[centre] * c[slot] + t.im);
+            re[slot] += t.re;
+            im[slot] += t.im;
         };
+        for (cx.proxy, re, im) |*v, r, i| v.* = std.math.hypot(r, i);
     }
     cx.lu.factor(sp.slv.gpa, sp.src_col_ptr, sp.src_row_idx, cx.proxy, direct.pivot_tol) catch |err| switch (err) {
         error.OutOfMemory => return err,
