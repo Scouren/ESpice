@@ -19,7 +19,7 @@
 //! - `pub const FreqSweep`, `pub const SweepKind` (`freq_sweep.zig`)
 //! - small signal (`query/small_signal.zig`): `Port`, `Ac`, `Noise`,
 //!   `NoiseSample`, `Sp`, `Stb`, `Lstb`, `XfSource`, `Dcxf`, `Acxf`, `Tf`, `Pz`, `Disto`
-//! - DC (`query/dc.zig`): `Op`, `Dc`, `Dcinc`, `Mc`, `Temp`
+//! - DC (`query/dc.zig`): `Op`, `Dc`, `Dcinc`, `Mc`, `Temp`, `gridCount`
 //! - mismatch (`query/sensitivity.zig`): `Variations`, `Dcmatch`, `Acmatch`, `Dcsens`, `Sens`
 //! - periodic (`query/periodic.zig`): `Pss`, `Hb`, `Pac`, `Pnoise`, `HbLptv`,
 //!   `Hblin`, `PhaseNoise`, `Qpss`
@@ -66,6 +66,8 @@ pub const Dc = dc.Dc;
 pub const Dcinc = dc.Dcinc;
 pub const Mc = dc.Mc;
 pub const Temp = dc.Temp;
+/// The point count of a linear start, stop, step grid; 0 for none.
+pub const gridCount = dc.gridCount;
 
 pub const Variations = sensitivity.Variations;
 pub const Dcmatch = sensitivity.Dcmatch;

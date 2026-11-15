@@ -500,15 +500,12 @@ fn checkKind(query: requests.Query, n: u32) Error!void {
 
 /// Returns the point count of an ascending or descending linear sweep.
 fn sweep(start: f64, stop: f64, step: f64) Error!usize {
-    const intervals = (stop - start) / step;
-    if (step == 0 or intervals < 0) return error.InvalidQueryOptions;
-    const count = @floor(intervals + 1e-6) + 1;
-    if (!std.math.isFinite(count) or count >= @as(f64, @floatFromInt(std.math.maxInt(u32))))
-        return error.InvalidQueryOptions;
+    const count = requests.gridCount(start, stop, step);
+    if (count == 0) return error.InvalidQueryOptions;
     // Repeated-addition sweeps must make representable progress at both ends.
     if (start != stop and (start + step == start or stop + step == stop)) return error.InvalidQueryOptions;
     assert(count >= 1);
-    return @intFromFloat(count);
+    return count;
 }
 
 /// Refuses a port whose rows (a balanced port's − leg's too) are out of
@@ -742,4 +739,24 @@ test "an output row past the circuit is refused on every kind that names one" {
         .{ .fft = .{ .tran = tran, .out_pos = 3, .out_neg = 3, .start = 0, .stop = 1e-6, .label = "v(x)" } },
     };
     for (good) |q| try validate(q, n);
+}
+
+test "gridCount counts a linear grid by hand, and is 0 for one no u32 counts" {
+    // Oracle: the points written out. 0, 0.1, ... 1 is 11 points; 4, 3, 2,
+    // 1, 0 is 5; a zero span is its one point; 0 to 1 by 0.3 stops at 0.9,
+    // 4 points. No count: a zero step, a step away from the stop, a NaN or
+    // infinite end, and 1e20 intervals, more than a u32 holds.
+    const t = std.testing;
+    const count = requests.gridCount;
+    try t.expectEqual(@as(u32, 11), count(0, 1, 0.1));
+    try t.expectEqual(@as(u32, 5), count(4, 0, -1));
+    try t.expectEqual(@as(u32, 1), count(3, 3, 1));
+    try t.expectEqual(@as(u32, 4), count(0, 1, 0.3));
+    const none = [_][3]f64{ .{ 0, 1, 0 }, .{ 3, 3, 0 }, .{ 0, 1, -1 }, .{ 0, std.math.nan(f64), 1 }, .{ 0, std.math.inf(f64), 1 }, .{ 0, 1e10, 1e-10 } };
+    for (none) |g| try t.expectEqual(@as(u32, 0), count(g[0], g[1], g[2]));
+    // `Dc.segments` and `validate` count the same grid: 1024 points are 64
+    // segments of 16, and the sweep validates.
+    const dc: requests.Dc = .{ .start = 0, .stop = 1023, .step = 1 };
+    try t.expectEqual(@as(u32, 64), dc.segments());
+    try validate(.{ .dc = dc }, 2);
 }
