@@ -52,6 +52,10 @@ test {
     _ = @import("lane/solver.zig");
     _ = @import("lane/system.zig");
     _ = @import("lane/void_tests.zig");
+    _ = @import("lane/lu_tests.zig");
+    _ = @import("lane/clu_tests.zig");
+    _ = @import("lane/solver_tests.zig");
+    _ = @import("lane/system_tests.zig");
     _ = @import("kernels/lane.zig");
     _ = @import("kernels/frequency.zig");
     _ = @import("kernels/gmres.zig");
