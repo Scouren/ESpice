@@ -23,7 +23,6 @@
 //! - `pub const Gcrodr = struct`
 //!   - `pub fn init(gpa: Allocator, n: u32, m: u32, k: u32) Allocator.Error!Self`
 //!   - `pub fn deinit(self: *Self, gpa: Allocator) void`
-//!   - `pub fn forget(self: *Self) void`
 //!   - `pub fn solve(self: *Self, op: anytype, b: []const f64, x: []f64, tol: f64, max_restarts: u32) SolveResult`
 //! - `const TestOp = struct` (test fixture, private)
 //!   - `pub fn matvec(self: *TestOp, v: []const f64, w: []f64) void`
@@ -39,7 +38,7 @@ const SolveResult = @import("gmres.zig").Gmres.SolveResult;
 const testing = std.testing;
 
 /// GCRO-DR(m, k) workspace for n-dimensional systems. The recycled space
-/// survives `solve` calls; `forget` drops it.
+/// survives `solve` calls.
 pub const Gcrodr = struct {
     const Self = @This();
 
@@ -159,11 +158,6 @@ pub const Gcrodr = struct {
         gpa.free(self.piv);
         gpa.free(self.theta);
         self.* = undefined;
-    }
-
-    /// Drops the recycled space: the next solve starts as plain GMRES.
-    pub fn forget(self: *Self) void {
-        self.have = 0;
     }
 
     /// Solves A x = b as `Gmres.solve` does, `x` holding the start; at most

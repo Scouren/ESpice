@@ -16,8 +16,6 @@ const direct = @import("direct.zig");
 const converger = @import("converger.zig");
 const newton_sys = @import("newton_sys.zig");
 
-const inf = std.math.inf(f64);
-
 const sqrt_eps: f64 = 0x1p-26; // sqrt(f64 machine epsilon)
 
 /// Jacobian-free Newton-Krylov: each step solves J dx = -F by one unrestarted cycle of

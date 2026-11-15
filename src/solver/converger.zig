@@ -28,7 +28,6 @@
 //! - `pub const Knobs = struct`
 //! - `pub const Workspace = newton_workspace.Workspace`
 //! - `pub const LaneWorkspace = newton_workspace.LaneWorkspace`
-//! - `pub const Prof = newton_workspace.Prof`
 //! - `pub const jfnk = jfnk_mod.jfnk`
 //! - `pub const Tolerances = num.Tolerances`
 //! - `pub const Options = struct`
@@ -53,14 +52,10 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const direct = @import("direct.zig");
-const Gmres = @import("gmres.zig").Gmres;
 const num = @import("core").numerics;
 const Levers = @import("core").perf.Levers;
-const BbdInfo = num.BbdInfo;
-const Execution = num.Execution;
 const lanes = @import("lane/lanes.zig");
 const Lanes = lanes.Lanes;
-const LaneSolver = @import("lane/solver.zig").LaneSolver;
 const newton_sys = @import("newton_sys.zig");
 const newton_workspace = @import("newton_workspace.zig");
 const jfnk_mod = @import("jfnk.zig");
@@ -99,9 +94,6 @@ pub const Workspace = newton_workspace.Workspace;
 
 /// Newton scratch for W lanes (`newton_workspace.zig`).
 pub const LaneWorkspace = newton_workspace.LaneWorkspace;
-
-/// `--timing-in-depth` wall-time split of `newton` (`newton_workspace.zig`).
-pub const Prof = newton_workspace.Prof;
 
 /// Jacobian-free Newton-Krylov (`jfnk.zig`).
 pub const jfnk = jfnk_mod.jfnk;
@@ -205,7 +197,7 @@ pub fn optionsFromTolerances(tol: Tolerances, max_iter_override: ?u16) Options {
         // Diagonal gmin is opt-in (the op gmin-stepping rung). ngspice's
         // NIiter loads none; junction gmin lives in the device models.
         .gmin = 0,
-        .dv = if (comptime @hasField(Tolerances, "dv")) tol.dv orelse inf else inf,
+        .dv = tol.dv orelse inf,
     };
 }
 
