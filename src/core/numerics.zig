@@ -12,7 +12,7 @@
 //! - `pub const Complex = struct`: `zero`, `mag`, `magSq`, `add`, `sub`, `mul`, `div`, `scale`
 //! - `pub const Tolerances = struct`
 //! - `pub const FreqSweep`, `pub const SweepKind` (from `freq_sweep.zig`)
-//! - `pub const normalQuantile`, `pub const normalCdf`, `pub const normalTail`, `pub const erfc` (from `normal.zig`)
+//! - `pub const normalQuantile`, `pub const normalCdf`, `pub const normalTail` (from `normal.zig`)
 //! - `pub fn zeroSimd(buf: []f64) void`
 //! - `pub fn copySimd(dst: []f64, src: []const f64) void`
 //! - `pub fn axpy(dst: []f64, a: f64, src: []const f64) void`
@@ -156,8 +156,6 @@ pub const normalQuantile = normal.normalQuantile;
 pub const normalCdf = normal.normalCdf;
 /// Q(x) = 1 - Φ(x), relative precision kept far into the tail.
 pub const normalTail = normal.normalTail;
-/// The complementary error function, below 1 ulp.
-pub const erfc = normal.erfc;
 
 // Elementwise kernels are plain loops, exact at any width; LLVM's loop
 // vectorizer (on since Zig 0.18) emits their vector code. `dot` and `sum`
