@@ -63,7 +63,6 @@ const lane_lu = @import("lane/lu.zig");
 const ComplexLaneLu = @import("lane/clu.zig").ComplexLaneLu;
 const order_mod = @import("order.zig");
 const SparseLu = @import("sparse_lu.zig").SparseLu;
-const num = @import("core").numerics;
 const Allocator = std.mem.Allocator;
 const freq_batch = @import("freq_batch.zig");
 const freq_held = @import("freq_held.zig");

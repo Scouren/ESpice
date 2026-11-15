@@ -23,7 +23,6 @@
 //! - `pub const Gcrodr = struct`
 //!   - `pub fn init(gpa: Allocator, n: u32, m: u32, k: u32) Allocator.Error!Self`
 //!   - `pub fn deinit(self: *Self, gpa: Allocator) void`
-//!   - `pub fn forget(self: *Self) void`
 //!   - `pub fn solve(self: *Self, op: anytype, b: []const f64, x: []f64, tol: f64, max_restarts: u32) SolveResult`
 //! - `const TestOp = struct` (test fixture, private)
 //!   - `pub fn matvec(self: *TestOp, v: []const f64, w: []f64) void`
@@ -35,11 +34,12 @@ const Allocator = std.mem.Allocator;
 const core = @import("core");
 const num = core.numerics;
 const dense_lu = @import("dense_lu.zig");
-const SolveResult = @import("gmres.zig").Gmres.SolveResult;
+const gmres = @import("gmres.zig");
+const SolveResult = gmres.Gmres.SolveResult;
 const testing = std.testing;
 
 /// GCRO-DR(m, k) workspace for n-dimensional systems. The recycled space
-/// survives `solve` calls; `forget` drops it.
+/// survives `solve` calls.
 pub const Gcrodr = struct {
     const Self = @This();
 
@@ -107,44 +107,37 @@ pub const Gcrodr = struct {
         errdefer gpa.free(piv);
         const theta = try gpa.alloc(num.Complex, mu);
         var rest = slab;
-        const take = struct {
-            fn f(buf: *[]f64, l: usize) []f64 {
-                const head = buf.*[0..l];
-                buf.* = buf.*[l..];
-                return head;
-            }
-        }.f;
         const self: Self = .{
             .n = n,
             .m = m,
             .k = k,
             .slab = slab,
-            .v = take(&rest, (mu + 1) * nu),
-            .u = take(&rest, ku * nu),
-            .c = take(&rest, ku * nu),
-            .tu = take(&rest, ku * nu),
-            .tc = take(&rest, ku * nu),
-            .w = take(&rest, nu),
-            .t = take(&rest, nu),
-            .r = take(&rest, nu),
-            .d = take(&rest, nu),
-            .h = take(&rest, (mu + 1) * mu),
-            .q = take(&rest, (mu + 1) * mu),
-            .b = take(&rest, ku * mu),
-            .cs = take(&rest, mu),
-            .sn = take(&rest, mu),
-            .g = take(&rest, mu + 1),
-            .y = take(&rest, mu + 1),
-            .gbar = take(&rest, (mu + 1) * mu),
-            .ae = take(&rest, mu * mu),
-            .be = take(&rest, mu * mu),
-            .em = take(&rest, mu * mu),
-            .vw = take(&rest, (mu + 1) * mu),
-            .lu2 = take(&rest, 4 * mu * mu),
-            .z2 = take(&rest, 2 * mu),
-            .b2 = take(&rest, 2 * mu),
-            .p = take(&rest, (mu + 1) * ku),
-            .gp = take(&rest, (mu + 1) * ku),
+            .v = gmres.carve(&rest, (mu + 1) * nu),
+            .u = gmres.carve(&rest, ku * nu),
+            .c = gmres.carve(&rest, ku * nu),
+            .tu = gmres.carve(&rest, ku * nu),
+            .tc = gmres.carve(&rest, ku * nu),
+            .w = gmres.carve(&rest, nu),
+            .t = gmres.carve(&rest, nu),
+            .r = gmres.carve(&rest, nu),
+            .d = gmres.carve(&rest, nu),
+            .h = gmres.carve(&rest, (mu + 1) * mu),
+            .q = gmres.carve(&rest, (mu + 1) * mu),
+            .b = gmres.carve(&rest, ku * mu),
+            .cs = gmres.carve(&rest, mu),
+            .sn = gmres.carve(&rest, mu),
+            .g = gmres.carve(&rest, mu + 1),
+            .y = gmres.carve(&rest, mu + 1),
+            .gbar = gmres.carve(&rest, (mu + 1) * mu),
+            .ae = gmres.carve(&rest, mu * mu),
+            .be = gmres.carve(&rest, mu * mu),
+            .em = gmres.carve(&rest, mu * mu),
+            .vw = gmres.carve(&rest, (mu + 1) * mu),
+            .lu2 = gmres.carve(&rest, 4 * mu * mu),
+            .z2 = gmres.carve(&rest, 2 * mu),
+            .b2 = gmres.carve(&rest, 2 * mu),
+            .p = gmres.carve(&rest, (mu + 1) * ku),
+            .gp = gmres.carve(&rest, (mu + 1) * ku),
             .piv = piv,
             .theta = theta,
         };
@@ -159,11 +152,6 @@ pub const Gcrodr = struct {
         gpa.free(self.piv);
         gpa.free(self.theta);
         self.* = undefined;
-    }
-
-    /// Drops the recycled space: the next solve starts as plain GMRES.
-    pub fn forget(self: *Self) void {
-        self.have = 0;
     }
 
     /// Solves A x = b as `Gmres.solve` does, `x` holding the start; at most
@@ -302,17 +290,7 @@ pub const Gcrodr = struct {
             if (hn == 0 or @abs(self.g[j + 1]) <= abs_tol) break;
         }
         // y2 = R^-1 g; a tiny diagonal zeroes its component as Gmres does.
-        var d_max: f64 = 0;
-        for (0..steps) |i| d_max = @max(d_max, @abs(self.q[i * m + i]));
-        const floor = std.math.floatEps(f64) * d_max;
-        var i: usize = steps;
-        while (i > 0) {
-            i -= 1;
-            var s = self.g[i];
-            for (i + 1..steps) |jj| s -= self.q[i * m + jj] * self.y[jj];
-            const diag = self.q[i * m + i];
-            self.y[i] = if (@abs(diag) <= floor) 0 else s / diag;
-        }
+        _ = gmres.backSolve(self.q, m, steps, self.g, self.y);
         const y2 = self.y[0..steps];
         // d += V y2 - U B y2.
         for (0..steps) |j| num.axpy(self.d[0..n], y2[j], vec(self.v, n, j));
