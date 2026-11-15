@@ -56,6 +56,7 @@ test {
     _ = @import("kernels/gmres.zig");
     _ = @import("kernels/periodic.zig");
     _ = @import("kernels/lu_lever_tests.zig");
+    _ = @import("kernels/lane_oracle_tests.zig");
     _ = @import("tridiag.zig");
     _ = @import("order.zig");
     _ = @import("bbd.zig");

@@ -256,9 +256,11 @@ pub const SimState = extern struct {
 /// lanes may run in any order or at once.
 pub fn Bodies(comptime P: fn (type) type) type {
     return struct {
-        /// `LaneLu.refactor` for lane l, plus `LaneSolver.wideMultipliers`:
+        /// `SparseLu.refactor` for lane l, plus `LaneSolver.wideMultipliers`:
         /// true when lane l must peel (dead or non-finite pivot, growth,
-        /// a non-finite L/U entry, a wide multiplier, or a void column).
+        /// a non-finite L/U entry, a wide multiplier, or a nonzero value in
+        /// a fabricated pivot's row or column). A void column whose slots
+        /// are zero is replayed as `SparseLu.refactor` replays it.
         /// `a` is A lane-major in pattern order (nnz rows); `w` is n rows of
         /// zeros on entry and on exit.
         pub fn refactor(t: LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), udiag: P(f64), w: P(f64), n_lanes: u32, l: u32) bool {
