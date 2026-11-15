@@ -12,7 +12,7 @@
 //! - `pub const Request = enum`
 //! - `pub const Shape = extern struct`
 //! - `pub const Layout = extern struct`
-//!   - `pub fn init(n: u32, m: u32) !Layout`
+//!   - `pub fn init(n: u32, m: u32) error{ InvalidKrylovShape, Overflow }!Layout`
 //! - `pub const State = extern struct`
 //! - `pub fn Bodies(comptime P: fn (type) type) type`
 //!     - `pub fn start(s: Shape, states: P(State), b: P(f64), x: P(f64), input: P(f64), point: u64) Request`
@@ -51,7 +51,7 @@ pub const Layout = extern struct {
     /// Lays out the rows of an n-unknown, depth-m workspace.
     /// `InvalidKrylovShape` when n or m is 0; `Overflow` when the row
     /// count passes u64.
-    pub fn init(n: u32, m: u32) !Layout {
+    pub fn init(n: u32, m: u32) error{ InvalidKrylovShape, Overflow }!Layout {
         if (n == 0 or m == 0) return error.InvalidKrylovShape;
         var next: u64 = 0;
         const take = struct {

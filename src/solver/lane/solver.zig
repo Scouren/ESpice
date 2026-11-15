@@ -18,9 +18,9 @@
 //! - `pub fn LaneSolver(comptime W: usize) type`
 //!     - `pub const V = L.V`
 //!     - `pub const Mask = L.Mask`
-//!     - `pub fn init(gpa: Allocator, lanes: [W]*direct.Solver) !Self`
+//!     - `pub fn init(gpa: Allocator, lanes: [W]*direct.Solver) Allocator.Error!Self`
 //!     - `pub fn deinit(self: *Self) void`
-//!     - `pub fn factorSolveNeg(self: *Self, vals: []const V, rhs: []const V, dx: []V, m: Mask, execution: Execution) !Mask`
+//!     - `pub fn factorSolveNeg(self: *Self, vals: []const V, rhs: []const V, dx: []V, m: Mask, execution: Execution) direct.InitError!Mask`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -62,7 +62,7 @@ pub fn LaneSolver(comptime W: usize) type {
 
         /// Borrows `lanes`, which must share one pattern and keep their
         /// bypass copies. Fails only on allocation.
-        pub fn init(gpa: Allocator, lanes: [W]*direct.Solver) !Self {
+        pub fn init(gpa: Allocator, lanes: [W]*direct.Solver) Allocator.Error!Self {
             const s0 = lanes[0];
             for (lanes) |s| {
                 assert(s.n == s0.n);
@@ -86,7 +86,7 @@ pub fn LaneSolver(comptime W: usize) type {
         /// their dx is garbage, as is every lane outside `m`. Other factor
         /// errors (out of memory) fail the call. `rhs` and `dx` hold n
         /// entries, `vals` nnz.
-        pub fn factorSolveNeg(self: *Self, vals: []const V, rhs: []const V, dx: []V, m: Mask, execution: Execution) !Mask {
+        pub fn factorSolveNeg(self: *Self, vals: []const V, rhs: []const V, dx: []V, m: Mask, execution: Execution) direct.InitError!Mask {
             const s0 = self.lanes[0];
             const n = s0.n;
             const nnz = s0.col_ptr[n];
@@ -191,7 +191,7 @@ pub fn LaneSolver(comptime W: usize) type {
         /// After any lane's tape changed: lead = the first lane with a
         /// factored sparse LU, `lu` rebuilt over it, and `joined` = the
         /// lanes whose tape equals the lead's.
-        fn rejoin(self: *Self) !void {
+        fn rejoin(self: *Self) Allocator.Error!void {
             var keys: [W]u64 = undefined;
             for (&keys, self.lanes) |*k, s| k.* = tapeKey(s);
             if (std.mem.eql(u64, &keys, &self.keys)) return;

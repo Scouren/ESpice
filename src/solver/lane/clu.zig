@@ -17,7 +17,7 @@
 //! Contents:
 //! - `pub fn ComplexLaneLu(comptime W: usize) type`
 //!     - `pub const V = @Vector(W, f64)`
-//!     - `pub fn init(gpa: Allocator, base: *const SparseLu) !Self`
+//!     - `pub fn init(gpa: Allocator, base: *const SparseLu) Allocator.Error!Self`
 //!     - `pub fn deinit(self: *Self, gpa: Allocator) void`
 //!     - `pub fn fits(self: *const Self) bool`
 //!     - `pub const Plane = struct`
@@ -66,7 +66,7 @@ pub fn ComplexLaneLu(comptime W: usize) type {
         pub const V = @Vector(W, f64);
 
         /// Sizes the planes from `base`. Asserts that `base` is factored.
-        pub fn init(gpa: Allocator, base: *const SparseLu) !Self {
+        pub fn init(gpa: Allocator, base: *const SparseLu) Allocator.Error!Self {
             assert(base.factored);
             const n: usize = base.n;
             const nl = base.lx.items.len;

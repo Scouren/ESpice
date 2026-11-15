@@ -57,7 +57,7 @@
 //!     - `pub fn plausibleLimit(n: u32, x: P(f64), f: P(f64), vals: P(f64), diag: P(u32), n_lanes: usize, l: usize) f64`
 //!     - `pub fn companionRow(i: usize, method: u8, ag0: f64, ag1: f64, ag2: f64, rhs: P(f64), q: P(f64), ring: P(f64), perm: P(u8), n_hist: u32, n: u32, i_prev: P(f64), n_lanes: usize, l: usize) void`
 //!     - `pub fn combineSlot(p: usize, ag0: f64, g: P(f64), c: P(f64), a: P(f64), n_lanes: usize, l: usize) void`
-//! - `pub fn buildTab(gpa: std.mem.Allocator, lu: anytype, col_ptr: []const u32, growth: f64, pivot_tol: f64) !struct { idx: []u32, tab: LaneTab }`
+//! - `pub fn buildTab(gpa: std.mem.Allocator, lu: anytype, col_ptr: []const u32, growth: f64, pivot_tol: f64) std.mem.Allocator.Error!struct { idx: []u32, tab: LaneTab }`
 //! - `pub fn HostP(comptime T: type) type`
 
 const std = @import("std");
@@ -533,7 +533,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
 /// CSC column pointers `col_ptr`, its index arrays concatenated into one
 /// buffer the caller owns. `growth` is the solver's refactor growth limit,
 /// `pivot_tol` `direct.pivot_tol`.
-pub fn buildTab(gpa: std.mem.Allocator, lu: anytype, col_ptr: []const u32, growth: f64, pivot_tol: f64) !struct { idx: []u32, tab: LaneTab } {
+pub fn buildTab(gpa: std.mem.Allocator, lu: anytype, col_ptr: []const u32, growth: f64, pivot_tol: f64) std.mem.Allocator.Error!struct { idx: []u32, tab: LaneTab } {
     const n = lu.n;
     const nnz = col_ptr[n];
     const nl: u32 = @intCast(lu.li.items.len);

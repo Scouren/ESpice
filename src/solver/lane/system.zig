@@ -20,7 +20,7 @@
 //! - `pub fn LaneSystem(comptime W: usize, comptime Sys: type, comptime Hook: type) type`
 //!     - `pub const V = L.V`
 //!     - `pub const Mask = L.Mask`
-//!     - `pub fn init(gpa: Allocator, lanes: [W]*Sys, hook: Hook) !Self`
+//!     - `pub fn init(gpa: Allocator, lanes: [W]*Sys, hook: Hook) Allocator.Error!Self`
 //!     - `pub fn deinit(self: *Self, gpa: Allocator) void`
 //!     - `pub const LaneHook = struct`
 //!       - `pub fn assemble(_: LaneHook, sys: *Self, x: []const V, t: V) void`
@@ -140,7 +140,7 @@ pub fn LaneSystem(comptime W: usize, comptime Sys: type, comptime Hook: type) ty
 
         /// Borrows `lanes`. Asserts that they share n, nnz and diagonal
         /// slots. Fails only on allocation.
-        pub fn init(gpa: Allocator, lanes: [W]*Sys, hook: Hook) !Self {
+        pub fn init(gpa: Allocator, lanes: [W]*Sys, hook: Hook) Allocator.Error!Self {
             const s0 = lanes[0];
             for (lanes) |s| {
                 assert(s.n == s0.n and s.nnz == s0.nnz);

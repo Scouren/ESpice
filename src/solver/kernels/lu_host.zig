@@ -12,10 +12,9 @@
 //! - `pub const HostBufs = struct`
 //! - `pub const test_access = if (@import("builtin").is_test) .{ .runHostCap = runHostCap, .runBlocks = runBlocks } else {}`
 //! - `pub const HostRefactor = struct`
-//!   - `pub fn init(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64) !HostRefactor`
+//!   - `pub fn init(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64) std.mem.Allocator.Error!HostRefactor`
 //!   - `pub const Init = struct`
-//!   - `pub fn initWith(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, runs: bool) !HostRefactor`
-//!   - `pub fn initOpts(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Init) !HostRefactor`
+//!   - `pub fn initOpts(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Init) std.mem.Allocator.Error!HostRefactor`
 //!   - `pub fn deinit(self: *HostRefactor, gpa: std.mem.Allocator) void`
 //!   - `pub fn run(self: *HostRefactor, lu: *SparseLu, vals: []const f64, io: std.Io, threads: u32) error{SingularMatrix}!void`
 //!   - `pub fn P(comptime T: type) type`
@@ -23,7 +22,7 @@
 //!   - `pub inline fn pause(spins: u32) void`
 //!   - `pub inline fn acquire(p: *const u32) u32`
 //!   - `pub inline fn release(p: *u32, v: u32) void`
-//! - `pub fn runHost(t: klu.Tab, b: HostBufs, stamp: u32, threads: u32) !?u32`
+//! - `pub fn runHost(t: klu.Tab, b: HostBufs, stamp: u32, threads: u32) std.mem.Allocator.Error!?u32`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -73,19 +72,12 @@ pub const HostRefactor = struct {
 
     /// Builds the tables for `lu`'s current factor (4 bytes per flop).
     /// Caller owns the result; free with `deinit`.
-    pub fn init(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64) !HostRefactor {
-        return initWith(gpa, lu, col_ptr, growth, false);
-    }
-
-    /// `init`, with `runs` taking each supernode run of a column as one
-    /// step (`lu_tables.Options.runs`; needs `lu`'s C1 tables, else as
-    /// `init`). Same factors, bitwise.
-    pub fn initWith(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, runs: bool) !HostRefactor {
-        return initOpts(gpa, lu, col_ptr, growth, .{ .runs = runs });
+    pub fn init(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64) std.mem.Allocator.Error!HostRefactor {
+        return initOpts(gpa, lu, col_ptr, growth, .{});
     }
 
     /// `init` with the choices of `opt`. Same factors, bitwise.
-    pub fn initOpts(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Init) !HostRefactor {
+    pub fn initOpts(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Init) std.mem.Allocator.Error!HostRefactor {
         // No solve runs from these tables: skip the tail cut search.
         var tb = try lu_tables.build(gpa, lu, col_ptr, growth, .{ .tail = lu.n, .runs = opt.runs, .tile = opt.tile });
         errdefer tb.deinit(gpa);
@@ -230,7 +222,7 @@ const BlockSy = struct {
 /// to spawn leaves its tickets to the others. Fails only when the solve
 /// scratch (40 KB) cannot be allocated. Asserts that `b` holds the index,
 /// value and sync lengths `t` names.
-pub fn runHost(t: klu.Tab, b: HostBufs, stamp: u32, threads: u32) !?u32 {
+pub fn runHost(t: klu.Tab, b: HostBufs, stamp: u32, threads: u32) std.mem.Allocator.Error!?u32 {
     return runHostCap(klu.col_max, t, b, stamp, threads);
 }
 
@@ -264,7 +256,7 @@ fn resetTile(t: klu.Tab, sync: []u32) void {
 
 // `runHost` with the refactor's scratch capped at `cap` slots; 0 runs
 // every column in `val`, the path the device takes past `col_max`.
-fn runHostCap(comptime cap: u32, t: klu.Tab, b: HostBufs, stamp: u32, threads: u32) !?u32 {
+fn runHostCap(comptime cap: u32, t: klu.Tab, b: HostBufs, stamp: u32, threads: u32) std.mem.Allocator.Error!?u32 {
     assert(b.idx.len >= t.n_idx);
     assert(b.val.len >= t.n_val);
     assert(b.sync.len >= t.syncLen());

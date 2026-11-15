@@ -14,7 +14,7 @@
 //! Contents:
 //! - `pub fn LaneLu(comptime W: usize) type`
 //!     - `pub const V = @Vector(W, f64)`
-//!     - `pub fn init(gpa: Allocator, base: *const Base) !Self`
+//!     - `pub fn init(gpa: Allocator, base: *const Base) Allocator.Error!Self`
 //!     - `pub fn deinit(self: *Self, gpa: Allocator) void`
 //!     - `pub const Plane = struct`
 //!       - `pub inline fn load(self: Plane, c: usize, w: []V, prow: []const u32) void`
@@ -56,7 +56,7 @@ pub fn LaneLu(comptime W: usize) type {
         /// Sizes the value planes from `base`. A later full factor of `base`
         /// can change its L/U lengths; the caller then rebuilds the LaneLu.
         /// Asserts that `base` is factored.
-        pub fn init(gpa: Allocator, base: *const Base) !Self {
+        pub fn init(gpa: Allocator, base: *const Base) Allocator.Error!Self {
             assert(base.factored);
             const n = base.n;
             var self: Self = .{

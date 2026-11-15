@@ -14,7 +14,7 @@
 //! - `pub const instrument = @import("build_options").lu_instrument`
 //! - `pub const SparseLu = struct`
 //!   - `pub const FactorError = error`
-//!   - `pub fn init(gpa: Allocator, n: u32, col_ptr: []const u32, q: []const u32) !Self`
+//!   - `pub fn init(gpa: Allocator, n: u32, col_ptr: []const u32, q: []const u32) Allocator.Error!Self`
 //!   - `pub fn deinit(self: *Self, gpa: Allocator) void`
 //!   - `pub fn factor(self: *Self, gpa: Allocator, col_ptr: []const u32, row_idx: []const u32, vals: []const f64, pivot_tol: f64) FactorError!void`
 //!   - `pub const test_access = if (@import("builtin").is_test) .{`
@@ -197,7 +197,7 @@ pub const SparseLu = struct {
         n: u32,
         col_ptr: []const u32,
         q: []const u32,
-    ) !Self {
+    ) Allocator.Error!Self {
         assert(q.len == n);
         assert(col_ptr.len == @as(usize, n) + 1);
         const nnz = col_ptr[n];
