@@ -10,12 +10,16 @@
 //!
 //! Contents:
 //! - `pub const QueryId = enum(u32) { _ }`, `pub const invalid_query: QueryId`
-//! - `pub const Kind = enum(u8)`, `Kind.transient(kind: Kind) bool`
-//! - `pub const Query = union(Kind)`, `Query.uic(job: Query) bool`
+//! - `pub const Kind = enum(u8)`, `Kind.transient(kind: Kind) bool`,
+//!   `Kind.recordsPoints(kind: Kind) bool`, `Kind.measurable(kind: Kind) bool`,
+//!   `Kind.streamsRows(kind: Kind) bool`
+//! - `pub const Query = union(Kind)`, `Query.uic(job: Query) bool`,
+//!   `Query.header(job: *const Query) *const Tolerances`,
+//!   `Query.headerMut(job: *Query) *Tolerances`
 //! - `pub const FreqSweep`, `pub const SweepKind` (`freq_sweep.zig`)
 //! - small signal (`query/small_signal.zig`): `Port`, `Ac`, `Noise`,
 //!   `NoiseSample`, `Sp`, `Stb`, `Lstb`, `XfSource`, `Dcxf`, `Acxf`, `Tf`, `Pz`, `Disto`
-//! - DC (`query/dc.zig`): `Op`, `Dc`, `Dcinc`, `Mc`, `Temp`
+//! - DC (`query/dc.zig`): `Op`, `Dc`, `Dcinc`, `Mc`, `Temp`, `gridCount`
 //! - mismatch (`query/sensitivity.zig`): `Variations`, `Dcmatch`, `Acmatch`, `Dcsens`, `Sens`
 //! - periodic (`query/periodic.zig`): `Pss`, `Hb`, `Pac`, `Pnoise`, `HbLptv`,
 //!   `Hblin`, `PhaseNoise`, `Qpss`
@@ -25,6 +29,7 @@
 
 const std = @import("std");
 const freq_sweep = @import("freq_sweep.zig");
+const Tolerances = @import("numerics.zig").Tolerances;
 const small_signal = @import("query/small_signal.zig");
 const dc = @import("query/dc.zig");
 const sensitivity = @import("query/sensitivity.zig");
@@ -61,6 +66,8 @@ pub const Dc = dc.Dc;
 pub const Dcinc = dc.Dcinc;
 pub const Mc = dc.Mc;
 pub const Temp = dc.Temp;
+/// The point count of a linear start, stop, step grid; 0 for none.
+pub const gridCount = dc.gridCount;
 
 pub const Variations = sensitivity.Variations;
 pub const Dcmatch = sensitivity.Dcmatch;
@@ -138,6 +145,34 @@ pub const Kind = enum(u8) {
             .ac, .dc, .dcmatch, .disto, .hb, .mc, .noise, .op, .pz, .sens, .sp, .stb, .temp, .tf, .hbac, .hbnoise, .hbxf, .phasenoise, .lstb, .acxf, .dcxf, .dcinc, .acmatch, .dcsens, .hblin => false,
         };
     }
+
+    /// Publishes every accepted point as a row with its solution: an
+    /// operating point, a DC sweep, a transient. `.option soa`, `--emir`
+    /// and the device operating-point variables read exactly these.
+    pub fn recordsPoints(kind: Kind) bool {
+        return switch (kind) {
+            .op, .dc, .tran => true,
+            .ac, .dcmatch, .disto, .envelope, .four, .hb, .matex, .mc, .noise, .pac, .pnoise, .pss, .pxf, .pz, .qpss, .sens, .sp, .stb, .temp, .tf, .tran_noise, .hbac, .hbnoise, .hbxf, .phasenoise, .lstb, .acxf, .dcxf, .dcinc, .fft, .acmatch, .dcsens, .hblin => false,
+        };
+    }
+
+    /// A `.meas` card can read this kind's result, so the driver prints a
+    /// `.meas` block for it.
+    pub fn measurable(kind: Kind) bool {
+        return switch (kind) {
+            .op, .tran, .ac, .dc, .fft, .tran_noise, .dcmatch, .acmatch, .lstb, .phasenoise, .pnoise, .sp => true,
+            .disto, .envelope, .four, .hb, .matex, .mc, .noise, .pac, .pss, .pxf, .pz, .qpss, .sens, .stb, .temp, .tf, .hbac, .hbnoise, .hbxf, .acxf, .dcxf, .dcinc, .dcsens, .hblin => false,
+        };
+    }
+
+    /// A sweep whose rows can go to the output as the run produces them: a
+    /// transient or an AC sweep.
+    pub fn streamsRows(kind: Kind) bool {
+        return switch (kind) {
+            .tran, .ac => true,
+            .dc, .dcmatch, .disto, .envelope, .four, .hb, .matex, .mc, .noise, .op, .pac, .pnoise, .pss, .pxf, .pz, .qpss, .sens, .sp, .stb, .temp, .tf, .tran_noise, .hbac, .hbnoise, .hbxf, .phasenoise, .lstb, .acxf, .dcxf, .dcinc, .fft, .acmatch, .dcsens, .hblin => false,
+        };
+    }
 };
 
 /// One resolved analysis request. Slices inside borrow from the deck's arena.
@@ -191,6 +226,23 @@ pub const Query = union(Kind) {
             .ac, .dc, .dcmatch, .disto, .envelope, .hb, .matex, .mc, .noise, .op, .pac, .pnoise, .pxf, .pz, .qpss, .sens, .sp, .stb, .temp, .tf, .tran_noise, .hbac, .hbnoise, .hbxf, .phasenoise, .lstb, .acxf, .dcxf, .dcinc, .fft, .acmatch, .dcsens, .hblin => false,
         };
     }
+
+    /// The tolerances every option struct starts with. They also hold the
+    /// query's coordinates: its variant row (`variant`), its own
+    /// temperature (`temp_c`) and its warm start (`warm_op`).
+    pub fn header(job: *const Query) *const Tolerances {
+        return switch (job.*) {
+            inline else => |*o| &o.tol,
+        };
+    }
+
+    /// `header`, to write: where a caller sets the variant row or the warm
+    /// start of a query it is about to append.
+    pub fn headerMut(job: *Query) *Tolerances {
+        return switch (job.*) {
+            inline else => |*o| &o.tol,
+        };
+    }
 };
 
 test "every transient-family query runs off the transient operating point" {
@@ -211,4 +263,44 @@ test "only a uic transient, a .four over one, or a uic .pss skips its operating 
     try t.expect(!(Query{ .op = .{} }).uic());
     try t.expect((Query{ .pss = .{ .period = 1, .uic = true } }).uic());
     try t.expect(!(Query{ .pss = .{ .period = 1 } }).uic());
+}
+
+test "header reads and writes the tolerances of every kind" {
+    // Oracle: the `tol` field itself, read through the union's payload, for
+    // a kind of three family files; and the comptime walk, which fails to
+    // compile for an option struct whose first field is not `tol`.
+    const t = std.testing;
+    var q: Query = .{ .tran = .{ .t_stop = 1, .tol = .{ .variant = 7, .temp_c = 85, .warm_op = true } } };
+    try t.expectEqual(@as(?u32, 7), q.header().variant);
+    try t.expectEqual(@as(?f64, 85), q.header().temp_c);
+    try t.expect(q.header().warm_op);
+    try t.expectEqual(&q.tran.tol, q.headerMut());
+    q.headerMut().variant = null;
+    try t.expectEqual(@as(?u32, null), q.tran.tol.variant);
+    const op: Query = .{ .op = .{} };
+    try t.expectEqual(@as(?u32, null), op.header().variant);
+    const hb: Query = .{ .hbnoise = .{ .f0 = 1, .out_node = 1, .sweep = .{ .f_start = 1, .f_stop = 2 }, .tol = .{ .variant = 3 } } };
+    try t.expectEqual(@as(?u32, 3), hb.header().variant);
+    comptime for (@typeInfo(Query).@"union".field_types) |T| {
+        if (!std.mem.eql(u8, @typeInfo(T).@"struct".field_names[0], "tol")) @compileError(@typeName(T) ++ ": tol is not the first field");
+    };
+}
+
+test "the per-kind facts name the kinds their readers name" {
+    // Oracle: the lists the readers hold today, copied by hand. `.option
+    // soa` (espice/soa.zig `checked`), `--emir` (espice/emir_json.zig
+    // `hasEmir`) and the operating-point variables (analysis/executor.zig
+    // `recordsOpvars`) read op, dc and tran. A `.meas` block is printed for
+    // the twelve kinds of espice/report.zig `printQueryMeasures`. A plot
+    // streams for tran and ac (espice/publish.zig `openSide`).
+    const t = std.testing;
+    const points = [_]Kind{ .op, .dc, .tran };
+    const measured = [_]Kind{ .op, .tran, .ac, .dc, .fft, .tran_noise, .dcmatch, .acmatch, .lstb, .phasenoise, .pnoise, .sp };
+    const streamed = [_]Kind{ .tran, .ac };
+    for (std.enums.values(Kind)) |k| {
+        try t.expectEqual(std.mem.indexOfScalar(Kind, &points, k) != null, k.recordsPoints());
+        try t.expectEqual(std.mem.indexOfScalar(Kind, &measured, k) != null, k.measurable());
+        try t.expectEqual(std.mem.indexOfScalar(Kind, &streamed, k) != null, k.streamsRows());
+    }
+    try t.expectEqual(@as(usize, 36), std.enums.values(Kind).len);
 }

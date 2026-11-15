@@ -13,6 +13,7 @@
 //! - `pub const Dcinc = struct`
 //! - `pub const Mc = struct`, `Mc.VariantRange = struct`
 //! - `pub const Temp = struct`
+//! - `pub fn gridCount(start: f64, stop: f64, step: f64) u32`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -123,9 +124,7 @@ pub const Dc = struct {
     /// refuses.
     fn innerCount(self: Dc) usize {
         if (self.points.len > 0) return self.points.len;
-        const intervals = (self.stop - self.start) / self.step;
-        if (!(intervals >= 0 and intervals < std.math.maxInt(u32))) return 0;
-        return @as(usize, @intFromFloat(@floor(intervals + 1e-6))) + 1;
+        return gridCount(self.start, self.stop, self.step);
     }
 
     /// The device parameter, or the temperature, a `.dc` sweep drives.
@@ -191,3 +190,19 @@ pub const Temp = struct {
     /// the session split into its lanes. Null solves them all.
     lane: ?u32 = null,
 };
+
+/// The points of a linear grid from `start` to `stop` by `step`, the stop
+/// included, as ngspice's DCTsetup counts them:
+/// floor((stop - start) / step + 1e-6) + 1. 0 when no u32 counts it: a zero
+/// step, a step away from the stop, a NaN or infinite end, or 2^32 - 1
+/// points and more. `Dc.segments` and `validate` share it.
+pub fn gridCount(start: f64, stop: f64, step: f64) u32 {
+    const intervals = (stop - start) / step;
+    // False for NaN too: a zero step over a zero span, or an infinite end.
+    if (!(intervals >= 0)) return 0;
+    const count = @floor(intervals + 1e-6) + 1;
+    if (!(count < @as(f64, @floatFromInt(std.math.maxInt(u32))))) return 0;
+    assert(count >= 1);
+    assert(count == @trunc(count));
+    return @intFromFloat(count);
+}

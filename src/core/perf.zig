@@ -11,7 +11,6 @@
 //! Contents:
 //! - `pub const Levers = packed struct(u32)` (`all`)
 //! - `Levers.parse(text: ?[]const u8) error{UnknownLever}!Levers`
-//! - `Levers.any(l: Levers) bool`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -90,12 +89,6 @@ pub const Levers = packed struct(u32) {
         return l;
     }
 
-    /// Whether any lever is on.
-    pub fn any(l: Levers) bool {
-        assert(l._ == 0);
-        return @as(u32, @bitCast(l)) != 0;
-    }
-
     /// Sets the lever called `name`; false when there is none.
     fn set(l: *Levers, name: []const u8, on: bool) bool {
         const s = @typeInfo(Levers).@"struct";
@@ -123,8 +116,6 @@ test "Levers.parse" {
     try t.expectEqual(Levers{}, try Levers.parse("c1,-all"));
     for ([_][]const u8{ "c9", "c1,c9", "C1", "-none", "c1;c3", "c2", "c5", "n6", "_" }) |bad|
         try t.expectError(error.UnknownLever, Levers.parse(bad));
-    try t.expect(!(Levers{}).any());
-    try t.expect(Levers.all.any());
     try t.expectEqual(@as(u16, 0), Levers.all._);
     try t.expectEqual(@as(u32, 16), @popCount(@as(u32, @bitCast(Levers.all))));
 }

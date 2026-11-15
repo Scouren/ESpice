@@ -29,7 +29,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const dot = @import("numerics.zig").dot;
+const numerics = @import("numerics.zig");
+const dot = numerics.dot;
 
 /// The optimizer knobs of an HSPICE `.model m OPT` card, with its defaults.
 pub const Options = struct {
@@ -494,30 +495,9 @@ fn onGrid(g: f64, v: f64) f64 {
 fn cholesky(a: []f64, b: []f64, n: usize) bool {
     assert(a.len == n * n);
     assert(b.len == n);
-    for (0..n) |j| {
-        var d = a[j * n + j];
-        for (0..j) |k| d -= a[j * n + k] * a[j * n + k];
-        if (!(d > 0)) return false;
-        d = @sqrt(d);
-        a[j * n + j] = d;
-        for (j + 1..n) |i| {
-            var v = a[i * n + j];
-            for (0..j) |k| v -= a[i * n + k] * a[j * n + k];
-            a[i * n + j] = v / d;
-        }
-    }
-    for (0..n) |i| {
-        var v = b[i];
-        for (0..i) |k| v -= a[i * n + k] * b[k];
-        b[i] = v / a[i * n + i];
-    }
-    var i = n;
-    while (i > 0) {
-        i -= 1;
-        var v = b[i];
-        for (i + 1..n) |k| v -= a[k * n + i] * b[k];
-        b[i] = v / a[i * n + i];
-    }
+    if (!numerics.choleskyFactor(a, n, 0)) return false;
+    numerics.choleskyForward(a, n, b);
+    numerics.choleskyBackward(a, n, b);
     return true;
 }
 
@@ -777,4 +757,35 @@ test "stepOverreach flags a parameter PARMIN dwarfs, not zero or an explicit ste
     try std.testing.expectEqual(@as(?f64, null), o.stepOverreach(3.0, 0));
     // Exactly at the 1% edge (|x0| = PARMIN / 10) is still fine.
     try std.testing.expectEqual(@as(?f64, null), o.stepOverreach(0.01, 0));
+}
+
+test "the damped normal equations keep their solution to the bit" {
+    // Oracle 1: the hand system of numerics.zig's Cholesky test, exact in
+    // binary arithmetic: A = [4 2 1; 2 5 3.5; 1 3.5 3.5] and b = [4, 6, 8]
+    // give x = [1, -2, 4].
+    var a = [_]f64{ 4, 2, 1, 2, 5, 3.5, 1, 3.5, 3.5 };
+    var b = [_]f64{ 4, 6, 8 };
+    try std.testing.expect(cholesky(&a, &b, 3));
+    try std.testing.expectEqualSlices(f64, &.{ 1, -2, 4 }, &b);
+    // Oracle 2: a golden. The Rosenbrock run of the test above, as commit
+    // b788538d computed it before `cholesky` became numerics.zig's kernel
+    // (recorded 2026-11-15 with `q test core`, x86_64). Its path is +, -,
+    // *, / and sqrt only, so the bits depend on no libm.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const F = struct {
+        fn eval(_: @This(), x: []const f64, r: []f64) void {
+            r[0] = 10 * (x[1] - x[0] * x[0]);
+            r[1] = 1 - x[0];
+        }
+    };
+    var lm = try Lm.init(arena.allocator(), &.{ -1.2, 1 }, &.{ -5, -5 }, &.{ 5, 5 }, &.{ 0, 0 }, &.{ 0, 0 }, 2, .{ .itropt = 200, .relin = 1e-9, .relout = 1e-12, .grad = 1e-12, .difsiz = 1e-7 }, false);
+    try solve(&lm, F{});
+    try std.testing.expectEqual(Status.relin, lm.status);
+    try std.testing.expectEqual(@as(u32, 110), lm.evaluations);
+    try std.testing.expectEqual(@as(u32, 32), lm.iterations);
+    try std.testing.expectEqual(@as(u64, 0x3feffffffffffebb), @as(u64, @bitCast(lm.x[0])));
+    try std.testing.expectEqual(@as(u64, 0x3feffffffffffd76), @as(u64, @bitCast(lm.x[1])));
+    try std.testing.expectEqual(@as(u64, 0x3a59c99000000000), @as(u64, @bitCast(lm.rss)));
+    try std.testing.expectEqual(@as(u64, 0x3ec0000000000000), @as(u64, @bitCast(lm.lambda)));
 }
