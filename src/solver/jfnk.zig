@@ -201,6 +201,10 @@ fn residualConverged(sys: anytype, hook: anytype, x: []const f64, residual: []co
     return ok;
 }
 
+test {
+    _ = @import("defect_tests.zig");
+}
+
 test "the Jacobi preconditioner scales each row by its inverse diagonal" {
     var r = [_]f64{ 2, -3, 4, std.math.nan(f64) };
     const diag = [_]f64{ 0.5, 2, -0.25, 1, 9 };

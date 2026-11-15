@@ -221,6 +221,7 @@ pub const Solver = struct {
         self.params = .{};
         self.gen +%= 1;
         self.dropPlans();
+        self.admitted_lanes = 0;
         self.c8.onReset(self.q);
         if (self.sparse()) |lu| {
             lu.factored = false;
