@@ -14,10 +14,11 @@
 //! - `pub const no_given: u16`
 //! - `pub const Flags = packed struct(u8)`
 //! - `pub const Param = struct`, `pub const Key = struct`
-//! - `pub const Table = struct`
+//! - `pub const Table = struct` (`find`, `at`, `byField`)
 //! - `pub fn kindOf(comptime T: type) ?Kind`
 //! - `pub fn isReserved(on: Owner, field: []const u8) bool`
 //! - `pub fn tableOf(comptime Model: type, comptime Instance: type) *const Table`
+//! - `pub fn paramId(comptime Model: type, comptime Instance: type, comptime key: []const u8) ParamId`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -90,6 +91,48 @@ pub const Table = struct {
     /// `@sizeOf(Model)` and `@sizeOf(Instance)`: the blob sizes.
     model_size: u32,
     instance_size: u32,
+
+    /// Returns the ordinal of the parameter a card names `key` (lowercase),
+    /// or null: no field answers it, or the field is reserved. Binary
+    /// search, O(log keys).
+    pub fn find(t: *const Table, key: []const u8) ?ParamId {
+        assert(t.params.len < @backingInt(ParamId.none));
+        var lo: usize = 0;
+        var hi: usize = t.keys.len;
+        // Halves the range each turn: at most 17 turns for 65,535 keys.
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, t.keys[mid].name, key)) {
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+                .eq => {
+                    assert(@backingInt(t.keys[mid].param) < t.params.len);
+                    return t.keys[mid].param;
+                },
+            }
+        }
+        return null;
+    }
+
+    /// Returns the row of parameter `id`. Asserts that `id` is a field's
+    /// ordinal (not `none`, not a host setting's).
+    pub fn at(t: *const Table, id: ParamId) *const Param {
+        assert(id != .none);
+        assert(@backingInt(id) < t.params.len);
+        return &t.params[@backingInt(id)];
+    }
+
+    /// Returns the ordinal of field `field` of struct `on`, reserved fields
+    /// included, or `none`. Linear: for building a descriptor, not for
+    /// binding a card.
+    pub fn byField(t: *const Table, on: Owner, field: []const u8) ParamId {
+        assert(field.len > 0);
+        assert(t.params.len < @backingInt(ParamId.none));
+        for (t.params, 0..) |p, i| {
+            if (p.on == on and std.mem.eql(u8, p.field, field)) return @fromBackingInt(@intCast(i));
+        }
+        return .none;
+    }
 };
 
 /// Returns the `Kind` of scalar type `T`, or null for any other type (a
@@ -142,6 +185,19 @@ pub fn tableOf(comptime Model: type, comptime Instance: type) *const Table {
         const table: Table = build(Model, Instance);
     };
     return &Built.table;
+}
+
+/// Returns the ordinal a card key `key` names on the device type whose
+/// structs are `Model` and `Instance`; a compile error when no parameter
+/// answers it.
+pub fn paramId(comptime Model: type, comptime Instance: type, comptime key: []const u8) ParamId {
+    comptime {
+        assert(key.len > 0);
+        const id = tableOf(Model, Instance).find(key) orelse
+            @compileError("catalog: " ++ @typeName(Model) ++ " has no parameter '" ++ key ++ "'");
+        assert(id != .none);
+        return id;
+    }
 }
 
 // ---- private ----

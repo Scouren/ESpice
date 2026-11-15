@@ -19,11 +19,11 @@
 //! - `pub const Select = struct`
 //! - `pub const Getter`
 //! - `pub const HostIds = struct`
-//! - `pub const Descriptor = struct` (`pins`)
+//! - `pub const Descriptor = struct` (`pins`, `resolve`)
 //! - `pub fn describe(comptime name: []const u8, comptime D: type, comptime row: Select, comptime getter: Getter) Descriptor`
 //! - `pub fn selectError(comptime models: type, comptime rows: []const Select) ?[]const u8`
 //! - `pub fn Catalog(comptime models: type, comptime rows: []const Select, comptime getter: fn (comptime []const u8) Getter) type`
-//!   (`Device`, `count`, `descriptors`, `get`, `deviceType`)
+//!   (`Device`, `count`, `descriptors`, `get`, `deviceType`, `byFamily`, `byPrimitive`, `param`)
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -151,6 +151,19 @@ pub const Descriptor = struct {
         assert(d.num_ports <= d.unknowns.len);
         return d.unknowns[0..d.pins_shown];
     }
+
+    /// Returns the ordinal a card key names (lowercase): a parameter's, or
+    /// `table.params.len + k` for host key k, or null. A host key wins over
+    /// a parameter of the same name.
+    pub fn resolve(d: *const Descriptor, key: []const u8) ?ParamId {
+        assert(d.table.params.len + d.host_keys.len < @backingInt(ParamId.none));
+        for (d.host_keys, 0..) |h, k| {
+            if (std.mem.eql(u8, h, key)) return @fromBackingInt(@intCast(d.table.params.len + k));
+        }
+        const id = d.table.find(key) orelse return null;
+        assert(@backingInt(id) < d.table.params.len);
+        return id;
+    }
 };
 
 /// Returns the descriptor of model `D`, declared as `name` in `models`,
@@ -277,6 +290,36 @@ pub fn Catalog(comptime models: type, comptime rows: []const Select, comptime ge
             assert(@backingInt(d) < count);
             assert(count < @backingInt(core.DeviceType.unset));
             return @fromBackingInt(@backingInt(d));
+        }
+
+        /// Returns the model the `.model` family `name` selects, or null.
+        pub fn byFamily(name: []const u8) ?Device {
+            assert(count > 0);
+            for (descriptors, 0..) |d, i| {
+                assert(d.name.len > 0);
+                if (d.family.len != 0 and std.mem.eql(u8, d.family, name)) return @fromBackingInt(@intCast(i));
+            }
+            return null;
+        }
+
+        /// Returns the model the primitive master `name` selects, or null.
+        pub fn byPrimitive(name: []const u8) ?Device {
+            assert(count > 0);
+            for (descriptors, 0..) |d, i| {
+                assert(d.name.len > 0);
+                if (d.primitive.len != 0 and std.mem.eql(u8, d.primitive, name)) return @fromBackingInt(@intCast(i));
+            }
+            return null;
+        }
+
+        /// Returns the ordinal card key `key` names on model `d`; a compile
+        /// error when no parameter answers it.
+        pub fn param(comptime d: Device, comptime key: []const u8) ParamId {
+            assert(key.len > 0);
+            const D = @field(models, @tagName(d));
+            const id = params.paramId(D.Model, D.Instance, key);
+            assert(id != .none);
+            return id;
         }
     };
 }
