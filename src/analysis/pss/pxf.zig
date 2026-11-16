@@ -19,6 +19,7 @@ pub const Options = pac.Options;
 /// Contract entry: output at `opts.out_node`. Point-major complex rows
 /// (frequency, pxf_h{m}(node) for every sideband then node), (re, im) each.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+    try ctx.circuit.refuseDigital("pxf");
     const n: usize = ctx.circuit.n;
     const n_freqs: usize = opts.sweep.count();
     const n_sb: usize = 2 * @as(usize, opts.n_harmonics) + 1;

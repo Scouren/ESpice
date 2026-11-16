@@ -343,6 +343,7 @@ pub inline fn buildConversionMatrix(
 /// `.ac` applies it) on sideband 0, read at `opts.out_node`. Point-major
 /// complex rows (frequency, tf_h{-M}..tf_h{+M}), (re, im) per variable.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+    try ctx.circuit.refuseDigital("pac");
     const a = ctx.allocator;
     const n_freqs: usize = opts.sweep.count();
     const n_sb: usize = 2 * @as(usize, opts.n_harmonics) + 1;

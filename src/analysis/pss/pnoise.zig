@@ -181,6 +181,7 @@ pub inline fn signedSqrt(d: f64) f64 {
 /// rows (frequency, pnoise_density); an unconverged PSS says so in the plot
 /// name rather than failing.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+    try ctx.circuit.refuseDigital("pnoise");
     const x_op = ctx.x_op;
 
     const scratch = ctx.scratch_allocator;

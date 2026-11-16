@@ -42,6 +42,7 @@ pub const Ac = struct {
     /// `opts.out_node`, in `.pac`'s shape: point-major complex rows
     /// (frequency, tf_h{-M}..tf_h{+M}). Several tones go to `mhb_lptv.ac`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+        try ctx.circuit.refuseDigital("hbac");
         if (opts.extra_tones.len != 0) return mhb_lptv.ac(ctx, opts);
         const scratch = ctx.scratch_allocator;
         const n_freqs: usize = opts.sweep.count();
@@ -66,6 +67,7 @@ pub const Xf = struct {
     /// (frequency, pxf_h{m}(node) for every sideband then node). Several
     /// tones go to `mhb_lptv.xf`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+        try ctx.circuit.refuseDigital("hbxf");
         if (opts.extra_tones.len != 0) return mhb_lptv.xf(ctx, opts);
         const scratch = ctx.scratch_allocator;
         const n: usize = ctx.circuit.n;
@@ -93,6 +95,7 @@ pub const Noise = struct {
     /// `.pnoise`'s shape: point-major rows (frequency, hbnoise_density).
     /// Several tones go to `mhb_lptv.noise`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+        try ctx.circuit.refuseDigital("hbnoise");
         if (opts.extra_tones.len != 0) return mhb_lptv.noise(ctx, opts);
         const scratch = ctx.scratch_allocator;
         const srcs = try ctx.circuit.collectNoiseSources(ctx.x_op, scratch);
@@ -138,6 +141,7 @@ pub const Lin = struct {
     /// error.PortBandOutsideSidebands when a band's harmonic exceeds
     /// `opts.n_sidebands`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+        try ctx.circuit.refuseDigital("hblin");
         const a = ctx.allocator;
         const scratch = ctx.scratch_allocator;
         const ckt = ctx.circuit;
