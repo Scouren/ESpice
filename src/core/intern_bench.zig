@@ -172,7 +172,9 @@ fn readerNames(gpa: Allocator, w: *Words, stages: u32) !void {
 /// `s` in lower case, in `buf`. A name of up to 16 bytes is read by words
 /// inside `s`, lower-cased in a register and written by one 16-byte store,
 /// so the 4-byte reads `intern` makes of it are forwarded from that store;
-/// a longer one goes byte by byte. Asserts `s.len <= lower_bytes_max`.
+/// a longer one goes byte by byte. The stand-in for the reader's own
+/// lower-casing (`storeBlock` in `src/frontend/esp/expr.zig`). Asserts
+/// `s.len <= lower_bytes_max`.
 fn lowerOneStore(buf: *[lower_bytes_max]u8, s: []const u8) []const u8 {
     const n = s.len;
     assert(n <= lower_bytes_max);
@@ -190,7 +192,10 @@ fn lowerOneStore(buf: *[lower_bytes_max]u8, s: []const u8) []const u8 {
     const Bytes = @Vector(16, u8);
     const text: Bytes = @bitCast([2]u64{ std.mem.nativeToLittle(u64, words[0]), std.mem.nativeToLittle(u64, words[1]) });
     const upper = (text -% @as(Bytes, @splat('A'))) < @as(Bytes, @splat(26));
-    buf[0..16].* = @select(u8, upper, text | @as(Bytes, @splat(0x20)), text);
+    // Stored through a pointer to a vector. Assigned to the array, the
+    // same value may be written in pieces (1, 8, 4, 1, 1, 1 bytes were
+    // seen in the reader), and no word read is forwarded from those.
+    @as(*align(1) Bytes, @ptrCast(buf[0..16])).* = @select(u8, upper, text | @as(Bytes, @splat(0x20)), text);
     return buf[0..n];
 }
 
