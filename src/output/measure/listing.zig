@@ -24,7 +24,6 @@ const core = @import("core");
 const card = @import("card.zig");
 const Wave = @import("Wave.zig");
 const sci = @import("sci.zig").sci;
-const quiet = @import("sci.zig").quiet;
 const results_json = @import("json.zig");
 const Json = results_json.Json;
 const writeResult = results_json.writeResult;
@@ -47,16 +46,9 @@ pub const Sss = struct {
     estimate: core.sss.Error!core.sss.Estimate,
 };
 
-/// Cards `print` keeps results for, and `printStatistics` reports; a PARAM
-/// card reads NaN for any card past it.
+/// Cards `print` keeps results for, and `printStatistics` reports; a card
+/// reads NaN for any card past it.
 const cards_max = 256;
-/// Bytes of listing text `print`'s first pass keeps; a card past them is
-/// evaluated again in the second.
-const kept_bytes_max = 16 * 1024;
-
-/// What `print`'s first pass kept of a card: nothing (`fresh`, evaluate it
-/// again), or its text and how it ended.
-const Kept = enum(u8) { fresh, value, no_such_vector, out_of_interval };
 
 /// A card's Welford accumulator over the trials; every field moves together.
 const Acc = struct {
@@ -77,114 +69,38 @@ const nan = std.math.nan(f64);
 /// v(a) = t and v(b) = 4 - t on t = 0..4, sampled every 1 (test fixture).
 const ramp: core.Result = .{ .plotname = "t", .varnames = &.{ "time", "v(a)", "v(b)" }, .is_complex = false, .npoints = 5, .data = &.{ 0, 0, 4, 1, 1, 3, 2, 2, 2, 3, 3, 1, 4, 4, 0 } };
 
-comptime {
-    assert(kept_bytes_max <= std.math.maxInt(u16)); // `kept_len` holds any kept text.
-}
-
 /// Writes every card in `measures` that targets `analysis`, evaluated over
 /// `result`, under ngspice's heading. Writes nothing when none targets it.
+/// Each card is evaluated once, in deck order, and reads the cards before
+/// it, the only ones a deck can name; a card it names after it reads NaN.
 /// A card that names a missing vector or whose event never happens writes
 /// ngspice's error line to `err` and no value; at a sweep `point`, which
-/// the heading names, it also writes `name = NaN`. A PARAM card reads NaN
-/// for any card past the 256th. With `json`, each line is also a JSON
-/// result there, in the same order, and a failed card a `null` one with
-/// its error.
+/// the heading names, it also writes `name = NaN`. A card reads NaN for any
+/// card past the 256th. With `json`, each line is also a JSON result there,
+/// in the same order, and a failed card a `null` one with its error.
 pub fn print(out: *Writer, err: *Writer, measures: []const core.Measure, analysis: Kind, result: core.Result, point: ?Point, json: ?Json) Writer.Error!void {
-    // As ngspice's measure.c, PARAM cards read every other card's result:
-    // the first pass evaluates every card in deck order, so a clause may
-    // read an earlier PARAM card, and the second evaluates the PARAM cards
-    // again; each card still prints in deck order.
     var values: [cards_max]f64 = @splat(nan);
     var done: Wave.Done = undefined;
-    // The first pass keeps each card's printed text (and error), so the
-    // second prints it instead of evaluating the card again: a sweep prints
-    // a block per point, and each number goes through `%e`'s exact decimal
-    // conversion. The kept texts lie back to back in deck order, and so do
-    // their JSON results; a card that overflows either is evaluated again.
-    var text: [kept_bytes_max]u8 = undefined;
-    var used: usize = 0;
-    var json_text: [kept_bytes_max]u8 = undefined;
-    var json_used: usize = 0;
-    var kept: [cards_max]Kept = @splat(.fresh);
-    var kept_len: [cards_max]u16 = @splat(0);
-    var kept_json_len: [cards_max]u16 = @splat(0);
-    var discard_buf: [64]u8 = undefined;
-    var discard = quiet(&discard_buf);
-    for (measures, 0..) |m, i| {
-        if (!card.targets(m, analysis, result) or i >= values.len) continue;
-        if (m.func == .param) {
-            // Its value so far, for a later card's clause; the second pass prints it.
-            values[i] = card.evaluate(&discard.writer, m, card.cardWave(result, analysis, &values, i, &done)) catch nan;
-            continue;
-        }
-        var w: Writer = .fixed(text[used..]);
-        var jw: Writer = .fixed(json_text[json_used..]);
-        var wave = card.cardWave(result, analysis, &values, i, &done);
-        if (json) |j| wave.json = .{ .out = &jw, .head = j.head };
-        const r = card.evaluate(&w, m, wave);
-        if (r == error.WriteFailed) {
-            // Out of buffer: the value as before, through a discarding writer.
-            values[i] = card.evaluate(&discard.writer, m, card.cardWave(result, analysis, &values, i, &done)) catch nan;
-            continue;
-        }
-        values[i] = r catch nan;
-        kept[i] = if (r) |_| .value else |e| switch (e) {
-            error.NoSuchVector => .no_such_vector,
-            error.OutOfInterval => .out_of_interval,
-            error.WriteFailed => unreachable, // handled above
-        };
-        kept_len[i] = @intCast(w.end);
-        kept_json_len[i] = @intCast(jw.end);
-        used += w.end;
-        json_used += jw.end;
-    }
-    assert(used <= text.len);
-    assert(json_used <= json_text.len);
     var headed = false;
-    var replayed: usize = 0;
-    var json_replayed: usize = 0;
     for (measures, 0..) |m, i| {
         if (!card.targets(m, analysis, result)) continue;
         if (!headed) try writeHeading(out, analysis, point);
         headed = true;
-        const status: Kept = if (i < kept.len) kept[i] else .fresh;
-        const outcome: card.Error!f64 = switch (status) {
-            .fresh => blk: {
-                var wave = card.cardWave(result, analysis, &values, i, &done);
-                wave.json = json;
-                break :blk card.evaluate(out, m, wave);
-            },
-            .value, .no_such_vector, .out_of_interval => blk: {
-                try out.writeAll(text[replayed..][0..kept_len[i]]);
-                replayed += kept_len[i];
-                if (json) |j| try j.out.writeAll(json_text[json_replayed..][0..kept_json_len[i]]);
-                json_replayed += kept_json_len[i];
-                break :blk switch (status) {
-                    .value => values[i],
-                    .no_such_vector => error.NoSuchVector,
-                    .out_of_interval => error.OutOfInterval,
-                    .fresh => unreachable,
-                };
-            },
-        };
-        const value = outcome catch |e| switch (e) {
+        var wave = card.cardWave(result, analysis, &values, i, &done);
+        wave.json = json;
+        const value = card.evaluate(out, m, wave) catch |e| switch (e) {
             error.WriteFailed => return error.WriteFailed,
-            error.NoSuchVector => blk: {
-                try err.print("\nError: measure  {s} : no such vector\n", .{m.name});
-                if (json) |j| try writeResult(j, m.name, nan, .{}, "no such vector");
-                break :blk nan;
-            },
-            error.OutOfInterval => blk: {
-                try err.print("\nError: measure  {s} : out of interval\n", .{m.name});
-                if (json) |j| try writeResult(j, m.name, nan, .{}, "out of interval");
+            error.NoSuchVector, error.OutOfInterval => blk: {
+                const why = if (e == error.NoSuchVector) "no such vector" else "out of interval";
+                try err.print("\nError: measure  {s} : {s}\n", .{ m.name, why });
+                if (json) |j| try writeResult(j, m.name, nan, .{}, why);
                 break :blk nan;
             },
         };
         if (point != null and std.math.isNan(value)) try out.print("{s:<20}=  NaN\n", .{m.name});
-        if (m.func == .param and i < values.len) values[i] = value;
+        if (i < values.len) values[i] = value;
     }
-    assert(replayed == used);
-    assert(json_replayed == json_used);
+    assert(!headed or measures.len != 0);
 }
 
 /// `print` for a sweep point whose `analysis` failed: its heading and
@@ -305,20 +221,12 @@ fn writeHeading(out: *Writer, analysis: Kind, point: ?Point) Writer.Error!void {
 /// Accumulates each card of `analysis` over `trials` into `acc`; returns
 /// the cards `acc` covers, the first 256. O(cards · trials · samples).
 fn statistics(measures: []const core.Measure, analysis: Kind, trials: []const core.Result, acc: *[cards_max]Acc) []const core.Measure {
-    var discard_buf: [64]u8 = undefined;
-    var discard = quiet(&discard_buf);
     const cards = measures[0..@min(measures.len, acc.len)];
     for (trials) |result| {
-        // One pass in deck order: a card reads only the cards before it (a
-        // later one is still NaN), so each card sees what it would alone.
-        var values: [cards_max]f64 = @splat(nan);
-        var done: Wave.Done = undefined;
-        for (cards, 0..) |m, k| {
-            if (m.analysis != analysis) continue;
-            values[k] = card.evaluate(&discard.writer, m, card.cardWave(result, analysis, &values, k, &done)) catch nan;
-            const x = values[k];
+        var values: [cards_max]f64 = undefined;
+        card.evaluateOutcomes(cards, analysis, result, values[0..cards.len], null);
+        for (values[0..cards.len], acc[0..cards.len]) |x, *a| {
             if (!std.math.isFinite(x)) continue;
-            const a = &acc[k];
             a.n += 1;
             const delta = x - a.mean;
             a.mean += delta / a.n;
@@ -327,6 +235,7 @@ fn statistics(measures: []const core.Measure, analysis: Kind, trials: []const co
             a.hi = @max(a.hi, x);
         }
     }
+    assert(cards.len <= acc.len);
     return cards;
 }
 
