@@ -247,21 +247,60 @@ pub const Executor = struct {
         }
     }
 
+    /// Resolves each `Deck.ac_overrides` row to the Model parameter it
+    /// replaces and gives that instance a Model row of its own
+    /// (`Hooks.isolate_rows`), so the AC value reaches it alone while every
+    /// other instance keeps sharing its row. A batch without the row hooks
+    /// is collected, which unshares that batch only.
+    /// `error.InvalidAcOverride` when a row names no Model parameter of an
+    /// instance of its type.
     fn bindAcOverrides(self: *Executor) !void {
-        if (self.deck.ac_overrides.len == 0) return;
-        const params = try self.circuit.collectParams();
-        const mapped = try self.work.allocator().alloc(types.AcParam, self.deck.ac_overrides.len);
-        for (self.deck.ac_overrides, mapped) |override, *target| {
-            for (params) |param| {
-                if (param.index == override.index and !param.is_instance and
-                    param.type == override.type and
-                    std.mem.eql(u8, param.param_name, override.param_name))
-                {
-                    target.* = .{ .ptr = param, .ac_value = override.value };
-                    break;
-                }
-            } else return error.InvalidAcOverride;
+        const overrides = self.deck.ac_overrides;
+        if (overrides.len == 0) return;
+        const a = self.work.allocator();
+        const mapped = try a.alloc(types.AcParam, overrides.len);
+        var bound: usize = 0;
+        var ids: std.ArrayList(u32) = .empty;
+        var refs: std.ArrayList(types.ParamRef) = .empty;
+        for (self.circuit.batches, self.circuit.batch_types, 0..) |b, t, k| {
+            ids.clearRetainingCapacity();
+            for (overrides) |o| if (o.type == t) try ids.append(a, o.index);
+            if (ids.items.len == 0) continue;
+            const layout_fn = b.hooks.param_layout;
+            const isolate = b.hooks.isolate_rows;
+            if (layout_fn == null or isolate == null) {
+                refs.clearRetainingCapacity();
+                try b.hooks.collect_params(b.ctx, a, &refs).unwrap();
+                for (overrides, mapped) |o, *target| if (o.type == t) {
+                    target.* = for (refs.items) |r| {
+                        if (r.index == o.index and !r.is_instance and std.mem.eql(u8, r.param_name, o.param_name)) break .{ .at = .{ .ref = r }, .ac_value = o.value };
+                    } else return error.InvalidAcOverride;
+                    bound += 1;
+                };
+                continue;
+            }
+            // `isolate_rows` takes the instances ascending and distinct.
+            std.mem.sort(u32, ids.items, {}, std.sort.asc(u32));
+            var unique: usize = 0;
+            for (ids.items) |id| if (unique == 0 or ids.items[unique - 1] != id) {
+                ids.items[unique] = id;
+                unique += 1;
+            };
+            if (ids.items[unique - 1] >= (try layout_fn.?(b.ctx).unwrap()).count) return error.InvalidAcOverride;
+            try isolate.?(b.ctx, ids.items[0..unique]).unwrap();
+            // Read after the rows moved; the fields are the type's.
+            const l = try layout_fn.?(b.ctx).unwrap();
+            for (overrides, mapped) |o, *target| if (o.type == t) {
+                const field: u32 = for (l.fields, 0..) |f, fi| {
+                    if (!f.is_instance and std.mem.eql(u8, f.name, o.param_name)) break @intCast(fi);
+                } else return error.InvalidAcOverride;
+                target.* = .{ .at = .{ .layout = .{ .batch = @intCast(k), .ord = field * l.count + o.index } }, .ac_value = o.value };
+                bound += 1;
+            };
         }
+        if (bound != overrides.len) return error.InvalidAcOverride;
+        assert(mapped.len == overrides.len);
+        assert(bound == mapped.len);
         self.circuit.ac_params = mapped;
     }
 

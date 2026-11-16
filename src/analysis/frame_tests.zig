@@ -10,6 +10,7 @@ const t = std.testing;
 const core = @import("core");
 const requests = core.query;
 const Library = @import("device").Library;
+const builtin = Library.builtin;
 const Builder = @import("builder").Builder;
 const models = @import("models");
 const session_mod = @import("session.zig");
@@ -19,6 +20,10 @@ const GROUND = @import("types.zig").GROUND;
 const session_tests = @import("tests/session.zig");
 const bareDeck = session_tests.bareDeck;
 const laneConfig = session_tests.laneConfig;
+
+/// What one `.ac` over two parallel resistors and two identical diodes
+/// left: its rows, and whether the diodes still share one Model row.
+const AcRun = struct { data: []f64, diodes_share: bool };
 
 // ---- private ----
 
@@ -186,6 +191,45 @@ fn frameAcLanes(workers: u16) !usize {
     return ac_batched;
 }
 
+/// Runs `.ac` on: 1 mA AC into a node with a 1 kOhm resistor, a second
+/// resistor of `r2`, and two identical diodes, all to ground. With
+/// `ac_value` the second resistor's card carries `ac=` that value. Caller
+/// frees `data` with `t.allocator`.
+fn frameAcRun(r2: f64, ac_value: ?f64) !AcRun {
+    var lib = try Library.init(t.allocator);
+    defer lib.deinit();
+    var b = try Builder.init(t.allocator, &lib);
+    const out = try b.addNode();
+    try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ out, GROUND });
+    try b.addDevice(models.resistor, "", &.{ .r = r2 }, &.{}, .{ out, GROUND });
+    try b.addDevice(models.diode, "", &.{ .is = 1e-14 }, &.{}, .{ GROUND, out });
+    try b.addDevice(models.diode, "", &.{ .is = 1e-14 }, &.{}, .{ GROUND, out });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    const drive = try t.allocator.alloc(f64, 2 * @as(usize, prepared.n));
+    defer t.allocator.free(drive);
+    @memset(drive, 0);
+    drive[out] = 1e-3;
+    var deck = bareDeck(&.{out}, &.{"v(out)"});
+    deck.ac_drive = drive;
+    const overrides = [_]core.AcOverride{.{ .type = builtin("resistor"), .index = 1, .param_name = "r", .value = ac_value orelse 0 }};
+    if (ac_value != null) deck.ac_overrides = &overrides;
+    var s = Session.init(t.allocator, t.io, &prepared, &deck, laneConfig(false));
+    defer s.deinit();
+    var ids: [1]requests.QueryId = undefined;
+    _ = try s.append(&.{.{ .ac = .{ .sweep = .{ .f_start = 1e3, .f_stop = 1e6 } } }}, &ids);
+    try s.runAll(.{ .quantum = .completion });
+    try t.expectEqual(null, s.failure());
+    const exec = s.rows.items(.executor)[@backingInt(ids[0])].?;
+    var diodes_share: ?bool = null;
+    for (exec.circuit.batches, exec.circuit.batch_types) |batch, ty| if (ty == builtin("diode")) {
+        const l = try batch.hooks.param_layout.?(batch.ctx).unwrap();
+        try t.expectEqual(@as(u32, 2), l.count);
+        diodes_share = l.model_of[0] == l.model_of[1];
+    };
+    return .{ .data = try t.allocator.dupe(f64, (try s.result(ids[0])).data), .diodes_share = diodes_share orelse return error.TestUnexpectedResult };
+}
+
 // Oracle: the row counts. Two root rows were appended; the refused one
 // never runs, so after the run no root row reads the template, and the
 // only root query that ran was its last reader (7c198450: it then moves the
@@ -271,4 +315,25 @@ test "frame D6: with several workers AC-family rows do not group on the CPU" {
 
 test "frame D6 control: with one worker AC-family rows still group" {
     try t.expect(try frameAcLanes(1) > 0);
+}
+
+// Oracle: a metamorphic relation. At an operating point that does not
+// depend on it (no source: every node at 0 V), a card with `ac=3k` gives
+// the `.ac` rows of the same card built with r=3k. Then the sharing: an
+// `ac=` on one resistor must leave the two identical diodes on one Model
+// row, as a deck without `ac=` does.
+test "frame D7: an ac= override reaches its instance alone and leaves other Model rows shared" {
+    const reference = try frameAcRun(3e3, null);
+    defer t.allocator.free(reference.data);
+    const overridden = try frameAcRun(1e3, 3e3);
+    defer t.allocator.free(overridden.data);
+    const plain = try frameAcRun(1e3, null);
+    defer t.allocator.free(plain.data);
+    try t.expect(reference.diodes_share);
+    try t.expect(plain.diodes_share);
+    try t.expectEqual(reference.data.len, overridden.data.len);
+    for (reference.data, overridden.data) |want, got| try t.expectApproxEqRel(want, got, 1e-12);
+    // The override does something: the plain card's rows differ.
+    try t.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(plain.data), std.mem.sliceAsBytes(overridden.data)));
+    try t.expect(overridden.diodes_share);
 }
