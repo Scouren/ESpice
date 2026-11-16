@@ -386,11 +386,8 @@ pub fn end(s: *Sim, a: *const Attempt, nr: converger.Result, ops: anytype) !Verd
     }
 
     // The first accepted point skips CKTtrunc (dctran.c firsttime), so dt
-    // repeats. §9.17.2 `$bound_step` is read after the step and applies
-    // to the next one; devices only set it in `updateState`, so it cannot
-    // be folded into effective_dt_max.
+    // repeats.
     var dt_next = if (s.steps == 0) dt else @min(dt * 2.0, s.effective_dt_max);
-    if (ops.boundStep(s)) |bs| dt_next = @min(dt_next, bs);
 
     // CKTterr reads the charge of the published point. The converger
     // returns x_k+1 while the planes hold q(x_k) (or a JFNK matvec's x),
@@ -481,7 +478,6 @@ pub fn end(s: *Sim, a: *const Attempt, nr: converger.Result, ops: anytype) !Verd
                 const nd2 = @min(2.0 * dt, trial_del);
                 if (nd2 > 1.05 * dt) s.order = 2;
                 dt_next = @min(@max(nd2, options.dt_min), s.effective_dt_max);
-                if (ops.boundStep(s)) |bs| dt_next = @min(dt_next, bs);
             }
         } else if (s.steps > 0 and s.top_order >= 3 and s.order_run > s.order) {
             // Gear-3..6 order control, an espice policy (dctran.c stops
@@ -505,7 +501,6 @@ pub fn end(s: *Sim, a: *const Attempt, nr: converger.Result, ops: anytype) !Verd
             if (best_order != s.order) {
                 s.order = best_order;
                 dt_next = @min(@max(best, options.dt_min), integrator.maxGrowth(methodAt(options.method, s.order)) * dt, s.effective_dt_max);
-                if (ops.boundStep(s)) |bs| dt_next = @min(dt_next, bs);
             }
         }
 
@@ -516,6 +511,10 @@ pub fn end(s: *Sim, a: *const Attempt, nr: converger.Result, ops: anytype) !Verd
         s.clock.lap(.bound);
         ops.advance(s, a);
     }
+    // §9.17.2 `$bound_step` is read after the step and applies to the next
+    // one, whichever branch above chose it; devices only set it in
+    // `updateState`, so it cannot be folded into effective_dt_max.
+    if (ops.boundStep(s)) |bs| dt_next = @min(dt_next, bs);
     std.mem.copyBackwards(f64, s.dt_old[1..], s.dt_old[0 .. s.dt_old.len - 1]);
     s.dt_old[0] = dt;
 
@@ -725,6 +724,7 @@ test "atStop: within 100 ulps of t_stop, not past them" {
 
 test {
     _ = @import("floor_retry_test.zig");
+    _ = @import("regress_test.zig");
     _ = @import("gpu_uic_test.zig");
     _ = @import("gpu_gear_test.zig");
     _ = @import("gpu_snapshot_test.zig");
