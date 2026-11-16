@@ -20,6 +20,7 @@
 //! - contract (`design.zig`, `plan.zig`, `report.zig`, `diag.zig`): namespaces `design`, `plan`, `report`, `diag`;
 //!   `Design`, `Plan`, `Report`, `Diag`, `no_name`
 //! - variants (`variants.zig`): namespace `variants`
+//! - lane evaluation (`expr_lanes.zig`): namespace `expr_lanes`
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -63,6 +64,8 @@ pub const report = @import("report.zig");
 pub const diag = @import("diag.zig");
 /// The one builder of `Variants` rows.
 pub const variants = @import("variants.zig");
+/// The lane form of the `expr` evaluator: one tape, many rows.
+pub const expr_lanes = @import("expr_lanes.zig");
 
 /// The process-wide general-purpose allocator. SmpAllocator does not build
 /// single-threaded (the wasm playground), so there it is the page allocator,
@@ -135,6 +138,7 @@ test {
     _ = report;
     _ = diag;
     _ = variants;
+    _ = expr_lanes;
     _ = @import("tests/contract.zig");
     _ = query;
     _ = @import("query/card_names.zig");

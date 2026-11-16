@@ -27,6 +27,7 @@
 //! - `pub const Mode = enum(u1) { ieee, strict }`
 //! - `pub const Nominal = struct`: `leaf`, `draw`
 //! - `pub fn eval(comptime mode: Mode, ops: []const Op, consts: []const f64, env: anytype, stack: []f64) f64`
+//! - `pub fn applyScalar(code: Code, args: []const f64) f64`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -525,6 +526,17 @@ pub fn eval(comptime mode: Mode, ops: []const Op, consts: []const f64, env: anyt
     }
     assert(top <= stack.len);
     return if (top == 1) stack[0] else nan;
+}
+
+/// The value of the operator or function `code` over `args` in IEEE
+/// arithmetic: the kernel `eval` runs for one op, exported for an
+/// evaluator that applies a code lane by lane and must give `eval`'s bits.
+/// Asserts that `code` is no leaf and no distribution, and that `args`
+/// holds the code's operand count. A variadic code gives NaN.
+pub fn applyScalar(code: Code, args: []const f64) f64 {
+    assert(facts.get(code).shape != .leaf);
+    assert(!facts.get(code).draws);
+    return apply(code, args);
 }
 
 // ---- private ----
