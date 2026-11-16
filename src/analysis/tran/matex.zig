@@ -6,8 +6,9 @@
 //! regular.
 //! Cites: the MATEX paper's eq. 5 (the piecewise-linear source update),
 //! expokit's breakdown tolerance, Verilog-AMS LRM §4.6.1, #51 and #125.
-//! ponytail: no nonlinear (EPIRK) path; add one when a const-Jacobian check
-//! says a circuit needs linearization.
+//! A device whose stamp moves with x, that keeps a delay history or that
+//! runs a digital engine is refused (`affine`).
+//! ponytail: no nonlinear (EPIRK) path; add one when a deck needs it.
 //!
 //! Contents:
 //! - `pub const Options = core.query.Matex`
@@ -17,6 +18,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const num = @import("core").numerics;
+const abi = @import("device").abi;
 const solvers = @import("solver");
 const root = @import("../types.zig");
 const combinePlanes = @import("../Circuit.zig").combinePlanes;
@@ -66,14 +68,19 @@ const ArnoldiResult = struct {
 /// Returns the march from ctx.x_op with the piecewise-linear source integral
 /// (MATEX eq. 5), stepping to each transition spot or h_output_cap, as
 /// point-major rows (time, probes...) in `ctx.allocator`. Fails with
-/// error.EmptyCircuit for n = 0; error.MatexDidNotConverge when Arnoldi
-/// reaches `m_max` without converging, expm meets an inf, or a step comes
-/// out non-finite; error.Singular from the dense LU of H_m (a DAE of index
-/// above 1); and the sparse solver's errors from factoring G or
-/// C + gamma*G.
+/// error.EmptyCircuit for n = 0; error.MatexNonlinearCircuit when a device's
+/// stamp moves with x, keeps a delay history or runs a digital engine;
+/// error.MatexDidNotConverge when Arnoldi reaches `m_max` without
+/// converging, expm meets an inf, a step comes out non-finite, or the
+/// march ends short of t_stop; error.Singular from the dense LU of H_m (a
+/// DAE of index above 1); and the sparse solver's errors from factoring G
+/// or C + gamma*G.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const ckt = ctx.circuit;
     if (ckt.n == 0) return error.EmptyCircuit;
+    // The march integrates C x' + G x = b with G and C taken once, at the
+    // operating point: a stamp that moves with x has no such form.
+    for (ckt.batches) |b| if (!affine(b)) return error.MatexNonlinearCircuit;
     const n: usize = ckt.n;
     const nn: u32 = ckt.n;
     assert(ctx.x_op.len >= n);
@@ -236,6 +243,9 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         try wf.record(t, x, ctx.probes);
     }
     assert(wf.len == steps + 1);
+    // The loop also ends on its runaway guard and on a step under
+    // `step_min_s`; either leaves t short of t_stop by a real distance.
+    if (!(opts.t_stop - t < step_min_s)) return error.MatexDidNotConverge;
 
     return .{
         .plotname = "MATEX Transient Analysis",
@@ -247,6 +257,19 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
 }
 
 // ---- private ----
+
+/// Whether batch `b`'s stamp is affine in x with no memory: its Jacobian is
+/// constant (declared so, or its evaluation reads no derivative lane, as a
+/// source's does not), it keeps no delay history and runs no digital
+/// engine. A batch that cannot say counts as not affine.
+fn affine(b: abi.Batch) bool {
+    if (b.digital or b.hooks.commit_state != null) return false;
+    if (b.has_const_jacobian) return true;
+    const counts = (b.hooks.derivative_counts orelse return false)(b.ctx);
+    assert(counts.narrow_lanes <= counts.wide_lanes);
+    assert(counts.wide_lanes <= b.n_u);
+    return counts.wide_lanes == 0;
+}
 
 /// Source breakpoints in (0, t_stop], sorted, with t_stop appended and
 /// points closer than `spot_merge_s` merged. Allocated on `arena`.

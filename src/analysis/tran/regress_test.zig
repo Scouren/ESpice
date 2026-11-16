@@ -153,3 +153,91 @@ test "regress: every source corner's echo is a time point, late periods included
         }
     }
 }
+
+test "regress: MATEX refuses a nonlinear circuit and still runs the linear one" {
+    // Oracle: MATEX's stated precondition, a linear circuit, and ngspice
+    // 44.2 on the deck form of this clamp (`ngspice -b`, `.tran 1u 200u`):
+    // v(out) settles at 0.6929 V where the linear march reached 5.000 V.
+    // The control is the same V, R, C without the diode at its operating
+    // point v = 1, which a march must accept and leave at 1.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const matex = @import("matex.zig");
+    for ([_]bool{ false, true }) |diode| {
+        var lib = try @import("device").Library.init(gpa);
+        defer lib.deinit();
+        var b = try @import("builder").Builder.init(gpa, &lib);
+        const in = try b.addNode();
+        const out = try b.addNode();
+        try b.addDevice(@import("models").vsource, "", &.{ .dc = 1 }, &.{}, .{ in, root.GROUND });
+        try b.addDevice(@import("models").resistor, "", &.{ .r = 1e3 }, &.{}, .{ in, out });
+        try b.addDevice(@import("models").capacitor, "", &.{ .c = 1e-9 }, &.{}, .{ out, root.GROUND });
+        if (diode) try b.addDevice(@import("models").diode, "", &.{ .is = 1e-14 }, &.{}, .{ out, root.GROUND });
+        var prepared = try b.compile();
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiate(&prepared, gpa);
+        defer ckt.deinit();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const x_op = try gpa.alloc(f64, ckt.n);
+        defer gpa.free(x_op);
+        @memset(x_op, 0);
+        x_op[in] = 1;
+        x_op[out] = 1;
+        const ctx: root.RunCtx = .{
+            .circuit = &ckt,
+            .x_op = x_op,
+            .probes = &.{out},
+            .source_node = 0,
+            .source_branch = 0,
+            .allocator = arena.allocator(),
+            .scratch_allocator = gpa,
+        };
+        if (diode) {
+            try testing.expectError(error.MatexNonlinearCircuit, matex.run(&ctx, .{ .t_stop = 2e-6, .max_points = 64 }));
+        } else {
+            const res = try matex.run(&ctx, .{ .t_stop = 2e-6, .max_points = 64 });
+            const last = res.data[(res.npoints - 1) * res.varnames.len + 1];
+            try testing.expectApproxEqAbs(@as(f64, 1), last, 1e-9);
+        }
+    }
+}
+
+test "regress: a MATEX march that cannot reach t_stop fails" {
+    // Oracle: the contract `.tran` and `.envelope` keep: a run short of
+    // t_stop is an error, never a shorter waveform. An output cap under
+    // the march's smallest step (1e-30 s) admits no step at all, so the
+    // march cannot leave t = 0.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const matex = @import("matex.zig");
+    var lib = try @import("device").Library.init(gpa);
+    defer lib.deinit();
+    var b = try @import("builder").Builder.init(gpa, &lib);
+    const in = try b.addNode();
+    const out = try b.addNode();
+    try b.addDevice(@import("models").vsource, "", &.{ .dc = 1 }, &.{}, .{ in, root.GROUND });
+    try b.addDevice(@import("models").resistor, "", &.{ .r = 1e3 }, &.{}, .{ in, out });
+    try b.addDevice(@import("models").capacitor, "", &.{ .c = 1e-9 }, &.{}, .{ out, root.GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    var ckt = try root.Circuit.instantiate(&prepared, gpa);
+    defer ckt.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const x_op = try gpa.alloc(f64, ckt.n);
+    defer gpa.free(x_op);
+    @memset(x_op, 0);
+    x_op[in] = 1;
+    x_op[out] = 1;
+    const ctx: root.RunCtx = .{
+        .circuit = &ckt,
+        .x_op = x_op,
+        .probes = &.{out},
+        .source_node = 0,
+        .source_branch = 0,
+        .allocator = arena.allocator(),
+        .scratch_allocator = gpa,
+    };
+    try testing.expectError(error.MatexDidNotConverge, matex.run(&ctx, .{ .t_stop = 2e-6, .h_output_cap = 1e-40, .max_points = 64 }));
+}
