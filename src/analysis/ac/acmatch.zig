@@ -82,8 +82,9 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
 }
 
 /// Solves the forward sweep of the deck's AC drive and the adjoint sweep of
-/// the output v(output_node) - v(output_neg) on one `FreqSolver`. The
-/// caller frees `Solutions.all` on the scratch allocator.
+/// the output v(output_node) - v(output_neg) on one `FreqSolver`, in the
+/// AC analysis state whatever state the caller is in, which it restores.
+/// The caller frees `Solutions.all` on the scratch allocator.
 pub fn solveSweep(ctx: *const root.RunCtx, output_node: u32, output_neg: u32, omegas: []const f64) !Solutions {
     const scratch = ctx.scratch_allocator;
     const ckt = ctx.circuit;
@@ -96,6 +97,13 @@ pub fn solveSweep(ctx: *const root.RunCtx, output_node: u32, output_neg: u32, om
     const e_out = all[2 * n_points * nn + nn ..][0..nn];
     if (ctx.ac_drive.len == nn) @memcpy(drive, ctx.ac_drive) else @memset(drive, 0);
     root.outputDrive(e_out, output_node, output_neg);
+    // The AC system is linearized and swept as `.ac` does it, under
+    // analysis("ac"): a delay, a transmission line or an idt stamps its
+    // small-signal form only there. The caller's state (DC, for the shift
+    // solves of `groupShifts`) is restored on return.
+    const caller_state = ckt.sim;
+    ckt.setSimState(.{ .kind = .ac });
+    defer ckt.setSimState(caller_state);
     var fs = try FreqSolver.fromCircuit(scratch, ckt, ctx.x_op);
     defer fs.deinit();
 
@@ -220,8 +228,10 @@ fn publish(ctx: *const root.RunCtx, opts: Options, groups: dcmatch.Groups, refs:
             // One sigma of the group: its dy/dsigma; without a variation
             // block the column is dy/dp and the sigma scales it here.
             const s = d.scale(groups.sigmas[g]);
-            const dm = (y.re * s.re + y.im * s.im) / mag;
-            const dp = (y.re * s.im - y.im * s.re) / (mag * mag);
+            // A zero response has no direction to project on: its magnitude
+            // moves by |s| and its phase is undefined, published as 0.
+            const dm = if (mag == 0) s.mag() else (y.re * s.re + y.im * s.im) / mag;
+            const dp = if (mag == 0) 0 else (y.re * s.im - y.im * s.re) / (mag * mag);
             var_m += dm * dm;
             var_p += dp * dp;
             var_r += s.re * s.re;
@@ -358,4 +368,99 @@ test sensitivity {
             dg[at] = saved;
         }
     }
+}
+
+test "run publishes zero spreads for a zero response" {
+    // Regression (deck d3_acmatch_noac.sp, 2026-11-15): with no AC source the
+    // response is zero and acm_mag and acm_phase were 0/0 = NaN.
+    // Oracle: hand derivation. With no drive x(w) = 0, so y = 0 and every
+    // dy/dp = -lambda^T dA x = 0: all four spreads are exactly 0.
+    const t = std.testing;
+    const Builder = @import("builder").Builder;
+    const Library = @import("device").Library;
+    const models = @import("models");
+    var library = try Library.init(t.allocator);
+    defer library.deinit();
+    var builder = try Builder.init(t.allocator, &library);
+    const a = try builder.addNode();
+    const b = try builder.addNode();
+    try builder.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ a, b });
+    try builder.addDevice(models.resistor, "", &.{ .r = 2e3 }, &.{}, .{ b, root.GROUND });
+    var permutation: ?[]const u32 = null;
+    var prepared = try builder.compilePerm(&permutation);
+    defer prepared.deinit();
+    defer if (permutation) |map| t.allocator.free(map);
+    var ckt = try root.Circuit.instantiate(&prepared, t.allocator);
+    defer ckt.deinit();
+    ckt.setSimState(.{ .kind = .dc });
+    const x = try t.allocator.alloc(f64, ckt.n);
+    defer t.allocator.free(x);
+    @memset(x, 0);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ctx: root.RunCtx = .{ .circuit = &ckt, .x_op = x, .probes = &.{}, .source_node = root.GROUND, .source_branch = root.GROUND, .allocator = arena.allocator(), .scratch_allocator = t.allocator };
+    const res = try run(&ctx, .{ .sweep = .{ .f_start = 1e3, .f_stop = 1e3 }, .output_node = if (permutation) |map| map[b] else b });
+    try t.expectEqual(@as(usize, 1), res.npoints);
+    try t.expectEqualStrings("acm_mag", res.varnames[1]);
+    try t.expectEqualStrings("acm_phase", res.varnames[2]);
+    // The row is (frequency, 0), then each of the four spreads as (value, 0).
+    for (res.data[2..10]) |v| try t.expectEqual(@as(f64, 0), v);
+}
+
+test "solveSweep solves the AC system in the AC analysis state" {
+    // Regression (decks d1_tline_sens.sp and d1_tline_acmatch.sp,
+    // 2026-11-15): called in the DC state, as `.acmatch` and `.sens ... ac`
+    // call it, the sweep solved a transmission line in its transparent DC
+    // form, so v(b) was 2/3 + 0j at every frequency.
+    // Oracle: hand derivation, which is also ngspice 44.2's `.ac` answer on
+    // the same circuit (`ngspice -b d1_tline_ng.sp` prints v(b) =
+    // 5.393446629166e-01, -3.91856834862e-01 at 100 MHz). A 1 V source
+    // through Rs = Z0 = 50 ohm into a lossless line of delay TD = 1 ns loaded
+    // by RL = 100 ohm: the source side is matched and the load reflects
+    // (RL - Z0)/(RL + Z0) = 1/3, so v(b) = (1/2)(1 + 1/3) e^(-j w TD).
+    const t = std.testing;
+    const Builder = @import("builder").Builder;
+    const Library = @import("device").Library;
+    const models = @import("models");
+    var library = try Library.init(t.allocator);
+    defer library.deinit();
+    var builder = try Builder.init(t.allocator, &library);
+    const in = try builder.addNode();
+    const a = try builder.addNode();
+    const b = try builder.addNode();
+    const branch = builder.n;
+    try builder.addDevice(models.vsource, "", &.{ .dc = 0 }, &.{}, .{ in, root.GROUND });
+    try builder.addDevice(models.resistor, "", &.{ .r = 50 }, &.{}, .{ in, a });
+    try builder.addDevice(models.tline, "", &.{ .z0 = 50, .td = 1e-9 }, &.{}, .{ a, root.GROUND, b, root.GROUND });
+    try builder.addDevice(models.resistor, "", &.{ .r = 100 }, &.{}, .{ b, root.GROUND });
+    var permutation: ?[]const u32 = null;
+    var prepared = try builder.compilePerm(&permutation);
+    defer prepared.deinit();
+    defer if (permutation) |map| t.allocator.free(map);
+    var ckt = try root.Circuit.instantiate(&prepared, t.allocator);
+    defer ckt.deinit();
+    // The state the executor publishes for `.acmatch` and `.sens`.
+    ckt.setSimState(.{ .kind = .dc });
+    const n: usize = ckt.n;
+    const x = try t.allocator.alloc(f64, 3 * n);
+    defer t.allocator.free(x);
+    @memset(x, 0);
+    // A 1 V AC source drives its branch row (`RunCtx.ac_drive`).
+    const drive = x[n..];
+    drive[if (permutation) |map| map[branch] else branch] = 1;
+    const out: u32 = if (permutation) |map| map[b] else b;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ctx: root.RunCtx = .{ .circuit = &ckt, .x_op = x[0..n], .probes = &.{}, .source_node = root.GROUND, .source_branch = root.GROUND, .ac_drive = drive, .allocator = arena.allocator(), .scratch_allocator = t.allocator };
+    const td = 1e-9;
+    const omegas = [_]f64{ 2 * std.math.pi * 1e8, 2 * std.math.pi * 2e8, 2 * std.math.pi * 3e8 };
+    const sol = try solveSweep(&ctx, out, root.GROUND, &omegas);
+    defer t.allocator.free(sol.all);
+    for (omegas, 0..) |w, k| {
+        const v = dcxf.at(sol.x(k), n, out);
+        try t.expectApproxEqAbs(2.0 / 3.0 * @cos(w * td), v.re, 1e-9);
+        try t.expectApproxEqAbs(-2.0 / 3.0 * @sin(w * td), v.im, 1e-9);
+    }
+    // The caller's state is back, for the DC shift solves of `groupShifts`.
+    try t.expectEqual(root.AnalysisKind.dc, ckt.sim.kind);
 }

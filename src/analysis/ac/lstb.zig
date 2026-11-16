@@ -118,10 +118,9 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const data = try a.alloc(f64, if (opts.margins) lstb_margins.Margins.names.len else n_points * cols * 2);
     errdefer a.free(data);
 
-    var stream = try freq.Stream.init(scratch, &fs, ckt, ctx.x_op, p.omegas, p.rhs, false);
+    var stream = try freq.Stream.open(scratch, &fs, ckt, ctx.x_op, &p, ctx.freq_pre);
     defer stream.deinit(scratch);
 
-    stream.pre = ctx.freq_pre;
     while (try stream.next(ckt)) |pt| {
         const g = Gains.of(responses(opts, n, pt.x));
         loop[pt.k] = g.w;

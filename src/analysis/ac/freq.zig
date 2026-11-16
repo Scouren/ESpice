@@ -11,7 +11,7 @@
 //! - `pub const quantum: usize`
 //! - `pub const Plan = struct` (`Diagonal`, `configure`, `deinit`)
 //! - `pub const Point = struct { k, x }`
-//! - `pub const Stream = struct` (`init`, `deinit`, `next`)
+//! - `pub const Stream = struct` (`init`, `open`, `deinit`, `next`)
 //! - `pub fn axis(scratch: Allocator, sweep: FreqSweep) Allocator.Error!struct { []f64, []f64 }`
 //! - `pub fn freeAxis(scratch: Allocator, freqs: []f64) void`
 //! - `pub fn solveAll(gpa, fs, ckt, x_op, omegas, rhs, adjoint: bool, out: []f64) !void`
@@ -99,6 +99,23 @@ pub const Stream = struct {
 
         const dyn = try gpa.alloc(f64, 2 * ckt.ac_dyn_slots.len * chunk);
         return .{ .fs = fs, .x_op = x_op, .omegas = omegas, .rhs = rhs, .adjoint = adjoint, .buf = buf, .dyn = dyn };
+    }
+
+    /// `init` over a kind's `plan`, so the stream solves exactly what the
+    /// executor precomputes from that plan: adds the plan's G-diagonal
+    /// entries to `fs` (call it before `fs`'s first solve), takes the plan's
+    /// omegas, right-hand sides and adjoint flag, and replays `pre` when it
+    /// holds the plan's solutions (`RunCtx.freq_pre`; empty solves live).
+    /// Borrows the plan's slices for the stream's life; free the stream with
+    /// `deinit` and the same allocator. Asserts that `pre` is empty or holds
+    /// every point.
+    pub fn open(gpa: Allocator, fs: *FreqSolver, ckt: *const root.Circuit, x_op: []const f64, plan: *const Plan, pre: []const f64) Allocator.Error!Stream {
+        assert(plan.freqs.len == plan.omegas.len);
+        assert(pre.len == 0 or pre.len == plan.omegas.len * plan.rhs.len);
+        plan.configure(fs);
+        var stream = try init(gpa, fs, ckt, x_op, plan.omegas, plan.rhs, plan.adjoint);
+        stream.pre = pre;
+        return stream;
     }
 
     /// Frees the chunk buffers; points returned so far become invalid.

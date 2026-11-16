@@ -39,7 +39,8 @@ pub const Basis = struct {
 
     /// Every way `init` fails; nothing stays allocated.
     pub const Error = Allocator.Error || error{
-        /// `common[i]` asks a common mode of a port that is not balanced.
+        /// `common[i]` asks a common mode of a port that is not balanced, or
+        /// a balanced query has more than `legs_max` legs.
         InvalidQueryOptions,
     };
 
@@ -50,6 +51,8 @@ pub const Basis = struct {
         var n_bal: usize = 0;
         for (ports) |p| n_bal += @intFromBool(p.balanced != null);
         const nl = ports.len + n_bal;
+        // `toModes`' fixed scratch: refused here, before any solve.
+        if (n_bal != 0 and nl > legs_max) return error.InvalidQueryOptions;
         const legs = try gpa.alloc(Port, nl);
         errdefer gpa.free(legs);
 
@@ -97,12 +100,12 @@ pub const Basis = struct {
     }
 
     /// Turns the stacked (re, im) leg S matrix `s` into the mode one in
-    /// place: M S M^T. A no-op with no balanced port. Fails with
-    /// error.InvalidQueryOptions past `legs_max` legs.
-    pub fn toModes(b: Basis, s: []f64) error{InvalidQueryOptions}!void {
+    /// place: M S M^T. A no-op with no balanced port. Asserts at most
+    /// `legs_max` legs, which `init` guarantees for a balanced query.
+    pub fn toModes(b: Basis, s: []f64) void {
         if (b.m.len == 0) return;
         const n = b.legs.len;
-        if (n > legs_max) return error.InvalidQueryOptions;
+        assert(n <= legs_max);
         assert(s.len >= 2 * n * n);
         // SAFETY: every entry read below is written by the first pass.
         var tmp: [2 * legs_max * legs_max]f64 = undefined;
@@ -149,7 +152,7 @@ test Basis {
     try testing.expectEqualSlices(f64, &.{ 100, 50, 25 }, b.z0);
     var s: [2 * 9]f64 = @splat(0);
     for (0..3) |i| s[(i * 3 + i) * 2] = 1;
-    try b.toModes(&s);
+    b.toModes(&s);
     for (0..3) |i| for (0..3) |j| {
         try testing.expectApproxEqAbs(@as(f64, @floatFromInt(@intFromBool(i == j))), s[(i * 3 + j) * 2], 1e-15);
         try testing.expectApproxEqAbs(0, s[(i * 3 + j) * 2 + 1], 1e-15);
@@ -176,4 +179,24 @@ test Basis {
             basis.deinit(gpa);
         }
     }.f, .{&ports});
+}
+
+test "Basis.init refuses a balanced query past legs_max legs" {
+    // Regression (deck d4_sp_17legs.sp, 2026-11-15): 17 legs were admitted
+    // here and refused by `toModes` inside the frequency loop, after the
+    // linearization and the first solves.
+    // Oracle: the bound itself. One balanced port (two legs) and 15
+    // single-ended ports are 17 legs, one past `legs_max`; with 14
+    // single-ended ports the 16 legs are admitted.
+    var ports: [16]Port = undefined;
+    ports[0] = .{ .node = 1, .branch = 2, .balanced = .{ .node = 3, .neg = 0, .branch = 4 } };
+    for (ports[1..], 0..) |*p, i| p.* = .{ .node = @intCast(5 + 2 * i), .branch = @intCast(6 + 2 * i) };
+    var admitted = try Basis.init(testing.allocator, ports[0..15], .{ false, false });
+    defer admitted.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, legs_max), admitted.legs.len);
+    if (Basis.init(testing.allocator, &ports, .{ false, false })) |made| {
+        var late = made;
+        late.deinit(testing.allocator);
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(error.InvalidQueryOptions, err);
 }

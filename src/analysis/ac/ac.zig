@@ -52,11 +52,11 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const ckt = ctx.circuit;
     const n: usize = ckt.n;
     const n_points: usize = opts.sweep.count();
-    var fs = try FreqSolver.fromCircuit(scratch, ckt, ctx.x_op);
-    defer fs.deinit();
-
     const p = try plan(ctx, opts);
     defer p.deinit(scratch);
+
+    var fs = try FreqSolver.fromCircuit(scratch, ckt, ctx.x_op);
+    defer fs.deinit();
 
     const names = try root.probeNames(ctx, scale);
     const row_len = names.len * 2;
@@ -67,10 +67,9 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     defer if (streamed) scratch.free(data);
     errdefer if (!streamed) a.free(data);
 
-    var stream = try freq.Stream.init(scratch, &fs, ckt, ctx.x_op, p.omegas, p.rhs, false);
+    var stream = try freq.Stream.open(scratch, &fs, ckt, ctx.x_op, &p, ctx.freq_pre);
     defer stream.deinit(scratch);
 
-    stream.pre = ctx.freq_pre;
     while (try stream.next(ckt)) |pt| {
         const row = if (streamed) data else data[pt.k * row_len ..][0..row_len];
         row[0] = p.freqs[pt.k];

@@ -48,15 +48,16 @@ pub const t0_kelvin = net.t0_kelvin;
 /// the one-port default's series termination; null for `.lin` and donoise,
 /// which keep their sweep live because later delay and noise solves
 /// continue that solver's pivot history. Fails with
-/// error.InvalidQueryOptions for a `.net` query past two legs.
+/// error.InvalidQueryOptions as `run` does: a `.net` query that reaches
+/// the sweep has no `lin`, which is outside `.net`'s documented form.
 pub fn plan(ctx: *const root.RunCtx, opts: Options) !?freq.Plan {
     if (opts.lin != null or opts.noise) return null;
+    if (opts.net) return error.InvalidQueryOptions;
     const scratch = ctx.scratch_allocator;
     const one_port = [_]Port{.{ .node = ctx.source_node, .branch = ctx.source_branch }};
     var basis = try Basis.init(scratch, if (opts.ports.len > 0) opts.ports else &one_port, .{ false, false });
     defer basis.deinit(scratch);
 
-    if (opts.net and basis.legs.len > 2) return error.InvalidQueryOptions;
     return try sweepPlan(scratch, basis.legs, opts, ctx.circuit.n);
 }
 
@@ -67,9 +68,10 @@ pub fn plan(ctx: *const root.RunCtx, opts: Options) !?freq.Plan {
 /// read off the drive of the last port (the highest port number; a
 /// balanced one's + leg), as ngspice dumps them. An open or shorted port
 /// (singular E -+ S) gives non-finite Y or Z entries, not an error.
-/// Fails with error.InvalidQueryOptions for a `.net` query past two legs,
-/// a balanced query past `sp_basis.legs_max` legs, or a `.lin` common mode
-/// asked of a single-ended port.
+/// Fails with error.InvalidQueryOptions for a `.net` query outside its
+/// documented form (`lin` set, no group delay, no noise, at most two
+/// legs), a balanced query past `sp_basis.legs_max` legs, or a `.lin`
+/// common mode asked of a single-ended port.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const a = ctx.allocator;
     const scratch = ctx.scratch_allocator;
@@ -85,8 +87,14 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     // one per leg.
     const legs = basis.legs;
     const n_modes = legs.len;
-    // `netRow`'s fixed 2x2 scratch; core/validate.zig does not bound it.
-    if (opts.net and n_modes > 2) return error.InvalidQueryOptions;
+    // `.net`'s documented form (`Options.net`), which core/validate.zig does
+    // not enforce: `lin` set, no group delay and no noise (both read a port
+    // through its series z0 and branch row, which an ideal port lacks), and
+    // at most two legs (`netRow`'s fixed 2x2 scratch).
+    if (opts.net) {
+        const lin = opts.lin orelse return error.InvalidQueryOptions;
+        if (lin.group_delay or lin.noise or n_modes > 2) return error.InvalidQueryOptions;
+    }
     const n_points: usize = opts.sweep.count();
     const probes: []const u32 = if (opts.lin == null) ctx.probes else &.{};
     const names = if (opts.lin) |lin| try sp_lin.names(a, n_modes, lin) else try sNames(ctx, n_modes, opts.noise);
@@ -105,12 +113,10 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     var fs = try FreqSolver.fromCircuit(scratch, ckt, ctx.x_op);
     defer fs.deinit();
 
-    // The one-port default's z0: its branch row gains -z0 i_br.
-    sw.configure(&fs);
-    var stream = try freq.Stream.init(scratch, &fs, ckt, ctx.x_op, sw.omegas, sw.rhs, false);
+    // `open` adds the one-port default's z0: its branch row gains -z0 i_br.
+    var stream = try freq.Stream.open(scratch, &fs, ckt, ctx.x_op, &sw, ctx.freq_pre);
     defer stream.deinit(scratch);
 
-    stream.pre = ctx.freq_pre;
     while (try stream.next(ckt)) |pt| {
         const row = data[pt.k * row_len ..][0..row_len];
         row[0] = sw.freqs[pt.k];
@@ -125,7 +131,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         if (opts.net) {
             net.netRow(n, legs, pt.x, s_row);
         } else for (0..n_modes) |p| net.writeColumn(n, legs, pt.x[p * nn ..][0..nn], s_row, p);
-        try basis.toModes(s_row[0 .. 2 * n2]);
+        basis.toModes(s_row[0 .. 2 * n2]);
         if (opts.lin != null) continue;
         const syz = work[0..net.paramCount(n_modes)];
         net.readComplex(s_row[0 .. 2 * n2], syz[0..n2]);
@@ -229,4 +235,43 @@ test modeCount {
         .{ .node = 1, .branch = 4, .balanced = .{ .node = 2, .neg = 0, .branch = 5 } },
         .{ .node = 3, .branch = 6 },
     }));
+}
+
+test "run and plan refuse a .net query outside its documented form" {
+    // Regression (lane request ac-D2b, 2026-11-15): `.net` with group delay
+    // on a port that has no source branch read x[Port.no_branch] in
+    // `sp_network.writeColumn` ("index out of bounds: index 4294967295").
+    // Oracle: the documented form of `Options.net`
+    // (core/query/small_signal.zig): `lin` set, no group delay, no noise.
+    // The first `run` is the control: that form still runs.
+    const t = std.testing;
+    const Builder = @import("builder").Builder;
+    const Library = @import("device").Library;
+    const models = @import("models");
+    var library = try Library.init(t.allocator);
+    defer library.deinit();
+    var builder = try Builder.init(t.allocator, &library);
+    const a = try builder.addNode();
+    try builder.addDevice(models.resistor, "", &.{ .r = 100 }, &.{}, .{ a, root.GROUND });
+    var permutation: ?[]const u32 = null;
+    var prepared = try builder.compilePerm(&permutation);
+    defer prepared.deinit();
+    defer if (permutation) |map| t.allocator.free(map);
+    var ckt = try root.Circuit.instantiate(&prepared, t.allocator);
+    defer ckt.deinit();
+    const x = try t.allocator.alloc(f64, ckt.n);
+    defer t.allocator.free(x);
+    @memset(x, 0);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ports = [_]Port{.{ .node = if (permutation) |map| map[a] else a, .branch = Port.no_branch }};
+    const ctx: root.RunCtx = .{ .circuit = &ckt, .x_op = x, .probes = &.{}, .source_node = root.GROUND, .source_branch = root.GROUND, .allocator = arena.allocator(), .scratch_allocator = t.allocator };
+    const sweep: @FieldType(Options, "sweep") = .{ .f_start = 1e5, .f_stop = 1e5 };
+    const control = try run(&ctx, .{ .sweep = sweep, .net = true, .ports = &ports, .lin = .{} });
+    try t.expectEqualStrings("LIN Analysis", control.plotname);
+    try t.expectError(error.InvalidQueryOptions, run(&ctx, .{ .sweep = sweep, .net = true, .ports = &ports, .lin = .{ .group_delay = true } }));
+    try t.expectError(error.InvalidQueryOptions, run(&ctx, .{ .sweep = sweep, .net = true, .ports = &ports, .lin = .{ .noise = true } }));
+    try t.expectError(error.InvalidQueryOptions, run(&ctx, .{ .sweep = sweep, .net = true, .ports = &ports }));
+    try t.expectError(error.InvalidQueryOptions, run(&ctx, .{ .sweep = sweep, .net = true, .ports = &ports, .noise = true }));
+    try t.expectError(error.InvalidQueryOptions, plan(&ctx, .{ .sweep = sweep, .net = true, .ports = &ports }));
 }
