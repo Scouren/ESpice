@@ -22,6 +22,10 @@ pub const Source = enum(u8) {
     model,
     /// The instance card's write list.
     instance,
+    /// A list write to an array parameter, the model row's or the
+    /// instance's: `write` is the list's index among the card's lists, the
+    /// model row's counted first.
+    list,
     /// A host field: the simulator options or the pin mask.
     host,
     /// The descriptor's `prepare` step.

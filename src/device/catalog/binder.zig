@@ -3,7 +3,8 @@
 //! parameter and, on a refusal, which write failed and why. Built-in and
 //! runtime-loaded devices bind through the same code, because a descriptor's
 //! parameter table is data. The order for one instance: the model row's
-//! blob (or the defaults), the instance card's writes, the host fields, the
+//! blob (or the defaults), the instance card's writes, the list writes (its
+//! model row's, then its own), the host fields, the
 //! descriptor's `prepare` step, then the vtable's `derive`. Nothing here
 //! stages an instance or allocates a node: the caller does, with the blobs.
 //! Cites LRM §6.3.4 and §3.4.5 (`derive` after the last write), §9.19
@@ -29,6 +30,7 @@ const ParamId = params.ParamId;
 const Descriptor = descriptor.Descriptor;
 const Write = descriptor.Write;
 const File = descriptor.File;
+const List = descriptor.List;
 const Provenance = provenance.Provenance;
 
 /// Why the binder refused a card.
@@ -55,7 +57,8 @@ pub const Code = enum(u8) {
 /// A refusal: the reason, and where. `index` is the key's index for
 /// `resolve`, the write's index in the list being applied for a write, the
 /// host field's slot for a host value, and the card's pin count for a pin
-/// refusal. u32: a list is far below 4 billion entries.
+/// refusal. For a list write it is the list's index among the card's lists,
+/// the model row's counted first. u32: a list is far below 4 billion entries.
 pub const Fail = struct { code: Code = .none, index: u32 = 0 };
 
 /// The binder's one operating error; `Fail` says what and where.
@@ -85,6 +88,16 @@ pub const Card = struct {
     value: []const f64 = &.{},
     /// The data files its host settings name.
     files: []const File = &.{},
+    /// The data files of the card's model row: a row a model owns applies to
+    /// every instance on that model row. The `prepare` step reads them
+    /// before `files`.
+    model_files: []const File = &.{},
+    /// The card's list writes, in the order written: the leading elements
+    /// of an array parameter, or a host setting's list for the `prepare`
+    /// step.
+    lists: []const List = &.{},
+    /// The list writes of the card's model row, applied before `lists`.
+    model_lists: []const List = &.{},
     /// How many nodes the card connects. u8: no model has 256 ports.
     pins: u8,
     host: Host = .{},
@@ -154,7 +167,10 @@ pub fn Binder(comptime Vt: type) type {
         /// model's defaults when `base` is null; `instance` starts as the
         /// defaults. Then, in order: the card's writes (a `Model` parameter
         /// lands on this instance's `model`, a host setting is kept for the
-        /// `prepare` step), the host fields the model declares
+        /// `prepare` step), the card's list writes (`model_lists`, then
+        /// `lists`: the leading elements of an array parameter; a host
+        /// setting's list is kept for the `prepare` step), the host fields
+        /// the model declares
         /// (`card.host`, and `port_connected__` with one bit per connected
         /// pin), the descriptor's `prepare` step and the writes it
         /// returns, and the vtable's `derive`. `prov`, when given, is not
@@ -204,12 +220,20 @@ pub fn Binder(comptime Vt: type) type {
             assert(n_fields + d.host_keys.len < @backingInt(ParamId.none));
 
             try apply(d, vt, card.param, card.value, .instance, model, instance, prov, fail);
+            // Lists after numbers: the model row's, then the card's own.
+            try applyLists(d, vt, card.model_lists, 0, model, instance, prov, fail);
+            try applyLists(d, vt, card.lists, @intCast(card.model_lists.len), model, instance, prov, fail);
             try writeHost(d, card, model, prov, fail);
 
             if (d.prepare) |prepare| {
                 var out: std.ArrayList(Write) = .empty;
                 defer out.deinit(scratch);
-                const ctx: descriptor.Prepare = .{ .scratch = scratch, .settings = settings, .files = card.files, .pins = card.pins, .out = &out };
+                // The model row's files and host-setting lists, then the card's.
+                const files = try std.mem.concat(scratch, File, &.{ card.model_files, card.files });
+                defer scratch.free(files);
+                const lists = try settingLists(d, card, scratch);
+                defer scratch.free(lists);
+                const ctx: descriptor.Prepare = .{ .scratch = scratch, .settings = settings, .files = files, .lists = lists, .pins = card.pins, .out = &out };
                 prepare(&ctx) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.PrepareRefused => {
@@ -224,7 +248,7 @@ pub fn Binder(comptime Vt: type) type {
                         return error.Refused;
                     }
                 }
-            } else if (card.files.len != 0) {
+            } else if (card.files.len != 0 or card.model_files.len != 0) {
                 // A file with no step to read it: the card named a host
                 // setting this model does not have.
                 fail.* = .{ .code = .unknown_parameter, .index = 0 };
@@ -243,6 +267,42 @@ pub fn Binder(comptime Vt: type) type {
             for (param, value, 0..) |id, v, k| {
                 if (one(d, vt, id, v, @intCast(k), source, model, instance, prov)) |code| {
                     fail.* = .{ .code = code, .index = @intCast(k) };
+                    return error.Refused;
+                }
+            }
+        }
+
+        /// Applies each of `lists` that names an array parameter (or a
+        /// scalar, an array of one) and stops at the first one refused;
+        /// `base` is the index of `lists[0]` among the card's lists. A list
+        /// for a host setting is the `prepare` step's and is left alone.
+        fn applyLists(d: *const Descriptor, vt: *const Vt, lists: []const List, base: u32, model: []u8, instance: []u8, prov: ?Provenance, fail: *Fail) Error!void {
+            assert(lists.len <= std.math.maxInt(u32) - base);
+            assert(model.len == d.table.model_size);
+            const table = d.table;
+            for (lists, 0..) |list, k| {
+                const index: u32 = base + @as(u32, @intCast(k));
+                const id = list.param;
+                if (isSetting(d, id)) continue;
+                const refusal: ?Code = blk: {
+                    if (id == .none or @backingInt(id) >= table.params.len) break :blk .unknown_parameter;
+                    const first = table.at(id);
+                    if (first.flags.reserved) break :blk .reserved_parameter;
+                    if (list.values.len > first.span) break :blk .out_of_range;
+                    params.writeList(if (first.on == .model) model else instance, table, id, list.values) catch |err| break :blk switch (err) {
+                        error.NonFiniteParameter => .non_finite,
+                        error.ParameterOutOfRange => .out_of_range,
+                    };
+                    for (table.params[@backingInt(id)..][0..list.values.len], 0..) |*p, e| {
+                        if (p.on == .model and p.given != params.no_given) {
+                            if (vt.mark_given) |mark| mark(model.ptr, p.given);
+                        }
+                        if (prov) |pv| pv.record(@fromBackingInt(@backingInt(id) + @as(u16, @intCast(e))), .list, index);
+                    }
+                    break :blk null;
+                };
+                if (refusal) |code| {
+                    fail.* = .{ .code = code, .index = index };
                     return error.Refused;
                 }
             }
@@ -291,6 +351,25 @@ fn isSetting(d: *const Descriptor, id: ParamId) bool {
     assert(d.host_keys.len == 0 or d.prepare != null);
     if (id == .none) return false;
     return @backingInt(id) >= n and @backingInt(id) < n + d.host_keys.len;
+}
+
+/// The card's host-setting lists for the `prepare` step: the model row's,
+/// then the card's own. Caller frees the slice.
+fn settingLists(d: *const Descriptor, card: Card, scratch: Allocator) Allocator.Error![]List {
+    assert(d.host_keys.len == 0 or d.prepare != null);
+    var n: usize = 0;
+    for (card.model_lists) |list| n += @intFromBool(isSetting(d, list.param));
+    for (card.lists) |list| n += @intFromBool(isSetting(d, list.param));
+    const out = try scratch.alloc(List, n);
+    n = 0;
+    for ([_][]const List{ card.model_lists, card.lists }) |lists| {
+        for (lists) |list| if (isSetting(d, list.param)) {
+            out[n] = list;
+            n += 1;
+        };
+    }
+    assert(n == out.len);
+    return out;
 }
 
 /// Writes the host fields `d` declares from `card`: the five simulator

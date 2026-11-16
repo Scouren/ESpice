@@ -22,9 +22,12 @@
 //! - `pub const WriteError = error{ NonFiniteParameter, ParameterOutOfRange }`
 //! - `pub fn write(blob: []u8, p: *const Param, value: f64) WriteError!void`
 //! - `pub fn read(blob: []const u8, p: *const Param) f64`
+//! - `pub fn writeList(blob: []u8, table: *const Table, id: ParamId, values: []const f64) WriteError!void`
+//! - `pub fn writeListScalar(blob: []u8, table: *const Table, id: ParamId, values: []const f64) WriteError!void`
 
 const std = @import("std");
 const assert = std.debug.assert;
+const finite = @import("finite.zig");
 
 /// A parameter's ordinal in its device type's `Table.params`. u16: the
 /// largest generated struct (BSIMSOI's Model) has about 1,600 scalar fields,
@@ -257,6 +260,32 @@ pub fn read(blob: []const u8, p: *const Param) f64 {
             };
         },
     }
+}
+
+/// Writes `values` onto the leading elements of the array whose first
+/// element is row `id` of `table`, inside `blob`. A dense array (`f64`
+/// fields at consecutive offsets) is checked whole (`finite.allFinite`) and
+/// copied in one move; any other array goes one element a turn through
+/// `write`. On an error a dense array is unchanged, and another array
+/// keeps the elements before the refused one. Asserts that the list is no
+/// longer than the array.
+pub fn writeList(blob: []u8, table: *const Table, id: ParamId, values: []const f64) WriteError!void {
+    const first = table.at(id);
+    assert(values.len <= first.span);
+    assert(@as(usize, @backingInt(id)) + values.len <= table.params.len);
+    if (!first.flags.dense) return writeListScalar(blob, table, id, values);
+    if (!finite.allFinite(values)) return error.NonFiniteParameter;
+    const bytes = std.mem.sliceAsBytes(values);
+    assert(@as(usize, first.offset) + bytes.len <= blob.len);
+    @memcpy(blob[first.offset..][0..bytes.len], bytes);
+}
+
+/// `writeList` one element a turn: the oracle of the dense path, and the
+/// path of every array that is not dense.
+pub fn writeListScalar(blob: []u8, table: *const Table, id: ParamId, values: []const f64) WriteError!void {
+    assert(values.len <= table.at(id).span);
+    assert(@as(usize, @backingInt(id)) + values.len <= table.params.len);
+    for (values, table.params[@backingInt(id)..][0..values.len]) |v, *p| try write(blob, p, v);
 }
 
 // ---- private ----
