@@ -7,8 +7,9 @@
 
 const std = @import("std");
 const testing = std.testing;
+const core = @import("core");
 const number = @import("number.zig");
-const Code = number.Code;
+const Code = core.diag.Code;
 const Prefix = number.Prefix;
 const Unit = number.Unit;
 
@@ -28,6 +29,8 @@ fn expectRefused(text: []const u8, code: Code) !void {
     errdefer std.debug.print("number {s}: {any}\n", .{ text, got });
     try testing.expectEqual(@as(?Code, code), got.code);
     try testing.expect(got.number == null);
+    // The stage reports the codes it lists and no other.
+    try testing.expect(std.mem.findScalar(Code, &number.codes, code) != null);
 }
 
 test "each prefix is its power of ten" {

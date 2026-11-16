@@ -10,6 +10,7 @@
 //! compiler-construction rules 5 (recovery) and 7 (depth caps).
 //!
 //! Contents:
+//! - `pub const lex`
 //! - `pub const block_depth_max`
 //! - `pub const Once`
 //! - `pub const Counts`
@@ -20,9 +21,9 @@
 const std = @import("std");
 const core = @import("core");
 const lexer = @import("lexer.zig");
-// The one place the reader names its lexer: a vector `lex` of the same
-// signature and the same rows replaces it by this line alone.
-const lex = @import("lexer.zig").lex;
+/// The one place the reader names its lexer: a vector `lex` of the same
+/// signature and the same rows replaces it by this line alone.
+pub const lex = @import("lexer.zig").lex;
 const schema = @import("schema.zig");
 const devices = @import("schema_devices.zig");
 const fill = @import("fill.zig");
@@ -359,12 +360,7 @@ pub fn read(r: *slots.Reader, once: *Once, top: bool) Allocator.Error!void {
     assert(r.depth == 0);
     assert(r.src.len < std.math.maxInt(u32));
     const lexed = try lex(r.gpa, r.src);
-    for (lexed.issues.items) |issue| {
-        const code: core.diag.Code = switch (issue.code) {
-            inline else => |tag| @field(core.diag.Code, @tagName(tag)),
-        };
-        try r.deck.diags.append(r.gpa, .{ .code = code, .file = r.file, .at = issue.start, .len = issue.len });
-    }
+    for (lexed.issues.items) |issue| try r.deck.diags.append(r.gpa, .{ .code = issue.code, .file = r.file, .at = issue.start, .len = issue.len });
     const tokens = lexed.tokens.slice();
     r.tags = tokens.items(.tag);
     r.starts = tokens.items(.start);

@@ -7,9 +7,10 @@
 
 const std = @import("std");
 const testing = std.testing;
+const core = @import("core");
 const lexer = @import("lexer.zig");
 const Tag = lexer.Tag;
-const Code = lexer.Issue.Code;
+const Code = core.diag.Code;
 
 // ---- private ----
 
@@ -20,7 +21,11 @@ fn expectLex(src: []const u8, tags: []const Tag, codes: []const Code) !void {
     defer got.deinit(testing.allocator);
     try testing.expectEqualSlices(Tag, tags, got.tokens.items(.tag));
     try testing.expectEqual(codes.len, got.issues.items.len);
-    for (codes, got.issues.items) |want, issue| try testing.expectEqual(want, issue.code);
+    for (codes, got.issues.items) |want, issue| {
+        try testing.expectEqual(want, issue.code);
+        // The stage reports the codes it lists and no other.
+        try testing.expect(std.mem.findScalar(Code, &lexer.codes, issue.code) != null);
+    }
 }
 
 /// The texts of the tokens of `src`, joined by `|` (the `eof` is empty).

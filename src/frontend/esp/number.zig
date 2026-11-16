@@ -15,13 +15,15 @@
 //! - `pub const Unit`
 //! - `pub const Quantity`
 //! - `pub const Number`
-//! - `pub const Code`
+//! - `pub const codes`
 //! - `pub const Read`
 //! - `pub fn read(text: []const u8) Read`
 //! - `pub fn quantityOf(u: Unit) Quantity`
 
 const std = @import("std");
+const core = @import("core");
 const assert = std.debug.assert;
+const Code = core.diag.Code;
 
 /// A scale prefix; the value is the power of ten. Case matters: `m` is
 /// milli and `M` mega.
@@ -38,22 +40,14 @@ pub const Quantity = enum(u8) { none, voltage, current, time, frequency, resista
 /// power (times 0.01 for `%`); the unit does not change it.
 pub const Number = struct { value: f64, prefix: ?Prefix, unit: ?Unit };
 
-/// The rule a number breaks. `farad_warning` is a warning: the number
-/// still reads.
-pub const Code = enum(u8) {
-    /// The value is not finite.
-    bad_number,
-    /// A bare `M`: mega needs a unit.
-    bare_mega,
-    /// `meg`, `mil` (any case), or a suffix starting `x`, `K`, `U`, `N` or `P`.
-    spice_suffix,
-    /// A suffix that is no prefix, no unit and no prefix and unit.
-    unknown_unit,
-    /// Letters before `%`.
-    percent_prefix,
-    /// `F` with no prefix is one farad; femto is `f`.
-    farad_warning,
-};
+/// The codes this stage reports, and no other, each the rule a number
+/// breaks: `bad_number`, the value is not finite; `bare_mega`, a bare
+/// `M` (mega needs a unit); `spice_suffix`, `meg`, `mil` (any case) or a
+/// suffix starting `x`, `K`, `U`, `N` or `P`; `unknown_unit`, a suffix
+/// that is no prefix, no unit and no prefix and unit; `percent_prefix`,
+/// letters before `%`; `farad_warning`, `F` with no prefix is one farad
+/// (femto is `f`): a warning, the number still reads.
+pub const codes = [_]Code{ .bad_number, .bare_mega, .spice_suffix, .unknown_unit, .percent_prefix, .farad_warning };
 
 /// `read`'s result: the number, and a code when a rule refuses it (then
 /// `number` is null) or warns about it (`farad_warning`, `number` set).
@@ -63,7 +57,6 @@ comptime {
     assert(@sizeOf(Prefix) == 1);
     assert(@sizeOf(Unit) == 1);
     assert(@sizeOf(Quantity) == 1);
-    assert(@sizeOf(Code) == 1);
 }
 
 /// One row per unit: a unit with no row does not compile.

@@ -12,7 +12,7 @@ const core = @import("core");
 const lexer = @import("lexer.zig");
 const number = @import("number.zig");
 const expr = @import("expr.zig");
-const Code = expr.Problem.Code;
+const Code = core.diag.Code;
 
 /// The tables one test reads into, and what `read` returned.
 const Got = struct {
@@ -87,6 +87,8 @@ fn read(src: []const u8, mode: expr.Mode) !Got {
         error.OutOfMemory => return err,
     };
     g.rest = try a.dupe(u8, c.text());
+    // The stage reports the codes it lists and no other.
+    for (g.problems.items) |p| try testing.expect(std.mem.findScalar(Code, &expr.codes, p.code) != null);
     return g;
 }
 
@@ -194,7 +196,7 @@ test "calls: commas between arguments, one code per function, its count" {
     try expectProblem("1 + sqrt()", .value, .arity, 4);
     try expectProblem("pwl(v(a), 0, 0, 1)", .behavioural, .arity, 0);
     try expectProblem("max(a b)", .value, .unexpected, 6);
-    try expectProblem("max(a, k=1)", .value, .keyed_argument, 8);
+    try expectProblem("max(a, k=1)", .value, .wrong_kind, 8);
 }
 
 test "what an expression may read, by mode" {

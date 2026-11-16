@@ -10,11 +10,13 @@
 //! rules 1, 2 and 7.
 //!
 //! Contents:
+//! - `pub const readNumber`
 //! - `pub const depth_max`
 //! - `pub const Mode`, `Mode.takes(mode: Mode, site: core.expr.Site) bool`
 //! - `pub const Val`, `Val.Tag`, `Val.none`
 //! - `pub const Num`
-//! - `pub const Problem`, `Problem.Code`
+//! - `pub const Problem`
+//! - `pub const codes`
 //! - `pub const Out`
 //! - `pub const Error`
 //! - `pub fn read(c: *Cursor, out: Out, mode: Mode) Error!Val`
@@ -24,14 +26,15 @@ const std = @import("std");
 const core = @import("core");
 const lexer = @import("lexer.zig");
 const number = @import("number.zig");
-// The one place the reader names its number reader: a faster `read` of
-// the same signature and the same bits replaces it by this line alone.
-const readNumber = @import("number.zig").read;
+/// The one place the reader names its number reader: a faster `read` of
+/// the same signature and the same bits replaces it by this line alone.
+pub const readNumber = @import("number.zig").read;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Cursor = lexer.Cursor;
 const Op = core.expr.Op;
 const Site = core.expr.Site;
+const Code = core.diag.Code;
 
 /// Nesting past this many levels is refused with `too_deep`: the reader
 /// recurses once per parenthesis, call argument, sign and `**`.
@@ -86,43 +89,21 @@ pub const Val = packed struct(u32) {
 /// the unit it was written with.
 pub const Num = struct { value: f64, unit: ?number.Unit };
 
-/// One thing wrong in an expression, at byte offset `at`.
-pub const Problem = struct {
-    code: Code,
-    at: u32,
+/// One thing wrong in an expression, at byte offset `at`: one of `codes`.
+pub const Problem = struct { code: Code, at: u32 };
 
-    /// What is wrong. The six number codes are `number.Code`'s.
-    pub const Code = enum(u8) {
-        /// A token that cannot stand here.
-        unexpected,
-        /// A `(` with no `)`.
-        unclosed,
-        /// Nested deeper than `depth_max`.
-        too_deep,
-        /// A function called with the wrong number of arguments.
-        arity,
-        /// A probe, `time`, `hertz` or a behavioural function where the
-        /// mode does not take it (`value`, `behavioural`, `signal`).
-        reads_circuit,
-        /// The same, in a measurement's value (`meas_value`).
-        meas_signal,
-        /// `key=value` inside a function call.
-        keyed_argument,
-        bad_number,
-        bare_mega,
-        spice_suffix,
-        unknown_unit,
-        percent_prefix,
-        farad_warning,
-    };
-};
+/// The codes this stage reports, and no other: `unexpected`, a token that
+/// cannot stand here; `unclosed`, a `(` with no `)`; `too_deep`, nested
+/// deeper than `depth_max`; `arity`, a function called with the wrong
+/// number of arguments; `reads_circuit`, a probe, `time`, `hertz` or a
+/// behavioural function where the mode does not take it; `meas_signal`,
+/// the same in a measurement's value; `wrong_kind`, `key=value` inside a
+/// function call; and the number reader's.
+pub const codes = [_]Code{ .unexpected, .unclosed, .too_deep, .arity, .reads_circuit, .meas_signal, .wrong_kind } ++ number.codes;
 
 comptime {
     assert(@sizeOf(Val) == 4);
-    assert(@sizeOf(Problem.Code) == 1);
     assert(@sizeOf(Problem) == 8);
-    // The number codes map by name.
-    for (@typeInfo(number.Code).@"enum".field_names) |n| assert(@hasField(Problem.Code, n));
 }
 
 /// Where an expression's rows go. Every table is the caller's and is only
@@ -208,7 +189,7 @@ const R = struct {
         switch (c.peek()) {
             .number => {
                 const got = readNumber(c.text());
-                if (got.code) |code| try r.out.problems.append(r.out.gpa, .{ .code = numberCode(code), .at = c.at() });
+                if (got.code) |code| try r.out.problems.append(r.out.gpa, .{ .code = code, .at = c.at() });
                 const n = got.number orelse number.Number{ .value = 0, .prefix = null, .unit = null };
                 r.unit_seen += 1;
                 r.unit = n.unit;
@@ -279,7 +260,7 @@ const R = struct {
                 try r.expr();
                 argc += 1;
                 if (c.peek() == .equal) {
-                    try r.out.problems.append(r.out.gpa, .{ .code = .keyed_argument, .at = c.at() });
+                    try r.out.problems.append(r.out.gpa, .{ .code = .wrong_kind, .at = c.at() });
                     return error.Syntax;
                 }
                 if (!c.eat(.comma)) break;
@@ -339,7 +320,7 @@ const R = struct {
         try r.out.problems.append(r.out.gpa, .{ .code = if (r.mode == .meas_value) .meas_signal else .reads_circuit, .at = at });
     }
 
-    fn fail(r: *R, code: Problem.Code) Error {
+    fn fail(r: *R, code: Code) Error {
         assert(code != .farad_warning);
         assert(r.c.pos < r.c.tags.len);
         try r.out.problems.append(r.out.gpa, .{ .code = code, .at = r.c.at() });
@@ -410,10 +391,4 @@ fn binaryOf(t: lexer.Tag) ?Binary {
 fn onlySigns(ops: []const Op) bool {
     for (ops) |op| if (op.code != .neg) return false;
     return true;
-}
-
-fn numberCode(code: number.Code) Problem.Code {
-    return switch (code) {
-        inline else => |tag| @field(Problem.Code, @tagName(tag)),
-    };
 }

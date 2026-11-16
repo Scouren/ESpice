@@ -140,26 +140,17 @@ pub const Reader = struct {
     pub fn problem(r: *Reader, p: fill.Problem) Allocator.Error!void {
         assert(r.depth > 0);
         assert(p.field == fill.Problem.no_field or p.field < r.keys.len);
-        var code: Code = switch (p.code) {
-            .unknown_key => .unknown_key,
-            .repeated_key => .repeated_key,
-            .missing_key => .missing_key,
-            .extra_value => .arity,
-            .flag_value => .wrong_kind,
-            .unexpected => .unexpected,
-            .rule_requires, .rule_requires_any, .rule_together => .needs_earlier_argument,
-            .rule_excludes, .rule_one_of, .rule_at_most_one => .not_expressible,
-        };
+        var code = p.code;
         var at = p.at;
         switch (p.code) {
             .unknown_key => if (std.mem.eql(u8, r.src[at..][0..r.lenAt(at)], "sweep")) {
                 code = .sweep_not_taken;
             },
-            .repeated_key, .extra_value, .flag_value, .unexpected => {},
-            else => if (r.depth == 1) {
-                // else: a missing key or a rule, which no one token shows
+            // A missing key or a rule, which no one token shows.
+            .missing_key, .needs_earlier_argument, .not_expressible => if (r.depth == 1) {
                 at = r.stmt_at;
             },
+            else => {}, // else: a row about one token, placed there
         }
         const arg = if (p.field == fill.Problem.no_field) 0 else (try expr.intern(r.out(), r.keys[p.field])).index();
         try r.report(code, at, arg);
@@ -282,13 +273,7 @@ pub const Reader = struct {
         assert(r.problems.items.len == 0);
         const at = c.at();
         const got = expr.read(c, r.out(), @fromBackingInt(@backingInt(d.reads)));
-        for (r.problems.items) |p| {
-            const code: Code = switch (p.code) {
-                .keyed_argument => .wrong_kind,
-                inline else => |tag| @field(Code, @tagName(tag)),
-            };
-            try r.report(code, p.at, 0);
-        }
+        for (r.problems.items) |p| try r.report(p.code, p.at, 0);
         r.problems.clearRetainingCapacity();
         const v = try got;
         if (v.tag != .num) {

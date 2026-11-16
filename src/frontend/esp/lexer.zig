@@ -10,7 +10,8 @@
 //! - `pub const Tag`
 //! - `pub const Token`
 //! - `pub const Tokens`
-//! - `pub const Issue`, `Issue.Code`
+//! - `pub const Issue`
+//! - `pub const codes`
 //! - `pub const Lexed`: `deinit`
 //! - `pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed`
 //! - `pub const Cursor`: `init`, `peek`, `peekNext`, `text`, `at`, `glued`, `advance`, `eat`
@@ -21,8 +22,10 @@
 //! - `pub fn isNameChar(src: []const u8, i: usize) bool`
 
 const std = @import("std");
+const core = @import("core");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const Code = core.diag.Code;
 
 /// What a token is. Operators are named for their spelling.
 pub const Tag = enum(u8) {
@@ -69,31 +72,22 @@ pub const Token = struct { tag: Tag, start: u32 };
 /// A file's tokens, SoA; the last row is always `eof`.
 pub const Tokens = std.MultiArrayList(Token);
 
-/// One byte run that is no token: `src[start..][0..len]`.
-pub const Issue = struct {
-    code: Code,
-    start: u32,
-    len: u16,
+/// One byte run that is no token: `src[start..][0..len]`, and why (one
+/// of `codes`).
+pub const Issue = struct { code: Code, start: u32, len: u16 };
 
-    /// Why the bytes are no token.
-    pub const Code = enum(u8) {
-        /// A byte the language does not use.
-        unknown_char,
-        /// A `"` with no closing quote on its line; the run goes to the line's end.
-        unterminated_string,
-        /// `^`, `<>`, `\`, `'` or a `%` that follows no number.
-        spice_operator,
-        /// Inside a string, a `\` before a byte that is neither `"` nor `\`.
-        /// The string is still a token.
-        bad_escape,
-    };
-};
+/// The codes this stage reports, and no other: `unknown_char`, a byte the
+/// language does not use; `unterminated_string`, a `"` with no closing
+/// quote on its line (the run goes to the line's end); `spice_operator`,
+/// `^`, `<>`, `\`, `'` or a `%` that follows no number; `bad_escape`,
+/// inside a string a `\` before a byte that is neither `"` nor `\` (the
+/// string is still a token).
+pub const codes = [_]Code{ .unknown_char, .unterminated_string, .spice_operator, .bad_escape };
 
 comptime {
     assert(@sizeOf(Tag) == 1);
     // A token is 5 bytes in the SoA store.
     assert(@sizeOf(Tag) + @sizeOf(u32) == 5);
-    assert(@sizeOf(Issue.Code) == 1);
     assert(@sizeOf(Issue) == 8);
 }
 
