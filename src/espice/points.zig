@@ -257,8 +257,7 @@ pub fn solveWarmOp(self: *Problem, jobs: []const Query) !void {
     tol.warm_op = false;
     tol.variant = null;
     tol.temp_c = null;
-    var deck = self.prepared.deck;
-    var session = Session.init(self.query_memory.allocator(), self.io, &self.prepared.circuit, &deck, self.session.config);
+    var session = Session.init(self.query_memory.allocator(), self.io, &self.prepared.circuit, &self.prepared.deck, self.session.config);
     defer session.deinit();
     var id: [1]QueryId = undefined;
     _ = try session.append(&.{.{ .op = .{ .tol = tol, .tran_op = tran_op } }}, &id);
