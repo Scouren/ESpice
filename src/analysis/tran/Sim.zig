@@ -553,17 +553,23 @@ pub fn end(s: *Sim, a: *const Attempt, nr: converger.Result, ops: anytype) !Verd
         if (landed) {
             s.st.bp_landings += 1;
             s.order = 1;
-            // Re-emit one line delay later; dedupe within min_break and
-            // drop when the table is full.
+            // Re-emit one line delay later; dedupe within min_break. A full
+            // table gives the new echo the slot of its earliest entry once
+            // that one is behind t_new + min_break (`nextBp` asks at or
+            // after it from here on), and drops the echo only when all 256
+            // are still pending.
             if (s.echo_td) |td_| {
                 const e = t_new + td_;
-                if (e < options.t_stop and s.n_echo < s.echo_bps.len) {
+                if (e < options.t_stop) {
                     const dup = for (s.echo_bps[0..s.n_echo]) |old| {
                         if (@abs(old - e) <= s.min_break) break true;
                     } else false;
-                    if (!dup) {
+                    if (!dup and s.n_echo < s.echo_bps.len) {
                         s.echo_bps[s.n_echo] = e;
                         s.n_echo += 1;
+                    } else if (!dup) {
+                        const earliest = std.mem.indexOfMin(f64, &s.echo_bps);
+                        if (s.echo_bps[earliest] < t_new + s.min_break) s.echo_bps[earliest] = e;
                     }
                 }
             }

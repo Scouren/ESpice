@@ -97,3 +97,59 @@ test "regress: $bound_step caps the step after every accepted point" {
         }
     }
 }
+
+test "regress: every source corner's echo is a time point, late periods included" {
+    // Oracle: counted by hand. A corner launched at k * per reaches the far
+    // end of a line of delay td at k * per + td, and the echo breakpoints
+    // make that a time point (they stand in for ngspice traload's t + TD
+    // breakpoint). Deck check with the real T line: a 2-period run lands
+    // 4 of 4 arrivals in each period.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const per = 10e-9;
+    const td = 1.3e-9;
+    const periods = 8;
+    var lib = try @import("device").Library.init(gpa);
+    defer lib.deinit();
+    var b = try @import("builder").Builder.init(gpa, &lib);
+    const in = try b.addNode();
+    const out = try b.addNode();
+    try b.addDevice(@import("models").vsource, "", &.{ .waveform = 1, .pulse_v2 = 1, .pulse_td = 0, .pulse_tr = 50e-12, .pulse_tf = 50e-12, .pulse_pw = 5e-9, .pulse_per = per }, &.{}, .{ in, root.GROUND });
+    try b.addDevice(@import("models").resistor, "", &.{ .r = 50 }, &.{}, .{ in, out });
+    try b.addDevice(@import("models").capacitor, "", &.{ .c = 1e-15 }, &.{}, .{ out, root.GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    var ckt = try root.Circuit.instantiate(&prepared, gpa);
+    defer ckt.deinit();
+    const x = try gpa.alloc(f64, ckt.n);
+    defer gpa.free(x);
+    @memset(x, 0);
+    var wf = try Waveform.init(gpa, 1, 4096);
+    defer wf.deinit();
+    var s: Sim = undefined;
+    try s.init(&ckt, x, &.{out}, &wf, .{ .t_stop = periods * per, .dt_init = 50e-12, .dt_max = 50e-12 }, gpa, null, null);
+    defer s.deinit();
+    // A delay line's echo state, as `sim_init` sets it for a real one.
+    s.echo_td = td;
+    s.echo_bps[0] = td;
+    s.n_echo = 1;
+    var bound: usize = 0;
+    while (try s.begin(HostOps{})) |a| : (bound += 1) {
+        try testing.expect(bound < 200_000);
+        const nr = try converger.run(&ckt, s.ws, s.trial, a.t_dev, a.nr_opts, a.hook);
+        try testing.expect(nr.converged);
+        try testing.expectEqual(Verdict.go, try s.end(&a, nr, HostOps{}));
+    }
+    try testing.expect(try s.finish());
+    const times = wf.column(0);
+    var k: usize = 0;
+    while (k < periods) : (k += 1) {
+        const arrival = @as(f64, @floatFromInt(k)) * per + td;
+        const i = times.lowerBound(arrival - 1e-15);
+        const hit = i < times.len and @abs(times.at(i) - arrival) <= 1e-15;
+        if (!hit) {
+            std.debug.print("regress: the echo of the corner at period {d} ({e} s) is not a time point; n_echo = {d}\n", .{ k, arrival, s.n_echo });
+            return error.EchoNotLanded;
+        }
+    }
+}
