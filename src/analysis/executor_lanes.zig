@@ -34,8 +34,7 @@ const executor = @import("executor.zig");
 const Executor = executor.Executor;
 const QueryError = executor.QueryError;
 const lane_width = exec_config.lane_width;
-const freqLaneKind = exec_config.freqLaneKind;
-const gpuFreqLaneKind = exec_config.gpuFreqLaneKind;
+const freqLaneKind = dispatch.freqLaneKind;
 const module = dispatch.module;
 const run = dispatch.run;
 const simKind = dispatch.simKind;
@@ -54,9 +53,10 @@ const gpu_wave_min: usize = 256;
 /// another instead. Every peer ends with `published` or `peer_failure`;
 /// returns this query's own.
 pub fn executeBatch(self: *Executor) QueryError!types.Result {
-    if (self.config.gpu_lanes and (self.job == .tran or self.job == .pss or self.job == .hb or
-        (self.job == .lstb and self.job.lstb.margins) or (self.config.gpu_static and (self.job == .op or self.job == .dc)))) return self.executeGpuBatch();
-    if (self.config.gpu_lanes and gpuFreqLaneKind(self.job)) return self.executeGpuFreqBatch();
+    const gpu = dispatch.facts.get(self.job).gpu;
+    if (self.config.gpu_lanes and (gpu == .wave or (self.job == .lstb and self.job.lstb.margins) or
+        (self.config.gpu_static and gpu == .static))) return self.executeGpuBatch();
+    if (self.config.gpu_lanes and gpu == .freq) return self.executeGpuFreqBatch();
     const g = 1 + self.peers.len;
     assert(g <= lane_width);
     assert(self.job == .op or self.job == .dc or self.job == .mc or self.job == .temp or self.job == .tran or self.job == .pss or freqLaneKind(self.job));
@@ -397,13 +397,7 @@ pub fn precompute(self: *Executor, ctx: *const types.RunCtx) ![]const f64 {
 
 pub fn frequencyPlan(self: *Executor, ctx: *const types.RunCtx) !?@import("ac/freq.zig").Plan {
     return switch (self.job) {
-        .ac => |o| try @import("ac/ac.zig").plan(ctx, o),
-        .acxf => |o| try @import("ac/xf.zig").plan(ctx, o),
-        .stb => |o| try @import("ac/stb.zig").plan(ctx, o),
-        .lstb => |o| try @import("ac/lstb.zig").plan(ctx, o),
-        .sp => |o| try @import("ac/sp.zig").plan(ctx, o),
-        .noise => |o| try @import("ac/noise.zig").plan(ctx, o),
-        else => null,
+        inline else => |o, tag| if (comptime dispatch.facts.get(tag).gpu == .freq) try module(tag).plan(ctx, o) else null,
     };
 }
 

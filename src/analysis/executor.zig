@@ -12,7 +12,8 @@
 //! Contents:
 //! - `pub const QueryError`
 //! - `pub const Config`, `ThreadPool`, `lane_width`, `validateBackend`,
-//!   `lanesOn`, `batchWidth`, `freqLaneKind`, `gpuFreqLaneKind` (`exec_config.zig`)
+//!   `lanesOn`, `batchWidth` (`exec_config.zig`), `freqLaneKind`,
+//!   `gpuFreqLaneKind` (`dispatch.zig`)
 //! - `pub const Executor = struct` (`Outcome`, `create`, `start`, `wait`,
 //!   `stopped`, `cancel`, `result`, `operatingPoint`, `destroy`, and the
 //!   batch members `materialize`, `finishAlone`, `settleLabeled`, `settle`,
@@ -76,9 +77,9 @@ pub const lanesOn = exec_config.lanesOn;
 /// Most points one lane batch runs together; advisory.
 pub const batchWidth = exec_config.batchWidth;
 /// The AC-family kinds a lane batch runs.
-pub const freqLaneKind = exec_config.freqLaneKind;
+pub const freqLaneKind = dispatch.freqLaneKind;
 /// The sweeps with a GPU (point, frequency) provider.
-pub const gpuFreqLaneKind = exec_config.gpuFreqLaneKind;
+pub const gpuFreqLaneKind = dispatch.gpuFreqLaneKind;
 
 /// Where an operating point's Newton starts (`opStartOf`).
 pub const OpStart = enum(u8) {
@@ -566,7 +567,7 @@ pub const Executor = struct {
     /// Whether this query records the instance rows `Deck.opvars` read,
     /// which `label` turns into their columns (#236).
     fn recordsOpvars(self: *const Executor) bool {
-        return self.deck.opvars.len != 0 and (self.job == .op or self.job == .dc or self.job == .tran);
+        return self.deck.opvars.len != 0 and dispatch.facts.get(self.job).opvars;
     }
 
     /// Names a finished result after the query's temperature and variant,

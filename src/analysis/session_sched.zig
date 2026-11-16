@@ -35,38 +35,24 @@ const std = @import("std");
 const assert = std.debug.assert;
 const core = @import("core");
 const requests = core.query;
-const Circuit = @import("device").Circuit;
 const execution = @import("executor.zig");
+const dispatch = @import("dispatch.zig");
 const progress = @import("worker.zig");
-const types = @import("types.zig");
 const session = @import("session.zig");
 const jobs_mod = @import("session_jobs.zig");
 const dc_segments = @import("dc/segments.zig");
 const Session = session.Session;
-const Status = session.Status;
-const Scope = session.Scope;
 const Limits = session.Limits;
 const Advance = session.Advance;
-const PrintOptions = session.PrintOptions;
 const Failure = session.Failure;
-const PointError = session.PointError;
 const Pool = session.Pool;
 const QueryId = session.QueryId;
 const Quantum = progress.Quantum;
-const Result = types.Result;
 const none = jobs_mod.none;
 const no_output = jobs_mod.no_output;
-const no_variant = jobs_mod.no_variant;
 const lane_window = jobs_mod.lane_window;
 const sameLaneJob = jobs_mod.sameLaneJob;
 const batchable = jobs_mod.batchable;
-const splitLanes = jobs_mod.splitLanes;
-const prerequisite = jobs_mod.prerequisite;
-const withoutVariant = jobs_mod.withoutVariant;
-const copyValue = jobs_mod.copyValue;
-const JobKey = jobs_mod.JobKey;
-const OpKey = jobs_mod.OpKey;
-const validateDeck = core.validate.validateDeck;
 
 pub fn makeExecutor(self: *Session, i: usize) !void {
     if (self.rows.items(.executor)[i] != null) return;
@@ -181,16 +167,14 @@ pub fn lead(self: *Session, i: usize, peers: []const usize) ?*execution.Executor
 /// `staticWide` row: under `Config.gpu_lanes` it gathers as GPU lanes.
 /// A row `shareWithHost` gave the CPU already has its executor.
 pub fn gpuLaned(self: *const Session, i: usize) bool {
-    const kind = self.kindAt(i);
-    return (kind == .tran or kind == .pss or kind == .hb or execution.gpuFreqLaneKind(kind) or self.staticWide(i)) and
-        self.rows.items(.executor)[i] == null;
+    const gpu = dispatch.facts.get(self.kindAt(i)).gpu;
+    return (gpu == .wave or gpu == .freq or self.staticWide(i)) and self.rows.items(.executor)[i] == null;
 }
 
 /// Row i is an operating point or `.dc` sweep that batches as GPU
 /// lanes (`Config.gpu_static`).
 pub fn staticWide(self: *const Session, i: usize) bool {
-    const job = self.kindAt(i);
-    return self.config.gpu_static and (job == .op or job == .dc);
+    return self.config.gpu_static and dispatch.facts.get(self.kindAt(i)).gpu == .static;
 }
 
 /// The GPU lane form of `gather`: up to `gpu_lane_cap - 1` ready,
