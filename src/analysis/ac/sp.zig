@@ -125,7 +125,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         if (opts.net) {
             net.netRow(n, legs, pt.x, s_row);
         } else for (0..n_modes) |p| net.writeColumn(n, legs, pt.x[p * nn ..][0..nn], s_row, p);
-        try basis.toModes(s_row[0 .. 2 * n2]);
+        basis.toModes(s_row[0 .. 2 * n2]);
         if (opts.lin != null) continue;
         const syz = work[0..net.paramCount(n_modes)];
         net.readComplex(s_row[0 .. 2 * n2], syz[0..n2]);

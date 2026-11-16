@@ -148,7 +148,7 @@ fn groupDelays(ctx: *const root.RunCtx, fs: *FreqSolver, basis: *const Basis, om
 
     while (try stream.next(ckt)) |pt| {
         for (0..np) |p| net.writeColumn(n, basis.legs, pt.x[p * nn ..][0..nn], s_row, p);
-        try basis.toModes(s_row);
+        basis.toModes(s_row);
         const side = if (pt.k % 2 == 0) lo else hi;
         net.readComplex(s_row, side[0 .. np * np]);
         net.params(basis.z0, basis.pair, side, tmp);
