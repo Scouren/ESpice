@@ -27,8 +27,8 @@
 //! - `pub const Orbit = struct`
 //! - `Orbit`: `deinit`
 //! - `pub const test_access` (tests only)
-//! - `pub fn querySpectrum(gpa: std.mem.Allocator, opts: Options, tones: *[max_tones]f64) !Spectrum`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn querySpectrum(gpa: std.mem.Allocator, opts: Options, tones: *[max_tones]f64) !Spectrum`
 //! - `pub fn publish(ctx: *const root.RunCtx, opts: Options, spec: Spectrum, x_hat: []const f64) !root.Result`
 //! - `pub fn orbit(ckt: *root.Circuit, opts: Options, allocator: std.mem.Allocator) !Orbit`
 //! - `pub fn orbitAt(ckt: *root.Circuit, x_dc: []const f64, opts: Options, allocator: std.mem.Allocator) !Orbit`
@@ -116,20 +116,6 @@ pub const test_access = if (@import("builtin").is_test) .{
     .dft = dft,
 } else {};
 
-/// `spectrum` of `opts`' tones, f0 first, which land in `tones[0..spec.tones]`.
-/// error.InvalidQueryOptions for more than `max_tones` tones or a harmonic
-/// list that does not match them, and as `spectrum` otherwise.
-pub fn querySpectrum(gpa: std.mem.Allocator, opts: Options, tones: *[max_tones]f64) !Spectrum {
-    const count = 1 + opts.extra_tones.len;
-    if (count > max_tones or opts.extra_harmonics.len != opts.extra_tones.len) return error.InvalidQueryOptions;
-    var nharms: [max_tones]u16 = undefined;
-    tones[0] = opts.f0;
-    nharms[0] = opts.n_harmonics;
-    @memcpy(tones[1..count], opts.extra_tones);
-    @memcpy(nharms[1..count], opts.extra_harmonics);
-    return spectrum(gpa, tones[0..count], nharms[0..count], opts.intmodmax, opts.subharms);
-}
-
 /// Contract entry for `.hb TONES=` (any tone count) and the positional
 /// card with several tones: one row per spectral line, DC first then by
 /// frequency. With `opts.phasors` the rows are complex, (frequency, each
@@ -149,6 +135,20 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     if (!st.converged) return error.HbDidNotConverge;
 
     return publish(ctx, opts, spec, x_hat);
+}
+
+/// `spectrum` of `opts`' tones, f0 first, which land in `tones[0..spec.tones]`.
+/// error.InvalidQueryOptions for more than `max_tones` tones or a harmonic
+/// list that does not match them, and as `spectrum` otherwise.
+pub fn querySpectrum(gpa: std.mem.Allocator, opts: Options, tones: *[max_tones]f64) !Spectrum {
+    const count = 1 + opts.extra_tones.len;
+    if (count > max_tones or opts.extra_harmonics.len != opts.extra_tones.len) return error.InvalidQueryOptions;
+    var nharms: [max_tones]u16 = undefined;
+    tones[0] = opts.f0;
+    nharms[0] = opts.n_harmonics;
+    @memcpy(tones[1..count], opts.extra_tones);
+    @memcpy(nharms[1..count], opts.extra_harmonics);
+    return spectrum(gpa, tones[0..count], nharms[0..count], opts.intmodmax, opts.subharms);
 }
 
 /// `run`'s published rows from the converged `x_hat`, in `ctx.allocator`.

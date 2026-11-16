@@ -22,10 +22,10 @@
 //! - `pub const LaneError = root.ErrorOf(run)`
 //! - `pub const LaneOutcome = LaneError!root.Result`
 //! - `pub const test_access` (tests only)
-//! - `pub fn solve(ckt: *root.Circuit, x_dc: []const f64, probes: []const u32, wave: []f64, options: Options, allocator: std.mem.Allocator) !SolveResult`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 //! - `pub fn runLanes(comptime W: usize, ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void`
 //! - `pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void`
+//! - `pub fn solve(ckt: *root.Circuit, x_dc: []const f64, probes: []const u32, wave: []f64, options: Options, allocator: std.mem.Allocator) !SolveResult`
 
 const std = @import("std");
 const converger = @import("solver").converger;
@@ -64,36 +64,6 @@ pub const LaneOutcome = LaneError!root.Result;
 pub const test_access = if (@import("builtin").is_test) .{
     .krylov_threshold = Shoot.krylov_threshold,
 } else {};
-
-/// Shooting Newton from x_dc. A non-empty `wave`, sized
-/// (n_samples+1) * (1 + probes.len), receives point-major rows
-/// [t, v(probes)...] of one period from the final x0, converged or not; it is
-/// left zeroed if that integration fails. An autonomous solve starts with
-/// `startOscillator` and returns its period as the last row's t;
-/// error.OscillatorDidNotStart when the circuit does not oscillate.
-/// Allocates O(n^2) below `krylov_threshold` unknowns, O(n * gmres_restart)
-/// past it, and O(n * n_samples) more to start an oscillator, all freed
-/// before return. Asserts `wave` is empty or that size. A driven solve
-/// whose period integration fails ends unconverged with an infinite
-/// residual, not an error; an autonomous solve that ends unconverged found
-/// no periodic orbit (a decaying oscillation has none) and is
-/// error.NoPeriodicSteadyState. The errors are those, OutOfMemory,
-/// QueryCancelled, error.Singular from the dense Jacobian,
-/// error.OscillatorDidNotStart, and the settling transient's
-/// (`tran.simulate`; error.TimestepTooSmall when it stops short).
-pub fn solve(
-    ckt: *root.Circuit,
-    x_dc: []const f64,
-    probes: []const u32,
-    wave: []f64,
-    options: Options,
-    allocator: std.mem.Allocator,
-) !SolveResult {
-    var s: Shoot = undefined;
-    try s.init(ckt, x_dc, probes, wave, options, allocator);
-    defer s.deinit();
-    return s.runAlone();
-}
 
 /// Contract entry: shoot from ctx.x_op and return one period as point-major
 /// rows (time, probes...), n_samples+1 of them, or with `opts.harms` its
@@ -239,6 +209,36 @@ pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome)
     gpuShots(ctxs, opts, out) catch |err| for (out) |*o| {
         o.* = err;
     };
+}
+
+/// Shooting Newton from x_dc. A non-empty `wave`, sized
+/// (n_samples+1) * (1 + probes.len), receives point-major rows
+/// [t, v(probes)...] of one period from the final x0, converged or not; it is
+/// left zeroed if that integration fails. An autonomous solve starts with
+/// `startOscillator` and returns its period as the last row's t;
+/// error.OscillatorDidNotStart when the circuit does not oscillate.
+/// Allocates O(n^2) below `krylov_threshold` unknowns, O(n * gmres_restart)
+/// past it, and O(n * n_samples) more to start an oscillator, all freed
+/// before return. Asserts `wave` is empty or that size. A driven solve
+/// whose period integration fails ends unconverged with an infinite
+/// residual, not an error; an autonomous solve that ends unconverged found
+/// no periodic orbit (a decaying oscillation has none) and is
+/// error.NoPeriodicSteadyState. The errors are those, OutOfMemory,
+/// QueryCancelled, error.Singular from the dense Jacobian,
+/// error.OscillatorDidNotStart, and the settling transient's
+/// (`tran.simulate`; error.TimestepTooSmall when it stops short).
+pub fn solve(
+    ckt: *root.Circuit,
+    x_dc: []const f64,
+    probes: []const u32,
+    wave: []f64,
+    options: Options,
+    allocator: std.mem.Allocator,
+) !SolveResult {
+    var s: Shoot = undefined;
+    try s.init(ckt, x_dc, probes, wave, options, allocator);
+    defer s.deinit();
+    return s.runAlone();
 }
 // ---- private ----
 
