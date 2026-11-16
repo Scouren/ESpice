@@ -113,12 +113,10 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     var fs = try FreqSolver.fromCircuit(scratch, ckt, ctx.x_op);
     defer fs.deinit();
 
-    // The one-port default's z0: its branch row gains -z0 i_br.
-    sw.configure(&fs);
-    var stream = try freq.Stream.init(scratch, &fs, ckt, ctx.x_op, sw.omegas, sw.rhs, false);
+    // `open` adds the one-port default's z0: its branch row gains -z0 i_br.
+    var stream = try freq.Stream.open(scratch, &fs, ckt, ctx.x_op, &sw, ctx.freq_pre);
     defer stream.deinit(scratch);
 
-    stream.pre = ctx.freq_pre;
     while (try stream.next(ckt)) |pt| {
         const row = data[pt.k * row_len ..][0..row_len];
         row[0] = sw.freqs[pt.k];

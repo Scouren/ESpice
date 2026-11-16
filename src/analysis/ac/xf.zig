@@ -47,22 +47,21 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const ckt = ctx.circuit;
     const n: usize = ckt.n;
     const out: dcxf.Output = .{ .node = opts.output_node, .neg = opts.output_neg, .branch = opts.output_branch };
-    var fs = try FreqSolver.fromCircuit(scratch, ckt, ctx.x_op);
-    defer fs.deinit();
-
     const n_points: usize = opts.sweep.count();
     const p = try plan(ctx, opts);
     defer p.deinit(scratch);
+
+    var fs = try FreqSolver.fromCircuit(scratch, ckt, ctx.x_op);
+    defer fs.deinit();
 
     const per: usize = if (opts.tf_only) 1 else 3;
     const cols = 1 + per * opts.sources.len;
     const data = try a.alloc(f64, n_points * cols * 2);
     errdefer a.free(data);
 
-    var stream = try freq.Stream.init(scratch, &fs, ckt, ctx.x_op, p.omegas, p.rhs, opts.tf_only);
+    var stream = try freq.Stream.open(scratch, &fs, ckt, ctx.x_op, &p, ctx.freq_pre);
     defer stream.deinit(scratch);
 
-    stream.pre = ctx.freq_pre;
     while (try stream.next(ckt)) |pt| {
         const row = data[pt.k * cols * 2 ..][0 .. cols * 2];
         row[0..2].* = .{ p.freqs[pt.k], 0 };

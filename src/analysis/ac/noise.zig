@@ -108,12 +108,12 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         @memset(per_buf, 0);
         per_source = .{ .dens = per_buf[0 .. srcs.len * n_points], .out = per_buf[srcs.len * n_points ..][0..srcs.len], .in = per_buf[srcs.len * (n_points + 1) ..] };
     }
-    const integrated = try sweep(ctx.circuit, ctx.x_op, srcs, sp, per_source, opts, scratch, ctx.freq_pre);
+    const integrated = try sweep(ctx, srcs, sp, per_source, opts, ctx.freq_pre);
     // ngspice's two noise plots, with ngspice's names and units: the curves
     // are amplitude spectra (V/sqrt(Hz)) and the totals are V rms. `inoise`
     // is the same noise referred to the input source's terminals.
     if (opts.integrated) return integratedPlot(ctx, opts, columns, per_source, integrated);
-    const folded = if (opts.sample) |s| try sampled(ctx.circuit, ctx.x_op, srcs, sp.freqs, s, opts, scratch) else null;
+    const folded = if (opts.sample) |s| try sampled(ctx, srcs, sp.freqs, s, opts) else null;
     defer if (folded) |f| scratch.free(f);
 
     return spectrumPlot(ctx.allocator, sp, columns, per_source, srcs.len, folded);
@@ -184,32 +184,32 @@ fn nintegrate(dens: f64, ln_dens: f64, ln_last_dens: f64, b: Band) f64 {
 /// Fills `sp` (V^2/Hz) and returns the band integrals. `in_density` is all
 /// zeros unless `options.in_branch` or `options.in_nodes` names a source.
 /// `per_source`, when given, also receives every generator's density and
-/// integrals. Every work buffer comes from and returns to `gpa`;
-/// error.QueryCancelled unwinds at a checkpoint. `pre` is the stream's
-/// solutions solved up front (`freq.Stream.pre`), or empty.
-fn sweep(ckt: *root.Circuit, x_op: []const f64, noise_sources: []const NoiseSource, sp: Spectra, per_source: ?PerSource, options: Options, gpa: Allocator, pre: []const f64) !Integrals {
+/// integrals. Every work buffer comes from and returns to
+/// `ctx.scratch_allocator`; error.QueryCancelled unwinds at a checkpoint.
+/// `pre` is the stream's solutions solved up front (`freq.Stream.pre`), or
+/// empty.
+fn sweep(ctx: *const root.RunCtx, noise_sources: []const NoiseSource, sp: Spectra, per_source: ?PerSource, options: Options, pre: []const f64) !Integrals {
+    const gpa = ctx.scratch_allocator;
+    const ckt = ctx.circuit;
     const n: usize = ckt.n;
     const n_points = sp.freqs.len;
     assert(sp.density.len == n_points);
     assert(sp.in_density.len == n_points);
-    // Adjoint: A^H y = e_out per omega. The conjugate drops out of |H|^2, so
-    // the stacked-real transpose solve is enough.
-    var fs = try FreqSolver.fromCircuit(gpa, ckt, x_op);
+    // The sweep is `plan`'s, the one the executor precomputes: the adjoint
+    // A^H y = e_out per omega, with a unit excitation e_pos - e_neg at the
+    // output. The conjugate drops out of |H|^2, so the stacked-real
+    // transpose solve is enough.
+    const p = try plan(ctx, options);
+    defer p.deinit(gpa);
+
+    assert(p.freqs.len == n_points);
+    @memcpy(sp.freqs, p.freqs);
+    var fs = try FreqSolver.fromCircuit(gpa, ckt, ctx.x_op);
     defer fs.deinit();
 
-    const omegas = try gpa.alloc(f64, n_points);
-    defer gpa.free(omegas);
-
-    options.sweep.fill(sp.freqs, omegas);
-    // Unit excitation at the output: e_pos - e_neg for `v(a,b)`.
-    const e = try gpa.alloc(f64, 2 * n);
-    defer gpa.free(e);
-
-    root.outputDrive(e, options.out_node, options.out_neg);
-    var stream = try freq.Stream.init(gpa, &fs, ckt, x_op, omegas, e, true);
+    var stream = try freq.Stream.open(gpa, &fs, ckt, ctx.x_op, &p, pre);
     defer stream.deinit(gpa);
 
-    stream.pre = pre;
     // ln of each source's output density at the previous point (ngspice's
     // `nVar[LNLSTDENS][i]`), the other end of the per-source fit; then the
     // same densities unlogged. The input side divides the previous point's
@@ -291,8 +291,9 @@ fn inputGainSq(options: Options, y: []const f64, n: usize) f64 {
 /// The output density at each of `freqs` as a sampler at `s.fs` sees it:
 /// the density at every |f + k fs| up to `s.max_fold * fs`, each weighted
 /// by the integrator's sinc^2(pi g beta / fs), summed. Caller frees with
-/// `gpa`.
-fn sampled(ckt: *root.Circuit, x_op: []const f64, srcs: []const NoiseSource, freqs: []const f64, s: NoiseSample, opts: Options, gpa: Allocator) ![]f64 {
+/// `ctx.scratch_allocator`.
+fn sampled(ctx: *const root.RunCtx, srcs: []const NoiseSource, freqs: []const f64, s: NoiseSample, opts: Options) ![]f64 {
+    const gpa = ctx.scratch_allocator;
     const f_top = s.max_fold * s.fs;
     const k_max: i64 = @intFromFloat(@ceil(s.max_fold) + 1);
     var grid: std.ArrayList(f64) = try .initCapacity(gpa, freqs.len * @as(usize, @intCast(2 * k_max + 1)));
@@ -320,7 +321,7 @@ fn sampled(ckt: *root.Circuit, x_op: []const f64, srcs: []const NoiseSource, fre
     o.sweep = .{ .f_start = if (unique != 0) at[0] else 0, .f_stop = if (unique != 0) at[unique - 1] else 0, .points = @intCast(unique), .kind = .poi, .list = at };
     o.contributions = false;
     const fine: Spectra = .{ .freqs = work[0..unique], .density = work[unique..][0..unique], .in_density = work[2 * unique ..] };
-    if (unique != 0) _ = try sweep(ckt, x_op, srcs, fine, null, o, gpa, &.{}); // Only the density is folded.
+    if (unique != 0) _ = try sweep(ctx, srcs, fine, null, o, &.{}); // Only the density is folded.
     const out = try gpa.alloc(f64, freqs.len);
     for (freqs, out) |f, *total| {
         total.* = 0;
