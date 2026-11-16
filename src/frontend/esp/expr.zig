@@ -20,7 +20,9 @@
 //! - `pub const Out`
 //! - `pub const Error`
 //! - `pub fn read(c: *Cursor, out: Out, mode: Mode) Error!Val`
+//! - `pub const lower_max`
 //! - `pub fn intern(out: Out, text: []const u8) Allocator.Error!core.Name`
+//! - `pub fn lower(buf: *[lower_max]u8, text: []const u8) []const u8`
 
 const std = @import("std");
 const core = @import("core");
@@ -35,6 +37,9 @@ const Cursor = lexer.Cursor;
 const Op = core.expr.Op;
 const Site = core.expr.Site;
 const Code = core.diag.Code;
+
+/// The longest name `lower` takes, and `intern`'s buffer.
+pub const lower_max = 128;
 
 /// Nesting past this many levels is refused with `too_deep`: the reader
 /// recurses once per parenthesis, call argument, sign and `**`.
@@ -121,6 +126,13 @@ pub const Out = struct {
 /// `Syntax`: the expression does not parse; a `Problem` row says where.
 /// The caller skips the statement and resets `Cursor.nest`.
 pub const Error = error{ OutOfMemory, Syntax };
+
+/// Bytes lower-cased per step: one 16-byte register, which every release
+/// target has (SSE2 on x86-64, NEON on aarch64). It is not the widest
+/// register of the target: a name is shorter than that, and the one
+/// store of a short name must be one the pool's 8-byte reads lie inside.
+const block = 16;
+const Block = @Vector(block, u8);
 
 /// One binary operator: how tightly it binds and the op it emits.
 const Binary = struct { level: u8, code: core.expr.Code };
@@ -357,15 +369,55 @@ pub fn read(c: *Cursor, out: Out, mode: Mode) Error!Val {
     return .{ .tag = .expr, .ix = @intCast(out.exprs.items.len - 1) };
 }
 
-/// The `Name` of `text`, lower-cased first: names ignore case.
+/// The `Name` of `text`, lower-cased first: names ignore case. A name
+/// longer than `lower_max` is lower-cased byte by byte in memory of
+/// `out.gpa`, freed before the return.
 pub fn intern(out: Out, text: []const u8) Allocator.Error!core.Name {
     assert(text.len > 0);
-    var buf: [128]u8 = undefined;
-    if (text.len <= buf.len) return out.names.intern(out.gpa, std.ascii.lowerString(&buf, text));
-    const lower = try std.ascii.allocLowerString(out.gpa, text);
-    defer out.gpa.free(lower);
-    assert(lower.len == text.len);
-    return out.names.intern(out.gpa, lower);
+    var buf: [lower_max]u8 = undefined;
+    if (text.len <= lower_max) return out.names.intern(out.gpa, lower(&buf, text));
+    const long = try std.ascii.allocLowerString(out.gpa, text);
+    defer out.gpa.free(long);
+    assert(long.len == text.len);
+    return out.names.intern(out.gpa, long);
+}
+
+/// `text` in lower case, in `buf`: ASCII letters only, every other byte
+/// as written, which is `std.ascii.lowerString` (the scalar form, and
+/// this one's oracle). A name of up to `block` bytes is gathered by words
+/// read inside `text`, lower-cased in a register and written by ONE store
+/// of `block` bytes, so the word reads the pool makes of `buf` next are
+/// forwarded from that store; byte stores would make each read wait
+/// (measured: 28 to 40 ns a name). A longer name goes block by block, the
+/// last block ending at the name's end and overlapping the one before.
+/// Every read is inside `text`. Asserts `text.len <= lower_max`.
+pub fn lower(buf: *[lower_max]u8, text: []const u8) []const u8 {
+    const n = text.len;
+    assert(n <= lower_max);
+    if (n > block) {
+        var i: usize = 0;
+        // Bound: `i` moves one block a pass.
+        while (i + block <= n) : (i += block) storeBlock(buf[i..][0..block], lowerBlock(text[i..][0..block].*));
+        storeBlock(buf[n - block ..][0..block], lowerBlock(text[n - block ..][0..block].*));
+        assert(i > 0);
+        return buf[0..n];
+    }
+    // The name's bytes in order, zero padded, as two words kept in
+    // registers: byte k of (`low`, `high`) is text[k].
+    var low: u64 = 0;
+    var high: u64 = 0;
+    if (n >= 8) {
+        low = std.mem.readInt(u64, text[0..8], .little);
+        high = std.math.shr(u64, std.mem.readInt(u64, text[n - 8 ..][0..8], .little), 8 * (16 - n));
+    } else if (n >= 4) {
+        low = std.mem.readInt(u32, text[0..4], .little) | (@as(u64, std.mem.readInt(u32, text[n - 4 ..][0..4], .little)) << @intCast(8 * (n - 4)));
+    } else if (n > 0) {
+        low = text[0] | (@as(u64, text[n >> 1]) << @intCast(8 * (n >> 1))) | (@as(u64, text[n - 1]) << @intCast(8 * (n - 1)));
+    }
+    const words: @Vector(2, u64) = .{ std.mem.nativeToLittle(u64, low), std.mem.nativeToLittle(u64, high) };
+    storeBlock(buf[0..block], lowerBlock(@bitCast(words)));
+    assert(n == 0 or buf[n - 1] != 0 or text[n - 1] == 0);
+    return buf[0..n];
 }
 
 // ---- private ----
@@ -391,4 +443,19 @@ fn binaryOf(t: lexer.Tag) ?Binary {
 fn onlySigns(ops: []const Op) bool {
     for (ops) |op| if (op.code != .neg) return false;
     return true;
+}
+
+/// One block in lower case: every lane alone, no branch.
+inline fn lowerBlock(v: Block) Block {
+    const upper = (v -% @as(Block, @splat('A'))) < @as(Block, @splat(26));
+    return @select(u8, upper, v | @as(Block, @splat(0x20)), v);
+}
+
+/// Writes `v` to `dst` as one store of `block` bytes. A vector assigned
+/// to an array (`dst.* = v`) is not that: where `lower` is not inlined
+/// this compiler writes it in six pieces (1, 8, 4, 1, 1 and 1 bytes), and
+/// no word read of the name is forwarded from them (measured: 48 ns a
+/// name against 29).
+inline fn storeBlock(dst: *[block]u8, v: Block) void {
+    @as(*align(1) Block, @ptrCast(dst)).* = v;
 }

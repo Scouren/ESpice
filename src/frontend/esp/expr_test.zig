@@ -354,3 +354,55 @@ test "the same text gives the same rows, and an allocation failure leaks nothing
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{"1 + ( 2"});
     _ = number;
 }
+
+test "lower-casing in blocks is the scalar lower-casing, for every byte, place and length" {
+    // Oracle: `std.ascii.lowerString`, the scalar form `expr.lower`
+    // replaced (ASCII letters only; every other byte, the ones above 127
+    // included, as written). Differential, three ways: every byte value
+    // at every place of a name of 1 to 17 bytes (the one-store path and
+    // its edge); every length from 0 to 64 with an upper-case letter at
+    // every place (the blocks of 16 and the last block that overlaps);
+    // seeded random bytes of every length up to `lower_max`, each read
+    // from a slice of exactly its length, so a read past the name is an
+    // index out of bounds.
+    var got: [expr.lower_max]u8 = undefined;
+    var want: [expr.lower_max]u8 = undefined;
+    var text: [expr.lower_max]u8 = undefined;
+    for (1..18) |n| {
+        for (0..n) |place| {
+            for (0..256) |byte| {
+                @memset(text[0..n], 'q');
+                text[place] = @intCast(byte);
+                try testing.expectEqualSlices(u8, std.ascii.lowerString(&want, text[0..n]), expr.lower(&got, text[0..n]));
+            }
+        }
+    }
+    for (0..65) |n| {
+        for (0..n + 1) |place| {
+            @memset(text[0..n], 'x');
+            if (place < n) text[place] = 'A' + @as(u8, @intCast(place % 26));
+            try testing.expectEqualSlices(u8, std.ascii.lowerString(&want, text[0..n]), expr.lower(&got, text[0..n]));
+        }
+    }
+    var prng: std.Random.DefaultPrng = .init(0x6c6f776572);
+    const random = prng.random();
+    for (0..20_000) |_| {
+        const n = random.uintAtMost(usize, expr.lower_max);
+        const name = try testing.allocator.alloc(u8, n);
+        defer testing.allocator.free(name);
+        random.bytes(name);
+        // Half the names are letters only, as names are.
+        if (random.boolean()) for (name) |*c| {
+            c.* = "ABCxyzMNOpqr019_.$"[c.* % 18];
+        };
+        try testing.expectEqualSlices(u8, std.ascii.lowerString(&want, name), expr.lower(&got, name));
+    }
+    // `intern` is `lower`, then the pool: one name however it is cased.
+    // The postfix of `a + b + c + d` is `a b add c add d add`: the names
+    // are ops 0, 1, 3 and 5.
+    var g = try read("VeryLongInstanceName_0123456789 + verylonginstancename_0123456789 + Ab + aB", .value);
+    defer g.deinit();
+    try testing.expectEqualStrings("verylonginstancename_0123456789 verylonginstancename_0123456789 add ab add ab add", try g.text());
+    try testing.expectEqual(g.tape.ops.items[0].a, g.tape.ops.items[1].a);
+    try testing.expectEqual(g.tape.ops.items[3].a, g.tape.ops.items[5].a);
+}
