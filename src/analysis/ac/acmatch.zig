@@ -220,8 +220,10 @@ fn publish(ctx: *const root.RunCtx, opts: Options, groups: dcmatch.Groups, refs:
             // One sigma of the group: its dy/dsigma; without a variation
             // block the column is dy/dp and the sigma scales it here.
             const s = d.scale(groups.sigmas[g]);
-            const dm = (y.re * s.re + y.im * s.im) / mag;
-            const dp = (y.re * s.im - y.im * s.re) / (mag * mag);
+            // A zero response has no direction to project on: its magnitude
+            // moves by |s| and its phase is undefined, published as 0.
+            const dm = if (mag == 0) s.mag() else (y.re * s.re + y.im * s.im) / mag;
+            const dp = if (mag == 0) 0 else (y.re * s.im - y.im * s.re) / (mag * mag);
             var_m += dm * dm;
             var_p += dp * dp;
             var_r += s.re * s.re;
@@ -358,4 +360,41 @@ test sensitivity {
             dg[at] = saved;
         }
     }
+}
+
+test "run publishes zero spreads for a zero response" {
+    // Regression (deck d3_acmatch_noac.sp, 2026-11-15): with no AC source the
+    // response is zero and acm_mag and acm_phase were 0/0 = NaN.
+    // Oracle: hand derivation. With no drive x(w) = 0, so y = 0 and every
+    // dy/dp = -lambda^T dA x = 0: all four spreads are exactly 0.
+    const t = std.testing;
+    const Builder = @import("builder").Builder;
+    const Library = @import("device").Library;
+    const models = @import("models");
+    var library = try Library.init(t.allocator);
+    defer library.deinit();
+    var builder = try Builder.init(t.allocator, &library);
+    const a = try builder.addNode();
+    const b = try builder.addNode();
+    try builder.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ a, b });
+    try builder.addDevice(models.resistor, "", &.{ .r = 2e3 }, &.{}, .{ b, root.GROUND });
+    var permutation: ?[]const u32 = null;
+    var prepared = try builder.compilePerm(&permutation);
+    defer prepared.deinit();
+    defer if (permutation) |map| t.allocator.free(map);
+    var ckt = try root.Circuit.instantiate(&prepared, t.allocator);
+    defer ckt.deinit();
+    ckt.setSimState(.{ .kind = .dc });
+    const x = try t.allocator.alloc(f64, ckt.n);
+    defer t.allocator.free(x);
+    @memset(x, 0);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const ctx: root.RunCtx = .{ .circuit = &ckt, .x_op = x, .probes = &.{}, .source_node = root.GROUND, .source_branch = root.GROUND, .allocator = arena.allocator(), .scratch_allocator = t.allocator };
+    const res = try run(&ctx, .{ .sweep = .{ .f_start = 1e3, .f_stop = 1e3 }, .output_node = if (permutation) |map| map[b] else b });
+    try t.expectEqual(@as(usize, 1), res.npoints);
+    try t.expectEqualStrings("acm_mag", res.varnames[1]);
+    try t.expectEqualStrings("acm_phase", res.varnames[2]);
+    // The row is (frequency, 0), then each of the four spreads as (value, 0).
+    for (res.data[2..10]) |v| try t.expectEqual(@as(f64, 0), v);
 }
