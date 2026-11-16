@@ -209,10 +209,10 @@ pub export fn espice_copy_result(handle: ?*Token, id: u32, values: ?[*]f64, capa
     const count = required orelse return h.fail(error.InvalidArgument);
     count.* = 0;
     const buffer = mutableSlice(f64, values, capacity) catch |err| return h.fail(err);
-    const query: api.QueryId = @fromBackingInt(id);
-    count.* = (h.problem.result(query) catch |err| return h.fail(err)).data.len;
-    if (count.* > capacity) return h.fail(error.BufferTooSmall);
-    _ = h.problem.copy_result(query, buffer) catch |err| return h.fail(err);
+    const data = (h.problem.result(@fromBackingInt(id)) catch |err| return h.fail(err)).data;
+    count.* = data.len;
+    if (data.len > capacity) return h.fail(error.BufferTooSmall);
+    @memcpy(buffer[0..data.len], data);
     return 0;
 }
 
@@ -266,7 +266,7 @@ pub export fn espice_query_error_message(handle: ?*Token, id: u32, buffer: ?[*]u
 pub export fn espice_append_points(handle: ?*Token, values: ?[*]const f64, count: usize, options: ?*const PointsOptions, first_id: ?*u32) u32 {
     const h = handles.get(handle) catch |err| return status(err);
     const first = first_id orelse return h.fail(error.InvalidArgument);
-    const len = std.math.mul(usize, count, h.problem.live.len) catch |err| return h.fail(err);
+    const len = std.math.mul(usize, count, h.problem.live_count()) catch |err| return h.fail(err);
     const rows = constSlice(f64, values, len) catch |err| return h.fail(err);
     const config: api.requests.PointOptions = if (options) |o| pointOptions(o) catch |err| return h.fail(err) else .{};
     const id = h.problem.append_points(rows, count, config) catch |err| return h.fail(err);
@@ -291,7 +291,7 @@ pub export fn espice_copy_point_tangents(handle: ?*Token, first_id: u32, count: 
     const h = handles.get(handle) catch |err| return status(err);
     const name_bytes = constSlice(Bytes, names, measure_count) catch |err| return h.fail(err);
     const len = std.math.mul(usize, count, measure_count) catch |err| return h.fail(err);
-    const total = std.math.mul(usize, len, h.problem.live.len) catch |err| return h.fail(err);
+    const total = std.math.mul(usize, len, h.problem.live_count()) catch |err| return h.fail(err);
     const values = mutableSlice(f64, out, total) catch |err| return h.fail(err);
     const keys = strings(allocator, name_bytes) catch |err| return h.fail(err);
     defer allocator.free(keys);

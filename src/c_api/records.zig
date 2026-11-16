@@ -166,26 +166,13 @@ comptime {
 // Enums cross the boundary as tag values, so each is pinned to the header's
 // ESPICE_<NAME> constants: a reordered or renamed tag fails the build.
 comptime {
-    pinTags(Code, .{});
-    pinTags(api.Request, .{});
-    pinTags(api.Format, .{});
-    pinTags(api.Status, .{ .failed = "QUERY_FAILED" });
-    pinTags(api.requests.Kind, .{});
-    pinTags(api.Problem.Reason, .{
-        .ok = "REASON_OK",
-        .no_convergence = "REASON_NO_CONVERGENCE",
-        .timestep_too_small = "REASON_TIMESTEP_TOO_SMALL",
-        .singular_matrix = "REASON_SINGULAR_MATRIX",
-        .measure_not_found = "REASON_MEASURE_NOT_FOUND",
-        .measure_unresolved = "REASON_MEASURE_UNRESOLVED",
-        .aborted = "REASON_ABORTED",
-        .model_bin_not_found = "REASON_MODEL_BIN_NOT_FOUND",
-        .topology_changed = "REASON_TOPOLOGY_CHANGED",
-        .invalid_parameter = "REASON_INVALID_PARAMETER",
-        .device_refused = "REASON_DEVICE_REFUSED",
-        .other = "REASON_OTHER",
-    });
-    pinTags(Phase, .{ .dc = "DC_PHASE" });
+    pinTags(Code, "", .{});
+    pinTags(api.Request, "", .{});
+    pinTags(api.Format, "", .{});
+    pinTags(api.Status, "", .{ .failed = "QUERY_FAILED" });
+    pinTags(api.requests.Kind, "", .{});
+    pinTags(api.Problem.Reason, "REASON_", .{});
+    pinTags(Phase, "", .{ .dc = "DC_PHASE" });
 }
 
 // The records are AoS on purpose: each crosses the boundary whole, once per
@@ -328,14 +315,15 @@ pub fn writeTruncated(buffer: []u8, text: []const u8) void {
 
 // ---- private ----
 
-/// Checks every tag of `E` against `ESPICE_<TAG>` in the header. `rename`
-/// maps a tag to its header name where the upper-cased tag would clash.
-fn pinTags(comptime E: type, comptime rename: anytype) void {
+/// Checks every tag of `E` against `ESPICE_<prefix><TAG>` in the header.
+/// `rename` maps a tag to its header name (without `ESPICE_`) where the
+/// prefixed, upper-cased tag would clash.
+fn pinTags(comptime E: type, comptime prefix: []const u8, comptime rename: anytype) void {
     @setEvalBranchQuota(20_000);
     const info = @typeInfo(E).@"enum";
     for (info.field_names, info.field_values) |field, value| {
         var upper: [field.len]u8 = undefined;
-        const name = if (@hasField(@TypeOf(rename), field)) @field(rename, field) else std.ascii.upperString(&upper, field);
+        const name = if (@hasField(@TypeOf(rename), field)) @field(rename, field) else prefix ++ std.ascii.upperString(&upper, field);
         if (@field(header, "ESPICE_" ++ name) != value) @compileError("include/espice.h ESPICE_" ++ name ++ " != " ++ @typeName(E) ++ "." ++ field);
     }
 }

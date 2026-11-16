@@ -31,6 +31,7 @@
 //! - `pub const release_points = points.releasePoints`
 //! - `pub const point_tangents = points.pointTangents`
 //! - `pub fn lane_width(self: *const Problem) u32`
+//! - `pub fn live_count(self: *const Problem) usize`
 //! - `pub fn advance(self: *Problem, id: QueryId) !Advance`
 //! - `pub fn advance_ready(self: *Problem, ids: []const QueryId, limits: Limits, events: []Advance) !usize`
 //! - `pub fn run_all(self: *Problem) !void`
@@ -616,6 +617,13 @@ pub fn emir_file(self: *const Problem) ?[]const u8 {
 /// Problem's backend (`analysis.batchWidth`). Advisory.
 pub fn lane_width(self: *const Problem) u32 {
     return analysis.batchWidth(self.session.config);
+}
+
+/// How many values `append_points` takes per point: the number of
+/// `Options.live_params`, 0 without any.
+pub fn live_count(self: *const Problem) usize {
+    assert(self.live.len == self.live_names.len);
+    return self.live.len;
 }
 
 /// Runs one quantum of `id`, or of its first unfinished prerequisite, then
