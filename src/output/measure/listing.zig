@@ -239,15 +239,6 @@ fn statistics(measures: []const core.Measure, analysis: Kind, trials: []const co
     return cards;
 }
 
-/// A parsed JSON number as an f64; NaN for anything else (test helper).
-fn jsonFloat(v: std.json.Value) f64 {
-    return switch (v) {
-        .integer => |i| @floatFromInt(i),
-        .float => |f| f,
-        else => nan, // else: null and the non-numbers have no value
-    };
-}
-
 test "measurements match ngspice on a sampled ramp" {
     // v(a) = t on t = 0..4, sampled every 1; v(b) falls 4..0.
     const data = [_]f64{ 0, 0, 4, 1, 1, 3, 2, 2, 2, 3, 3, 1, 4, 4, 0 };
@@ -289,6 +280,16 @@ test "measurements match ngspice on a sampled ramp" {
 }
 
 test "print's JSON results: each printed line in order, the ramp's exact values, a failed card null with its error (#235)" {
+    // A parsed JSON number as an f64; NaN for anything else.
+    const jsonFloat = struct {
+        fn of(v: std.json.Value) f64 {
+            return switch (v) {
+                .integer => |i| @floatFromInt(i),
+                .float => |f| f,
+                else => nan, // else: null and the non-numbers have no value
+            };
+        }
+    }.of;
     const a = std.testing.allocator;
     const cards = [_]core.Measure{
         .{ .analysis = .tran, .name = "d", .func = .trig_targ, .first = .{ .vec = "v(a)", .val = 0.5, .rise = 1 }, .second = .{ .vec = "b", .val = 1.5, .fall = 1 } },

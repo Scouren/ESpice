@@ -411,59 +411,6 @@ fn value(s: Stream, m: core.Measure, c: *Card) f64 {
     return card.evaluate(null, m, .{ .result = empty, .analysis = .tran, .values = s.values, .done = &done }) catch nan;
 }
 
-/// Feeds `cards` a recording a row at a time through a `Stream`, keeping
-/// only the columns `markColumns` keeps for it, and checks that the values
-/// and the printout equal those over the whole recording; with `early`,
-/// stopping once every card has resolved. Returns the rows fed.
-fn expectStreamed(cards: []const core.Measure, early: bool) !usize {
-    const gpa = std.testing.allocator;
-    // A two-tone wave and a slow cosine on uneven steps, as a transient
-    // would record them.
-    const rows = 400;
-    var data: [3 * rows]f64 = undefined;
-    var t: f64 = 0;
-    for (0..rows) |i| {
-        data[3 * i ..][0..3].* = .{ t, @sin(t) + 0.5 * @sin(3.1 * t), 0.3 * @cos(0.7 * t) };
-        t += 0.05 + 0.04 * @abs(@sin(11 * t));
-    }
-    const names: []const []const u8 = &.{ "time", "v(a)", "v(b)" };
-    const full: core.Result = .{ .plotname = "t", .varnames = names, .is_complex = false, .npoints = rows, .data = &data };
-    const want = try gpa.alloc(f64, cards.len);
-    defer gpa.free(want);
-    card.evaluateOutcomes(cards, .tran, full, want, null);
-    var want_text: Writer.Allocating = .init(gpa);
-    defer want_text.deinit();
-    try @import("listing.zig").print(&want_text.writer, &want_text.writer, cards, .tran, full, null, null);
-    var keep: [3]bool = undefined;
-    rule.markColumns(cards, names, &keep, true);
-    var recorded: std.ArrayList([]const u8) = .empty;
-    defer recorded.deinit(gpa);
-    for (names, keep) |n, on| if (on) try recorded.append(gpa, n);
-    var s: Stream = try .init(gpa, cards, names, &.{ 0, 1 }, recorded.items);
-    defer s.deinit();
-    var rec: std.ArrayList(f64) = .empty;
-    defer rec.deinit(gpa);
-    var n: usize = 0;
-    while (n < rows and !(early and s.open == 0)) : (n += 1) {
-        const row = data[3 * n ..][0..3];
-        for (keep, row) |on, v| if (on) try rec.append(gpa, v);
-        s.feed(row[0], row[1..], rec.items);
-    }
-    const found = try s.measured(gpa);
-    defer gpa.free(found);
-    const streamed: core.Result = .{ .plotname = "t", .varnames = recorded.items, .is_complex = false, .npoints = n, .data = rec.items, .measured = found };
-    const got = try gpa.alloc(f64, cards.len);
-    defer gpa.free(got);
-    card.evaluateOutcomes(cards, .tran, streamed, got, null);
-    var got_text: Writer.Allocating = .init(gpa);
-    defer got_text.deinit();
-    try @import("listing.zig").print(&got_text.writer, &got_text.writer, cards, .tran, streamed, null, null);
-    errdefer std.debug.print("early {}: {d} rows, columns {any}\n{s}\n", .{ early, n, keep, got_text.written() });
-    try std.testing.expectEqualSlices(u64, @ptrCast(want), @ptrCast(got));
-    try std.testing.expectEqualStrings(want_text.written(), got_text.written());
-    return n;
-}
-
 test "Stream's device passes, fed outside it, resolve and measure as feeding it does, to the bit" {
     const gpa = std.testing.allocator;
     const last = core.measure_last;
@@ -557,6 +504,60 @@ test "Stream's device passes, fed outside it, resolve and measure as feeding it 
 }
 
 test "Stream measures each card as the whole recording does, to the bit, early stop too" {
+    // Feeds `cards` a recording a row at a time through a `Stream`, keeping
+    // only the columns `markColumns` keeps for it, and checks that the values
+    // and the printout equal those over the whole recording; with `early`,
+    // stopping once every card has resolved. Returns the rows fed.
+    const expectStreamed = struct {
+        fn run(cards: []const core.Measure, early: bool) !usize {
+            const gpa = std.testing.allocator;
+            // A two-tone wave and a slow cosine on uneven steps, as a transient
+            // would record them.
+            const rows = 400;
+            var data: [3 * rows]f64 = undefined;
+            var t: f64 = 0;
+            for (0..rows) |i| {
+                data[3 * i ..][0..3].* = .{ t, @sin(t) + 0.5 * @sin(3.1 * t), 0.3 * @cos(0.7 * t) };
+                t += 0.05 + 0.04 * @abs(@sin(11 * t));
+            }
+            const names: []const []const u8 = &.{ "time", "v(a)", "v(b)" };
+            const full: core.Result = .{ .plotname = "t", .varnames = names, .is_complex = false, .npoints = rows, .data = &data };
+            const want = try gpa.alloc(f64, cards.len);
+            defer gpa.free(want);
+            card.evaluateOutcomes(cards, .tran, full, want, null);
+            var want_text: Writer.Allocating = .init(gpa);
+            defer want_text.deinit();
+            try @import("listing.zig").print(&want_text.writer, &want_text.writer, cards, .tran, full, null, null);
+            var keep: [3]bool = undefined;
+            rule.markColumns(cards, names, &keep, true);
+            var recorded: std.ArrayList([]const u8) = .empty;
+            defer recorded.deinit(gpa);
+            for (names, keep) |n, on| if (on) try recorded.append(gpa, n);
+            var s: Stream = try .init(gpa, cards, names, &.{ 0, 1 }, recorded.items);
+            defer s.deinit();
+            var rec: std.ArrayList(f64) = .empty;
+            defer rec.deinit(gpa);
+            var n: usize = 0;
+            while (n < rows and !(early and s.open == 0)) : (n += 1) {
+                const row = data[3 * n ..][0..3];
+                for (keep, row) |on, v| if (on) try rec.append(gpa, v);
+                s.feed(row[0], row[1..], rec.items);
+            }
+            const found = try s.measured(gpa);
+            defer gpa.free(found);
+            const streamed: core.Result = .{ .plotname = "t", .varnames = recorded.items, .is_complex = false, .npoints = n, .data = rec.items, .measured = found };
+            const got = try gpa.alloc(f64, cards.len);
+            defer gpa.free(got);
+            card.evaluateOutcomes(cards, .tran, streamed, got, null);
+            var got_text: Writer.Allocating = .init(gpa);
+            defer got_text.deinit();
+            try @import("listing.zig").print(&got_text.writer, &got_text.writer, cards, .tran, streamed, null, null);
+            errdefer std.debug.print("early {}: {d} rows, columns {any}\n{s}\n", .{ early, n, keep, got_text.written() });
+            try std.testing.expectEqualSlices(u64, @ptrCast(want), @ptrCast(got));
+            try std.testing.expectEqualStrings(want_text.written(), got_text.written());
+            return n;
+        }
+    }.run;
     const last = core.measure_last;
     const sum: []const core.MeasureOp = &.{ .{ .vector = "v(a)" }, .{ .vector = "v(b)" }, .add };
     const streamed = [_]core.Measure{
