@@ -369,4 +369,5 @@ fn devicePoint(gpa: Allocator, dev: *?*gpu_lanes.GpuLanes, t: GpuTables) !void {
 test {
     _ = Sweep;
     _ = @import("segments.zig");
+    _ = op;
 }

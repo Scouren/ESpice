@@ -75,9 +75,14 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
 /// state later evals at this point expect. `iterations` sums every rung
 /// tried, saturating at the u16 maximum. Fails with error.FloatingNode when
 /// a node has no DC path to ground outside a TRANOP; non-convergence is
-/// `converged = false`, not an error. Asserts that `x.len` is `ckt.n`.
+/// `converged = false`, not an error. An error also leaves the static
+/// simulation state, with the initial step withdrawn and nothing committed.
+/// Asserts that `x.len` is `ckt.n`.
 pub fn solve(ckt: *root.Circuit, x: []f64, options: Options, nodeset: []const Ic, ic: []const Ic) !converger.Result {
     assert(x.len == ckt.n);
+    // A caller may absorb the error and solve on this circuit again
+    // (`sweep/lanes.zig` `rescue`): no later eval may re-latch.
+    errdefer endSolve(ckt, false, options);
     try beginSolve(ckt, x, options);
     const ws = try ckt.workspace();
     const gpa = ws.slv.gpa;
@@ -184,4 +189,35 @@ fn forceNodeset(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, options:
     if (ws.knobs.opdbg) std.debug.print("ladder: nodeset conv={} it={d}\n", .{ r.converged, r.iterations });
     if (!r.converged) @memcpy(x, start);
     return r.converged;
+}
+
+test "solve: an error withdraws the initial step it published" {
+    // Oracle: `endSolve`'s contract (every later eval at this circuit must
+    // not re-latch), read off `ckt.sim` after the one error a standalone
+    // solve returns by construction: a capacitor-only node outside a TRANOP.
+    const t = std.testing;
+    const Library = @import("device").Library;
+    const Builder = @import("builder").Builder;
+    const models = @import("models");
+    var lib = try Library.init(t.allocator);
+    defer lib.deinit();
+    var b = try Builder.init(t.allocator, &lib);
+    const out = try b.addNode();
+    const fl = try b.addNode();
+    try b.addDevice(models.vsource, "", &.{ .dc = 1 }, &.{}, .{ out, root.GROUND });
+    try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ out, root.GROUND });
+    // `fl` reaches only capacitors: the static rows are singular there.
+    try b.addDevice(models.capacitor, "", &.{ .c = 1e-12 }, &.{}, .{ fl, root.GROUND });
+    try b.addDevice(models.capacitor, "", &.{ .c = 1e-12 }, &.{}, .{ fl, out });
+    b.needs_tran_op = true;
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    var ckt = try root.Circuit.instantiate(&prepared, t.allocator);
+    defer ckt.deinit();
+    const x = try t.allocator.alloc(f64, ckt.n);
+    defer t.allocator.free(x);
+    ckt.setSimState(.{ .kind = .dc });
+    try t.expect(!ckt.sim.initial_step);
+    try t.expectError(error.FloatingNode, solve(&ckt, x, .{}, &.{}, &.{}));
+    try t.expect(!ckt.sim.initial_step);
 }
