@@ -22,6 +22,7 @@ const Allocator = std.mem.Allocator;
 const analysis = @import("analysis");
 const core = @import("core");
 const output = @import("output");
+const points = @import("points.zig");
 const Problem = @import("Problem.zig");
 const report = @import("report.zig");
 const requests = core.query;
@@ -160,7 +161,7 @@ pub fn releaseDelivered(self: *Problem) void {
         const id = outputs[self.released_upto];
         if (self.tangent_steps.contains(id)) continue;
         const s = self.summary(id) catch continue;
-        if (std.mem.indexOf(u8, s.plotname, "(monte=") != null) continue;
+        if (points.trialOf(self.prepared.deck.variants, self.session.query(id) catch continue) != null) continue;
         const kept: Problem.Summary = .{ .plotname = self.arena.allocator().dupe(u8, s.plotname) catch return, .npoints = s.npoints, .nvars = s.nvars };
         self.released.ensureUnusedCapacity(self.gpa, 1) catch return;
         self.session.release(id) catch continue;

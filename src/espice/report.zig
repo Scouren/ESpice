@@ -203,16 +203,20 @@ fn writeStatistics(self: *const Problem, out: *std.Io.Writer, json: bool) !void 
     if (measures.len == 0) return;
     var trials: std.ArrayList(output.Result) = .empty;
     defer trials.deinit(self.gpa);
+    // Each trial's number, parallel to `trials`.
+    var numbers: std.ArrayList(u64) = .empty;
+    defer numbers.deinit(self.gpa);
     var refused: ?core.sss.Error = null;
     inline for (.{ .tran, .ac, .dc }) |kind| {
         trials.clearRetainingCapacity();
-        try monteTrials(self.gpa, &self.session, kind, &trials);
-        for (self.runs) |*run| try monteTrials(self.gpa, &run.session, kind, &trials);
+        numbers.clearRetainingCapacity();
+        try monteTrials(self.gpa, &self.session, kind, &trials, &numbers);
+        for (self.runs) |*run| try monteTrials(self.gpa, &run.session, kind, &trials, &numbers);
         const scaled = for (self.prepared.sss) |s| {
             if (s.kind == kind) break s;
         } else null;
         if (scaled) |s| {
-            if (try writeSss(self.gpa, out, json, measures, s, trials.items)) |e| refused = refused orelse e;
+            if (try writeSss(self.gpa, out, json, measures, s, trials.items, numbers.items)) |e| refused = refused orelse e;
         } else if (trials.items.len != 0) {
             if (json) try output.writeMeasureStatistics(out, measures, kind, trials.items) else try output.printMeasureStatistics(out, measures, kind, trials.items);
         }
@@ -221,35 +225,41 @@ fn writeStatistics(self: *const Problem, out: *std.Io.Writer, json: bool) !void 
     if (refused) |e| if (!json) return e;
 }
 
-/// Appends `session`'s completed Monte Carlo trial results of `kind`.
-fn monteTrials(gpa: Allocator, session: *const Session, kind: core.query.Kind, trials: *std.ArrayList(output.Result)) !void {
+/// Appends `session`'s completed Monte Carlo trial results of `kind` to
+/// `trials`, and each one's trial number to `numbers` (`points.trialOf`).
+/// Asserts that the two lists are parallel.
+fn monteTrials(gpa: Allocator, session: *const Session, kind: core.query.Kind, trials: *std.ArrayList(output.Result), numbers: *std.ArrayList(u64)) !void {
+    assert(trials.items.len == numbers.items.len);
     for (session.outputs.items) |id| {
         const info = try session.info(id);
         // `releaseDelivered` keeps every trial.
         if (info.status != .complete or info.kind != kind or session.released(id)) continue;
+        const trial = points.trialOf(session.deck.variants, try session.query(id)) orelse continue;
         const res = try session.result(id);
-        if (std.mem.indexOf(u8, res.plotname, "(monte=") != null) try trials.append(gpa, res);
+        try trials.ensureUnusedCapacity(gpa, 1);
+        try numbers.append(gpa, trial);
+        trials.appendAssumeCapacity(res);
     }
+    assert(trials.items.len == numbers.items.len);
 }
 
 /// Counts the failures of SIGMA_SCALE card `s` over its completed `trials`
 /// (#239), fits them and writes the report; returns the fit's refusal. A
 /// trial fails when FAIL holds or reads a card without a value. Counted by
 /// subtraction, so a trial with no completed result (no convergence,
-/// cancelled) fails too.
+/// cancelled) fails too. `numbers` holds each trial's number, parallel to
+/// `trials`.
 // ponytail: every trial's result stays until the end, as plain MONTE's do;
 // reduce each to its `.meas` row on delivery if large runs need it.
-fn writeSss(gpa: Allocator, out: *std.Io.Writer, json: bool, measures: []const core.Measure, s: frontend.Sss, trials: []const output.Result) !?core.sss.Error {
+fn writeSss(gpa: Allocator, out: *std.Io.Writer, json: bool, measures: []const core.Measure, s: frontend.Sss, trials: []const output.Result, numbers: []const u64) !?core.sss.Error {
+    assert(trials.len == numbers.len);
     const m = s.monte;
     const passed = try gpa.alloc(bool, m.n * m.scales.len);
     defer gpa.free(passed);
     @memset(passed, false);
     const values = try gpa.alloc(f64, measures.len);
     defer gpa.free(values);
-    for (trials) |res| {
-        const at = std.mem.indexOf(u8, res.plotname, "(monte=").? + "(monte=".len;
-        const tail = res.plotname[at..];
-        const trial = std.fmt.parseInt(u64, tail[0 .. std.mem.indexOfNone(u8, tail, "0123456789") orelse tail.len], 10) catch continue;
+    for (trials, numbers) |res, trial| {
         if (s.scaleOf(trial) == null) continue;
         output.measureValues(measures, s.kind, res, values);
         passed[@intCast(trial - m.first)] = !try s.fails(gpa, values);

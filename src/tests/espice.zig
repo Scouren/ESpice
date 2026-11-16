@@ -3984,3 +3984,24 @@ test "a sweep names a source, never the .param of the same name (P3-056)" {
         try t.expectApproxEqAbs(@as(f64, 5), row[try columnIndex(r, "v(b)")], 1e-12);
     }
 }
+
+test "Monte Carlo statistics count trials by their row's kind, never by a parameter's name" {
+    // Oracle: the deck. A `.step` over a parameter that happens to be named
+    // `monte` runs three sizing points and no Monte Carlo trial, so there is
+    // no statistics block; each point's delay is R C ln 2 (hand derivation).
+    // Red at b788538d: the three points were read as trials (`n: 3`),
+    // because their plot names hold "(monte=" (confirmed by deck run).
+    var text: std.Io.Writer.Allocating = .init(t.allocator);
+    defer text.deinit();
+    var json: std.Io.Writer.Allocating = .init(t.allocator);
+    defer json.deinit();
+    const source = "step named monte\n.param monte=1k\nV1 in 0 PWL(0 0 1p 1)\nR1 in out {monte}\nC1 out 0 1n\n.tran 10n 6u\n.step param monte list 1k 2k 3k\n.meas tran tc WHEN v(out)=0.5 RISE=1\n.end\n";
+    try measuresJson(.{ .bytes = .{ .data = source, .origin = "stepmonte.sp" } }, &text, &json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json.written(), .{});
+    defer parsed.deinit();
+    const results = jsonResults(parsed);
+    try t.expectEqual(@as(usize, 3), results.len);
+    for (results, [_]f64{ 1e3, 2e3, 3e3 }) |r, rv| try t.expectApproxEqRel(rv * 1e-9 * @log(2.0), jsonFloat(r.object.get("value").?), 1e-3);
+    try t.expectEqual(@as(usize, 0), parsed.value.object.get("statistics").?.array.items.len);
+    try t.expect(std.mem.indexOf(u8, text.written(), "Monte Carlo statistics") == null);
+}

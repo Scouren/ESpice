@@ -17,6 +17,7 @@
 //! - `pub fn pointTangents(self: *const Problem, first: QueryId, count: usize, names: []const []const u8, out: []f64) !void`
 //! - `pub fn variantOf(job: Query) ?u32`
 //! - `pub fn tempOf(job: Query) ?f64`
+//! - `pub fn trialOf(variants: core.Variants, job: Query) ?u64`
 //! - `pub fn block(session: *const Session, id: QueryId, k: usize) !output.Result`
 
 const std = @import("std");
@@ -365,6 +366,23 @@ pub fn tempOf(job: Query) ?f64 {
     return switch (job) {
         inline else => |o| o.tol.temp_c,
     };
+}
+
+/// The Monte Carlo trial number `job` runs, read off its row of `variants`:
+/// the row's kind is `monte` and its label is the trial alone (`monte=3`).
+/// Null for the nominal circuit, for a row of any other kind (a `.step`
+/// over a parameter named `monte` is no trial), and for a trial of an
+/// `.alter` run (`alter=1, monte=3`), whose statistics need a run label
+/// that neither the printed block nor `espice-measures/1` has. Asserts
+/// that a trial row's axis is its trial number, a whole number from 0.
+pub fn trialOf(variants: core.Variants, job: Query) ?u64 {
+    const v = variantOf(job) orelse return null;
+    if (variants.kindAt(v) != .monte) return null;
+    if (!std.mem.startsWith(u8, variants.labelAt(v), "monte=")) return null;
+    const axis = variants.axisAt(v);
+    assert(axis >= 0);
+    assert(axis == @trunc(axis));
+    return @intFromFloat(axis);
 }
 
 /// Block `k` of query `id`'s result: its own run at 0, else the prediction
