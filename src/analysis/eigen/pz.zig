@@ -181,6 +181,7 @@ const TestLadder = struct {
 /// columns.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const a = ctx.allocator;
+    assert(ctx.x_op.len >= ctx.circuit.n);
     var res = try solve(ctx.circuit, ctx.x_op, opts, ctx.scratch_allocator);
 
     defer res.deinit();
@@ -214,6 +215,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
             col += 1;
         }
     }
+    assert(col == nvars);
     return .{ .plotname = plotname, .varnames = names, .is_complex = true, .npoints = 1, .data = data };
 }
 
@@ -236,6 +238,8 @@ fn solve(
     allocator: std.mem.Allocator,
 ) !Roots {
     const n: usize = ckt.n;
+    assert(n >= 1); // Row 0 is the ground clamp.
+    assert(x_op.len >= n);
 
     try ckt.linearizeAc(x_op);
 
@@ -285,6 +289,8 @@ fn solve(
 /// Every finite root of the dense row-major pencil (`g`, `c`), both n×n and
 /// destroyed. Errors as `solve`.
 fn denseRoots(n: usize, g: []f64, c: []f64, options: Options, allocator: std.mem.Allocator) !Roots {
+    assert(g.len == n * n);
+    assert(c.len == n * n);
     const arena = try allocator.alloc(f64, 2 * n * n + 2 * n);
     defer allocator.free(arena);
     const piv = try allocator.alloc(u32, n);
@@ -328,6 +334,8 @@ fn denseRoots(n: usize, g: []f64, c: []f64, options: Options, allocator: std.mem
 
 /// Poles from A = −G⁻¹C, in a list owned by `allocator`.
 fn poleRoots(w: *Work, options: Options, allocator: std.mem.Allocator) ![]Complex {
+    assert(w.m.len == w.n * w.n);
+    assert(w.eigs.len >= w.n);
     @memcpy(w.m, w.g);
     try dense_lu.factorize(w.n, w.m, w.piv);
     buildA(w);
@@ -358,6 +366,8 @@ fn poleRoots(w: *Work, options: Options, allocator: std.mem.Allocator) ![]Comple
 /// LU in `w.m`.
 fn buildA(w: *Work) void {
     const n = w.n;
+    assert(w.col.len == n);
+    assert(w.sol.len == n);
     for (0..n) |j| {
         for (0..n) |r| w.col[r] = w.c[r * n + j];
         dense_lu.solveFactored(n, w.m, w.piv, w.col, w.sol);
@@ -375,6 +385,11 @@ fn buildA(w: *Work) void {
 /// clamp `v(0) = 0`, and never takes a stamp.
 fn numeratorPencil(w: *Work, o: Options) void {
     const n = w.n;
+    assert(o.out_pos < n);
+    assert(o.out_neg < n);
+    assert(o.drive_branch < n);
+    assert(o.in_pos < n);
+    assert(o.in_neg < n);
     if (o.out_neg != GROUND) {
         for (0..n) |r| {
             w.g[r * n + o.out_neg] += w.g[r * n + o.out_pos];

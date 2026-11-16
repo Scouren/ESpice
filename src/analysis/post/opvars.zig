@@ -22,6 +22,7 @@
 //! - `pub fn publish(a: Allocator, scratch: Allocator, circuit: *const Circuit, deck: *const Deck, res: Result, job: Query) !Result`
 
 const std = @import("std");
+const assert = std.debug.assert;
 const core = @import("core");
 const abi = @import("device").abi;
 const dense_lu = @import("solver").dense_lu;
@@ -103,7 +104,7 @@ const Replay = struct {
     /// seeds its history; at a later row it advances `i` over them under
     /// `step`, as `Sim.end` advances its own (`integrator.advanceCurrent`).
     fn advance(r: *Replay, q: []const f64, step: ?Closed) void {
-        std.debug.assert(q.len == r.i.len);
+        assert(q.len == r.i.len);
         const s = step orelse {
             for (r.ring) |h| @memcpy(h, q);
             @memset(r.i, 0);
@@ -112,7 +113,7 @@ const Replay = struct {
         std.mem.rotate([]f64, &r.ring, r.ring.len - 1);
         @memcpy(r.ring[0], q);
         const k = integrator.order(s.method);
-        std.debug.assert(k + 1 <= r.ring.len);
+        assert(k + 1 <= r.ring.len);
         if (k >= 3) integrator.gearHistory(r.g, r.ring[0 .. k + 1], s.k.ag);
         integrator.advanceCurrent(s.method, r.i, r.ring[0], r.ring[1], if (k >= 3) r.g else r.ring[2], s.k.c);
     }
@@ -126,8 +127,8 @@ const Replay = struct {
 /// Asserts that `res` is `[scale] ++ deck.opvar_probes`, and that its
 /// steps, if any, number its rows.
 pub fn publish(a: std.mem.Allocator, scratch: std.mem.Allocator, circuit: *const types.Circuit, deck: *const core.Deck, res: types.Result, job: core.query.Query) !types.Result {
-    std.debug.assert(res.varnames.len == deck.opvar_probes.len or res.varnames.len == deck.opvar_probes.len + 1);
-    std.debug.assert(res.steps.len == 0 or res.steps.len == res.npoints);
+    assert(res.varnames.len == deck.opvar_probes.len or res.varnames.len == deck.opvar_probes.len + 1);
+    assert(res.steps.len == 0 or res.steps.len == res.npoints);
     const scale = res.varnames.len - deck.opvar_probes.len;
     const kept = scale + deck.probes.len;
     const names = try a.alloc([]const u8, kept + deck.opvars.len);
@@ -136,7 +137,7 @@ pub fn publish(a: std.mem.Allocator, scratch: std.mem.Allocator, circuit: *const
     // `validateDeck` refused a `.tran` whose rows no replay serves a
     // transient value over (`error.UnreplayedOpVar`); a kept one keeps its
     // steps (`Executor.create`).
-    if (job == .tran) for (deck.opvars) |v| std.debug.assert(!v.dynamic or ((v.charging or v.companion != null) and
+    if (job == .tran) for (deck.opvars) |v| assert(!v.dynamic or ((v.charging or v.companion != null) and
         (res.data.len == 0 or res.steps.len == res.npoints) and job.tran.t_start <= 0 and !job.tran.uic and !job.tran.snapshot));
     const run: Run = .{
         .swept = if (job == .dc) switch (job.dc.target) {
@@ -162,11 +163,11 @@ pub fn publish(a: std.mem.Allocator, scratch: std.mem.Allocator, circuit: *const
 /// `steps` reached, its coefficients from that step and the ones before it
 /// as `Sim.begin` took them from its own history.
 fn closed(steps: []const core.Step, j: usize, xmu: f64) Closed {
-    std.debug.assert(j >= 1 and j < steps.len);
+    assert(j >= 1 and j < steps.len);
     const s = steps[j];
     // A run starts at order 1 and climbs one order per accepted step at
     // most, so the history a step reads never reaches row 0.
-    std.debug.assert(integrator.order(s.method) <= j);
+    assert(integrator.order(s.method) <= j);
     var dts: [7]f64 = @splat(s.h);
     for (dts[0..@min(dts.len, j)], 0..) |*d, i| d.* = steps[j - i].h;
     return .{ .method = s.method, .k = integrator.stepCoeffs(s.method, &dts, xmu) };
@@ -179,8 +180,8 @@ fn columns(a: std.mem.Allocator, scratch: std.mem.Allocator, circuit: *const typ
     const w_in = scale + deck.opvar_probes.len;
     const kept = scale + deck.probes.len;
     const w_out = kept + deck.opvars.len;
-    std.debug.assert(in.len == rows * w_in);
-    std.debug.assert(run.steps.len == 0 or rows % run.steps.len == 0);
+    assert(in.len == rows * w_in);
+    assert(run.steps.len == 0 or rows % run.steps.len == 0);
     const out = try a.alloc(f64, rows * w_out);
     if (rows == 0) return out;
     var n_max: usize = 0;
@@ -203,7 +204,7 @@ fn columns(a: std.mem.Allocator, scratch: std.mem.Allocator, circuit: *const typ
     defer scratch.free(replays);
     var replay_off: usize = 0;
     for (deck.opvars, replays) |v, *r| r.* = .init(replay_store, &replay_off, if (v.charging) v.ports else 0);
-    std.debug.assert(replay_off == n_replay);
+    assert(replay_off == n_replay);
     // A parameter keeps the run's value over every row; the swept one reads
     // each point's scale value.
     const fixed = try scratch.alloc(f64, deck.opvars.len);
@@ -264,13 +265,13 @@ fn value(b: abi.Batch, v: core.OpVar, x: []const f64, reals: []f64, ints: []u32,
     };
     b.hooks.local_eval.?(b.ctx, x, v.index, ev);
     if (v.own) |k| {
-        std.debug.assert(!v.charging);
+        assert(!v.charging);
         const c = v.companion orelse return ev.vars[k];
         const s = step orelse return ev.vars[k];
         return ev.vars[k] + s.k.c.ag0 * ev.vars[c];
     }
-    std.debug.assert(v.param == null and v.companion == null);
-    std.debug.assert(ports >= 2 and ports <= n);
+    assert(v.param == null and v.companion == null);
+    assert(ports >= 2 and ports <= n);
     merge(n, ev);
     if (v.charging) {
         rp.advance(ev.q[0..ports], step);
@@ -341,7 +342,7 @@ fn rootOf(root: []const u32, u: usize) usize {
     var r = u;
     var hops: usize = 0;
     while (root[r] != r) : (hops += 1) {
-        std.debug.assert(hops < root.len);
+        assert(hops < root.len);
         r = root[r];
     }
     return r;

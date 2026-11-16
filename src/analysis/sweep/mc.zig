@@ -205,3 +205,58 @@ test draw {
     try std.testing.expect(a != draw(7, 3, 2));
     try std.testing.expect(a != draw(8, 3, 1));
 }
+
+test "run: a zero-variation trial lands where the operating point lands under .nodeset" {
+    // Oracle: hand derivation on two cross-coupled resistor-load mos1
+    // inverters (vto = 1, kp = 1e-3, W/L = 1, 10 kOhm to 5 V). The rows
+    // `.nodeset v(q)=5 v(qb)=0` pick M1 off, so v(q) = 5, and M2 in triode:
+    // 1e-3 (4 v - v^2 / 2) = (5 - v) / 1e4, so v(qb) = (41 - sqrt(1581)) / 10
+    // = 0.123821 (ngspice 44.2 `.op` on the same deck: 5.000000, 0.1238205).
+    // The state the rows steer away from is the metastable v(q) = v(qb) = 1.8.
+    const t = std.testing;
+    const Library = @import("device").Library;
+    const Builder = @import("builder").Builder;
+    const models = @import("models");
+    const Ic = @import("core").Ic;
+    const gpa = t.allocator;
+    var lib = try Library.init(gpa);
+    defer lib.deinit();
+    var b = try Builder.init(gpa, &lib);
+    const vdd = try b.addNode();
+    const q = try b.addNode();
+    const qb = try b.addNode();
+    try b.addDevice(models.vsource, "", &.{ .dc = 5 }, &.{}, .{ vdd, root.GROUND });
+    try b.addDevice(models.resistor, "", &.{ .r = 1e4 }, &.{}, .{ vdd, q });
+    try b.addDevice(models.resistor, "", &.{ .r = 1e4 }, &.{}, .{ vdd, qb });
+    try b.addDevice(models.mos1, "", &.{ .vto = 1, .kp = 1e-3 }, &.{}, .{ q, qb, root.GROUND, root.GROUND });
+    try b.addDevice(models.mos1, "", &.{ .vto = 1, .kp = 1e-3 }, &.{}, .{ qb, q, root.GROUND, root.GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    var ckt = try root.Circuit.instantiate(&prepared, gpa);
+    defer ckt.deinit();
+    const x = try gpa.alloc(f64, ckt.n);
+    defer gpa.free(x);
+    const nodeset = [_]Ic{ .{ .node = q, .value = 5 }, .{ .node = qb, .value = 0 } };
+    try t.expect((try @import("../dc/op.zig").solve(&ckt, x, .{}, &nodeset, &.{})).converged);
+    try t.expectApproxEqAbs(@as(f64, 5), x[q], 1e-5);
+    try t.expectApproxEqAbs(@as(f64, 0.123821), x[qb], 1e-5);
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const probes = [_]u32{ q, qb };
+    const ctx: root.RunCtx = .{
+        .circuit = &ckt,
+        .x_op = x,
+        .probes = &probes,
+        .source_node = vdd,
+        .source_branch = 0,
+        .nodeset = &nodeset,
+        .allocator = arena.allocator(),
+        .scratch_allocator = gpa,
+    };
+    const r = try run(&ctx, .{ .n_trials = 1, .variation = 0 });
+    try t.expectEqual(@as(usize, 1), r.npoints);
+    // The row: run, v(q), v(qb).
+    try t.expectApproxEqAbs(@as(f64, 5), r.data[1], 1e-5);
+    try t.expectApproxEqAbs(@as(f64, 0.123821), r.data[2], 1e-5);
+}

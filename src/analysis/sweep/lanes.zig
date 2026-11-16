@@ -2,8 +2,10 @@
 //! sharing the circuit pattern and one Newton workspace. Every lane starts
 //! cold, or from one fixed `warm` reference (the nominal OP), never from
 //! another lane, so a lane is the same whichever lanes run beside it and
-//! the session can run each as its own row (#213). A lane keeps only its
-//! probe values. `.mc` and `.temp` are the two sweeps (`M`): each supplies
+//! the session can run each as its own row (#213). A cold lane of a deck
+//! with `.nodeset` rows is the operating point's own solve, which forces
+//! them, as `.op` and a cold `.dc` point do. A lane keeps only its probe
+//! values. `.mc` and `.temp` are the two sweeps (`M`): each supplies
 //! `Options`, `Setup`, `setup`, `range`, `warm` and `publish`.
 //! In: a sweep's installer and its lanes. Out: each lane's Newton result
 //! and probe row, published by `M`.
@@ -21,6 +23,7 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const solver = @import("solver");
 const converger = solver.converger;
+const Ic = @import("core").Ic;
 const root = @import("../types.zig");
 const op = @import("../dc/op.zig");
 
@@ -61,7 +64,7 @@ pub fn run(comptime M: type, ctx: *const root.RunCtx, opts: M.Options) !root.Res
     const results = try scratch.alloc(converger.Result, range.count);
     defer scratch.free(results);
 
-    try solveLanes(ctx.circuit, &setup, range.first, ctx.probes, rows, results, newtonOptions(opts), ladderOptions(opts), M.warm(ctx, opts), scratch);
+    try solveHeld(ctx.circuit, &setup, range.first, ctx.probes, rows, results, newtonOptions(opts), ladderOptions(opts), M.warm(ctx, opts), ctx.nodeset, scratch);
     return M.publish(ctx, opts, range.first, rows, results);
 }
 
@@ -74,8 +77,9 @@ pub fn run(comptime M: type, ctx: *const root.RunCtx, opts: M.Options) !root.Res
 /// starts from `warm` when given, else cold, and one its plain Newton
 /// leaves unconverged takes the operating-point ladder under `ladder`. What
 /// escapes is cancellation, a recompute's error.TopologyChanged and
-/// allocation failure. Asserts that `rows.len == results.len * probes.len`
-/// and that `warm`, when given, is `ckt.n` long.
+/// allocation failure. Forces no `.nodeset` row: `run` passes the deck's.
+/// Asserts that `rows.len == results.len * probes.len` and that `warm`,
+/// when given, is `ckt.n` long.
 pub fn solveLanes(
     ckt: *root.Circuit,
     setup: anytype,
@@ -88,32 +92,9 @@ pub fn solveLanes(
     warm: ?[]const f64,
     scratch: Allocator,
 ) !void {
-    // The original error is the one returned; a failed restore only reports.
-    errdefer {
-        setup.restore() catch |e| std.log.warn("sweep: restoring the nominal parameters failed: {s}", .{@errorName(e)});
-        ckt.recompute() catch |e| std.log.warn("sweep: recompute after the restore failed: {s}", .{@errorName(e)});
-    }
     assert(rows.len == results.len * probes.len);
-    const n: usize = ckt.n;
-    if (warm) |w| assert(w.len == n);
-    const x = try scratch.alloc(f64, n);
-    defer scratch.free(x);
-
-    const ws = try ckt.workspace();
-    for (results, 0..) |*result, i| {
-        if (i != 0) try ckt.checkpoint(.{ .phase = .sweep, .completed = i, .total = results.len });
-        try install(ckt, setup, first + i, x, warm);
-        result.* = converger.run(ckt, ws, x, 0, opts, root.EvalHook{}) catch |err| switch (err) {
-            error.QueryCancelled, error.OutOfMemory => return err,
-            else => unconverged, // A numerical failure marks the lane unconverged.
-        };
-        if (!result.converged) result.* = try rescue(ckt, x, warm, ladder);
-        if (result.converged) for (probes, rows[i * probes.len ..][0..probes.len]) |node, *out| {
-            out.* = x[node];
-        };
-    }
-    try setup.restore();
-    try ckt.recompute();
+    if (warm) |w| assert(w.len == ckt.n);
+    return solveHeld(ckt, setup, first, probes, rows, results, opts, ladder, warm, &.{}, scratch);
 }
 
 /// The lane rows of one batch, row l solving lane `opts[l].lane` on
@@ -121,9 +102,11 @@ pub fn solveLanes(
 /// as it would alone, the Newtons run W wide (`solveBatch`), and each row
 /// publishes its own result into `out[l]`. A lane's own install or publish
 /// error is its outcome; the batch's (out of memory, a cancel) is every
-/// lane's. The circuits keep their lanes' params: nothing reads a lane
-/// row's circuit after it. Asserts 1 <= `ctxs.len` <= W, that `opts` and
-/// `out` match it, and that every `opts[l].lane` is set.
+/// lane's. Cold lanes of a deck with `.nodeset` rows skip the W-wide
+/// Newton and each take the operating point's own solve, as in `run`. The
+/// circuits keep their lanes' params: nothing reads a lane row's circuit
+/// after it. Asserts 1 <= `ctxs.len` <= W, that `opts` and `out` match it,
+/// and that every `opts[l].lane` is set.
 pub fn runBatch(comptime W: usize, comptime M: type, ctxs: []const root.RunCtx, opts: []const M.Options, out: []LaneOutcome) void {
     const g = ctxs.len;
     assert(g >= 1);
@@ -159,7 +142,12 @@ pub fn runBatch(comptime W: usize, comptime M: type, ctxs: []const root.RunCtx, 
     var gathered: [W][]f64 = undefined;
     for (live[0..n_live], gathered[0..n_live]) |l, *x| x.* = xs[l];
     var results: [W]converger.Result = undefined;
-    const solved: LaneError!void = if (n_live == 0) {} else solveBatch(W, ckts[0..n_live], gathered[0..n_live], newtonOptions(opts[0]), results[0..n_live], ctxs[live[0]].scratch_allocator);
+    // Every row of a batch is one deck's, so the first live row decides for
+    // all whether the plain Newton runs (`solveHeld`).
+    const plain = n_live != 0 and (ctxs[live[0]].nodeset.len == 0 or M.warm(&ctxs[live[0]], opts[live[0]]) != null);
+    for (live[0..n_live]) |l| assert((ctxs[l].nodeset.len == 0) == (ctxs[live[0]].nodeset.len == 0));
+    if (!plain) @memset(results[0..n_live], unconverged);
+    const solved: LaneError!void = if (!plain) {} else solveBatch(W, ckts[0..n_live], gathered[0..n_live], newtonOptions(opts[0]), results[0..n_live], ctxs[live[0]].scratch_allocator);
     for (live[0..n_live], results[0..n_live]) |l, r| {
         const ctx = &ctxs[l];
         const scratch = ctx.scratch_allocator;
@@ -171,7 +159,7 @@ pub fn runBatch(comptime W: usize, comptime M: type, ctxs: []const root.RunCtx, 
             out[l] = err;
             continue;
         }
-        const res = if (r.converged) r else rescue(ctx.circuit, xs[l], M.warm(ctx, opts[l]), ladderOptions(opts[l])) catch |err| {
+        const res = if (r.converged) r else rescue(ctx.circuit, xs[l], M.warm(ctx, opts[l]), ladderOptions(opts[l]), ctx.nodeset) catch |err| {
             out[l] = err;
             continue;
         };
@@ -189,6 +177,52 @@ pub fn runBatch(comptime W: usize, comptime M: type, ctxs: []const root.RunCtx, 
 }
 
 // ---- private ----
+
+/// `solveLanes` with the deck's `.nodeset` rows. A cold lane of a deck that
+/// has them skips the plain Newton and takes the operating point's own
+/// solve (`rescue`), which forces them; without them, or from `warm`, a
+/// lane solves as `solveLanes` states.
+fn solveHeld(
+    ckt: *root.Circuit,
+    setup: anytype,
+    first: usize,
+    probes: []const u32,
+    rows: []f64,
+    results: []converger.Result,
+    opts: converger.Options,
+    ladder: op.Options,
+    warm: ?[]const f64,
+    nodeset: []const Ic,
+    scratch: Allocator,
+) !void {
+    // The original error is the one returned; a failed restore only reports.
+    errdefer {
+        setup.restore() catch |e| std.log.warn("sweep: restoring the nominal parameters failed: {s}", .{@errorName(e)});
+        ckt.recompute() catch |e| std.log.warn("sweep: recompute after the restore failed: {s}", .{@errorName(e)});
+    }
+    assert(rows.len == results.len * probes.len);
+    const n: usize = ckt.n;
+    if (warm) |w| assert(w.len == n);
+    const x = try scratch.alloc(f64, n);
+    defer scratch.free(x);
+
+    const ws = try ckt.workspace();
+    const plain = warm != null or nodeset.len == 0;
+    for (results, 0..) |*result, i| {
+        if (i != 0) try ckt.checkpoint(.{ .phase = .sweep, .completed = i, .total = results.len });
+        try install(ckt, setup, first + i, x, warm);
+        result.* = if (!plain) unconverged else converger.run(ckt, ws, x, 0, opts, root.EvalHook{}) catch |err| switch (err) {
+            error.QueryCancelled, error.OutOfMemory => return err,
+            else => unconverged, // A numerical failure marks the lane unconverged.
+        };
+        if (!result.converged) result.* = try rescue(ckt, x, warm, ladder, nodeset);
+        if (result.converged) for (probes, rows[i * probes.len ..][0..probes.len]) |node, *out| {
+            out.* = x[node];
+        };
+    }
+    try setup.restore();
+    try ckt.recompute();
+}
 
 /// The Newton options every lane solves with: `.dc`'s, at its itl2.
 fn newtonOptions(opts: anytype) converger.Options {
@@ -218,14 +252,16 @@ fn start(ckt: *root.Circuit, x: []f64, warm: ?[]const f64) void {
     }
 }
 
-/// A lane whose plain Newton failed: the operating-point ladder from the
-/// lane's own start, as a `.dc` point whose warm Newton fails cold-starts
-/// through it. Its numerical failure is a non-converged result.
-fn rescue(ckt: *root.Circuit, x: []f64, warm: ?[]const f64, ladder: op.Options) !converger.Result {
+/// A lane whose plain Newton failed or was skipped: the operating point's
+/// solve from the lane's own start, forcing the `nodeset` rows, as a `.dc`
+/// point whose warm Newton fails cold-starts through it. Its numerical
+/// failure is a non-converged result.
+fn rescue(ckt: *root.Circuit, x: []f64, warm: ?[]const f64, ladder: op.Options, nodeset: []const Ic) !converger.Result {
+    assert(x.len == ckt.n);
     start(ckt, x, warm);
     var o = ladder;
     o.warm_start = warm != null;
-    return op.solve(ckt, x, o, &.{}, &.{}) catch |err| switch (err) {
+    return op.solve(ckt, x, o, nodeset, &.{}) catch |err| switch (err) {
         error.QueryCancelled, error.OutOfMemory => |e| return e,
         else => unconverged, // A numerical failure leaves the lane unconverged.
     };

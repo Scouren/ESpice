@@ -87,7 +87,7 @@ pub fn init(s: *Sweep, ctx: *const root.RunCtx, opts: Options) !void {
     // name a resistor.
     const t = try targetRef(ckt, opts.target);
     const whole = if (opts.points.len > 0) opts.points.len else sweepCount(opts.start, opts.stop, opts.step);
-    const part: Options.Segment = if (opts.lane) |l| unsplit(opts).segment(l) else .{ .first = 0, .len = whole };
+    const part: Options.Segment = if (opts.lane) |l| opts.segment(l) else .{ .first = 0, .len = whole };
     assert(part.first + part.len <= whole);
     // A temperature sweep at either level writes every Model row's
     // temperature; `deinit` puts the netlist's back.
@@ -292,13 +292,6 @@ fn keepSeam(s: *const Sweep, pt: usize, converged: bool) void {
         const dst = s.ctx.seam[half * n ..][0..n];
         if (converged) @memcpy(dst, s.sol()) else @memset(dst, std.math.nan(f64));
     };
-}
-
-/// `opts` as the whole sweep, which its segment rows split.
-fn unsplit(opts: Options) Options {
-    var whole = opts;
-    whole.lane = null;
-    return whole;
 }
 
 /// Point `pt` of the current block is the deck's operating point: the first
