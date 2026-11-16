@@ -86,11 +86,9 @@ pub const max_split = 1 << 16;
 pub fn sameLaneJob(a: requests.Query, b: requests.Query) bool {
     return switch (a) {
         // HB's GPU provider owns its Newton rounds; it is deliberately not
-        // CPU-batchable, so ordinary CPU query workers remain independent.
-        .hb => |o| b == .hb and sameDeep(stripTol(o), stripTol(b.hb)),
-        // The AC family's list is `execution.freqLaneKind`'s; keep the two adjacent in review.
-        inline .op, .dc, .mc, .temp, .tran, .pss, .ac, .noise, .sp, .stb, .lstb, .acxf, .tf, .dcxf, .dcinc, .sens, .dcmatch, .dcsens, .acmatch => |o, tag| b == tag and batchable(b) and sameDeep(stripTol(o), stripTol(@field(b, @tagName(tag)))),
-        else => false,
+        // CPU-batchable (`batchable`), so ordinary CPU query workers remain
+        // independent, yet its rows share a GPU batch.
+        inline else => |o, tag| b == tag and (tag == .hb or batchable(b)) and sameDeep(stripTol(o), stripTol(@field(b, @tagName(tag)))),
     };
 }
 

@@ -36,6 +36,7 @@ const assert = std.debug.assert;
 const core = @import("core");
 const requests = core.query;
 const execution = @import("executor.zig");
+const dispatch = @import("dispatch.zig");
 const progress = @import("worker.zig");
 const session = @import("session.zig");
 const jobs_mod = @import("session_jobs.zig");
@@ -166,16 +167,14 @@ pub fn lead(self: *Session, i: usize, peers: []const usize) ?*execution.Executor
 /// `staticWide` row: under `Config.gpu_lanes` it gathers as GPU lanes.
 /// A row `shareWithHost` gave the CPU already has its executor.
 pub fn gpuLaned(self: *const Session, i: usize) bool {
-    const kind = self.kindAt(i);
-    return (kind == .tran or kind == .pss or kind == .hb or execution.gpuFreqLaneKind(kind) or self.staticWide(i)) and
-        self.rows.items(.executor)[i] == null;
+    const gpu = dispatch.facts.get(self.kindAt(i)).gpu;
+    return (gpu == .wave or gpu == .freq or self.staticWide(i)) and self.rows.items(.executor)[i] == null;
 }
 
 /// Row i is an operating point or `.dc` sweep that batches as GPU
 /// lanes (`Config.gpu_static`).
 pub fn staticWide(self: *const Session, i: usize) bool {
-    const job = self.kindAt(i);
-    return self.config.gpu_static and (job == .op or job == .dc);
+    return self.config.gpu_static and dispatch.facts.get(self.kindAt(i)).gpu == .static;
 }
 
 /// The GPU lane form of `gather`: up to `gpu_lane_cap - 1` ready,

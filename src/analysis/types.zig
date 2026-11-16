@@ -77,7 +77,8 @@ pub const RunCtx = struct {
     emir_ports: []const u32 = &.{},
     /// The leading frequency sweep's solutions, solved up front by a lane
     /// batch (`Executor.runFreqLanes`) as `freq.solveAll` lays them out;
-    /// `.ac`, `.acxf`, `.stb` and `.noise` replay them (`freq.Stream.pre`).
+    /// `.ac`, `.noise`, `.sp`, `.stb`, `.lstb` and `.acxf`, the kinds with a
+    /// `plan`, replay them (`freq.Stream.pre`).
     /// Empty: solve live.
     freq_pre: []const f64 = &.{},
     /// A `.dc` segment's (`Dc.lane`) seam solutions, `2 * circuit.n`

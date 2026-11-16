@@ -1,7 +1,6 @@
 //! Per-Problem execution settings every query shares, and the decisions
 //! that read only them: which backend is usable, how many lanes a batch
-//! takes, which kinds batch as lanes, and the thread pool large queries
-//! borrow from.
+//! takes, and the thread pool large queries borrow from.
 //! In: the facade's settings. Out: `Config` and its derived answers.
 //! Cites #13 (diagnostics channel), #138, #211; dev/analysis/refactoring.md.
 //!
@@ -13,12 +12,9 @@
 //! - `pub fn validateBackend(config: Config) error{GpuBackendUnavailable, InvalidThreadCount}!void`
 //! - `pub fn lanesOn(config: Config) bool`
 //! - `pub fn batchWidth(config: Config) u32`
-//! - `pub fn freqLaneKind(kind: requests.Kind) bool`
-//! - `pub fn gpuFreqLaneKind(kind: requests.Kind) bool`
 
 const std = @import("std");
 const assert = std.debug.assert;
-const requests = @import("core").query;
 const types = @import("types.zig");
 const gpu = @import("gpu/context.zig");
 const Machine = @import("machine.zig").Machine;
@@ -194,23 +190,4 @@ pub fn batchWidth(config: Config) u32 {
     if (config.gpu_lanes) return config.gpu_lane_cap;
     if (lanesOn(config) and config.backend == .cpu and config.device_threads == 1 and !config.timing_in_depth) return lane_width;
     return 1;
-}
-
-/// The AC-family kinds a lane batch runs (`runFreqLanes`): small-signal
-/// analyses at their own operating point, each lane bitwise its query run
-/// alone (lane-batched-simulation.md §6, the AC family rows).
-pub fn freqLaneKind(kind: requests.Kind) bool {
-    return switch (kind) {
-        .ac, .noise, .sp, .stb, .lstb, .acxf, .tf, .dcxf, .dcinc, .sens, .dcmatch, .dcsens, .acmatch => true,
-        else => false,
-    };
-}
-
-/// Sweeps with a GPU (point, frequency) provider. LSTB margins keep their
-/// live solvers across the leading sweep and crossover refinements.
-pub fn gpuFreqLaneKind(kind: requests.Kind) bool {
-    return switch (kind) {
-        .ac, .noise, .sp, .stb, .lstb, .acxf => true,
-        else => false,
-    };
 }
