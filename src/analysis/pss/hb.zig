@@ -18,6 +18,7 @@
 //! - `pub const Spectrum = struct { status: SolveResult, f0: f64 }`
 //! - `pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void`
 //! - `pub fn solveSpectrum(ckt: *root.Circuit, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
+//! - `pub fn solveSpectrumAt(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
 //! - `pub fn solveOscillator(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
 //! - `pub fn orbit(x_hat: []const f64, n: usize, f0: f64, n_samples: usize, converged: bool, allocator: std.mem.Allocator) !pac.Orbit`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
@@ -69,7 +70,15 @@ pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome)
     mhb.runGpuLanes(ctxs, grouped_options, out);
 }
 
-/// Harmonic balance from the DC operating point, keeping every unknown's
+/// `solveSpectrumAt` with no operating point given: a driven solve then
+/// finds its DC point here, from zero (`mhb.dcSeed`). For a caller that
+/// holds no session operating point; its callee makes every check.
+pub fn solveSpectrum(ckt: *root.Circuit, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum {
+    return solveSpectrumAt(ckt, &.{}, x_hat, ppv, options, allocator);
+}
+
+/// Harmonic balance from the DC operating point `x_dc` (a driven solve
+/// seeds its DC coefficients with it, `mhb.dcSeed`), keeping every unknown's
 /// spectrum: `x_hat` (n * (2*n_harmonics+1), caller-owned) receives
 /// node-major blocks x_hat[node*nf..][0..nf] = [dc, cos_1, sin_1, ...,
 /// cos_K, sin_K], the last iterate when Newton does not converge. `orbit`
@@ -91,8 +100,9 @@ pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome)
 /// QueryCancelled from the per-iteration checkpoint, and error.Singular
 /// when the dense spectral Jacobian does not factor (a large driven
 /// circuit fails as `mhb.solve` instead).
-pub fn solveSpectrum(
+pub fn solveSpectrumAt(
     ckt: *root.Circuit,
+    x_dc: []const f64,
     x_hat: []f64,
     ppv: []f64,
     options: Options,
@@ -108,7 +118,7 @@ pub fn solveSpectrum(
     std.debug.assert(ppv.len == 0 or (ppv.len == total_unknowns and options.osc_node != root.GROUND));
     std.debug.assert(options.osc_node == root.GROUND or nh > 0);
     if (options.osc_node == root.GROUND and useGmres(n, nf))
-        return .{ .status = try mhb.solveOneTone(ckt, x_hat, options, allocator), .f0 = options.f0 };
+        return .{ .status = try mhb.solveOneToneAt(ckt, x_dc, x_hat, options, allocator), .f0 = options.f0 };
 
     var period: f64 = 1.0 / options.f0;
     var omega0: f64 = 2.0 * std.math.pi * options.f0;
@@ -159,7 +169,7 @@ pub fn solveSpectrum(
     const gs = take(arena, &off, 2 * nh + 1);
     std.debug.assert(off == total_f64);
 
-    if (osc == root.GROUND) try mhb.dcSeed(ckt, x_hat, x_sample, nf, options.tol);
+    if (osc == root.GROUND) try mhb.dcSeed(ckt, x_dc, x_hat, x_sample, nf, options.tol);
 
     // Harmonic-major basis: basis_cos[hi * nt + k] = cos((hi+1)*w0*t_k).
     // The IDFT/DFT read harmonics 1..K; the Jacobian's G(t) spectrum needs
@@ -481,7 +491,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const st = if (opts.osc_node != root.GROUND)
         try solveOscillator(ctx.circuit, ctx.x_op, x_hat, &.{}, opts, scratch)
     else
-        try solveSpectrum(ctx.circuit, x_hat, &.{}, opts, scratch);
+        try solveSpectrumAt(ctx.circuit, ctx.x_op, x_hat, &.{}, opts, scratch);
     if (!st.status.converged) return error.HbDidNotConverge;
 
     const names = try root.probeNames(ctx, "frequency");

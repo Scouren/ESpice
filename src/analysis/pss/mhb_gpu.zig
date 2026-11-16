@@ -187,7 +187,7 @@ fn runGpuBatch(comptime backend: @import("gompute").Backend, ctxs: []const root.
             out[p] = err;
             continue;
         };
-        states[p] = Newton.init(ctx.circuit, spectra[p], spec, tones[0..spec.tones], options, ctx.scratch_allocator, false) catch |err| {
+        states[p] = Newton.init(ctx.circuit, ctx.x_op, spectra[p], spec, tones[0..spec.tones], options, ctx.scratch_allocator, false) catch |err| {
             out[p] = err;
             continue;
         };

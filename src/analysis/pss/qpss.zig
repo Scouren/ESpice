@@ -60,7 +60,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const nf = 2 * spec.freqs.len - 1;
     const x_hat = try scratch.alloc(f64, @as(usize, ctx.circuit.n) * nf);
     defer scratch.free(x_hat);
-    const st = mhb.solve(ctx.circuit, x_hat, spec, &tones, hb_opts, scratch) catch |err| switch (err) {
+    const st = mhb.solve(ctx.circuit, ctx.x_op, x_hat, spec, &tones, hb_opts, scratch) catch |err| switch (err) {
         error.HbDidNotConverge => return error.QpssDidNotConverge,
         else => |e| return e, // else: every other error passes through unchanged
     };

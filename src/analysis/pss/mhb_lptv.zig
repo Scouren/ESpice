@@ -51,10 +51,11 @@ const Linear = struct {
     /// Solves `opts`' multi-tone HB and forms its conversion matrices.
     /// error.HbDidNotConverge when Newton stops short; error.InvalidQueryOptions
     /// for a circuit with frequency-dependent entries, which the matrices
-    /// would leave out. Free with `deinit` on `allocator`.
-    fn init(ckt: *root.Circuit, opts: Options, allocator: std.mem.Allocator) !Linear {
+    /// would leave out. The solve starts from the operating point `x_dc`.
+    /// Free with `deinit` on `allocator`.
+    fn init(ckt: *root.Circuit, x_dc: []const f64, opts: Options, allocator: std.mem.Allocator) !Linear {
         if (ckt.ac_dyn_slots.len != 0) return error.InvalidQueryOptions;
-        const orb = try mhb.orbit(ckt, opts.hb(), allocator);
+        const orb = try mhb.orbitAt(ckt, x_dc, opts.hb(), allocator);
         errdefer orb.deinit(allocator);
         const n: usize = ckt.n;
         const nf = 2 * orb.spec.freqs.len - 1;
@@ -187,7 +188,7 @@ const Linear = struct {
 pub fn ac(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const scratch = ctx.scratch_allocator;
     const ckt = ctx.circuit;
-    const lin = try Linear.init(ckt, opts, scratch);
+    const lin = try Linear.init(ckt, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
     const nf = lin.nf;
     const big = lin.n * nf;
@@ -225,7 +226,7 @@ pub fn ac(ctx: *const root.RunCtx, opts: Options) !root.Result {
 pub fn xf(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const scratch = ctx.scratch_allocator;
     const ckt = ctx.circuit;
-    const lin = try Linear.init(ckt, opts, scratch);
+    const lin = try Linear.init(ckt, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
     const n = lin.n;
     const nf = lin.nf;
@@ -272,7 +273,7 @@ pub fn noise(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const ckt = ctx.circuit;
     const srcs = try ckt.collectNoiseSources(ctx.x_op, scratch);
     defer scratch.free(srcs);
-    const lin = try Linear.init(ckt, opts, scratch);
+    const lin = try Linear.init(ckt, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
     const n = lin.n;
     const nf = lin.nf;
