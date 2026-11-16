@@ -20,7 +20,7 @@
 //! - `pub fn solveSpectrum(ckt: *root.Circuit, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
 //! - `pub fn solveSpectrumAt(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
 //! - `pub fn solveOscillator(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
-//! - `pub fn orbit(x_hat: []const f64, n: usize, f0: f64, n_samples: usize, converged: bool, allocator: std.mem.Allocator) !pac.Orbit`
+//! - `pub fn orbit(x_hat: []const f64, n: usize, f0: f64, n_samples: usize, allocator: std.mem.Allocator) !pac.Orbit`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 
 const std = @import("std");
@@ -442,7 +442,6 @@ pub fn orbit(
     n: usize,
     f0: f64,
     n_samples: usize,
-    converged: bool,
     allocator: std.mem.Allocator,
 ) !pac.Orbit {
     const nf = x_hat.len / n;
@@ -473,7 +472,7 @@ pub fn orbit(
             x.* = v;
         }
     }
-    return .{ .wave = wave, .converged = converged };
+    return .{ .wave = wave, .converged = true };
 }
 
 /// Contract entry: harmonic magnitudes per probe as point-major rows
@@ -682,7 +681,7 @@ test orbit {
     const nf = 7;
     const ns = 32;
     const x_hat = [n * nf]f64{ 0.5, 0.1, -0.2, 0.03, 0.04, -0.01, 0.02, 1.0, 0.8, 0, 0.1, -0.05, 0.02, 0.01 };
-    const orb = try orbit(&x_hat, n, 1e3, ns, true, gpa);
+    const orb = try orbit(&x_hat, n, 1e3, ns, gpa);
     defer gpa.free(orb.wave);
     try std.testing.expectEqual(@as(usize, ns), orb.samples(n));
     try std.testing.expectApproxEqRel(@as(f64, 1e-3), orb.wave[ns * (n + 1)], 1e-15);
@@ -737,13 +736,13 @@ test "seed shifts time so the osc node's fundamental is a pure cosine" {
     const nf = 5;
     const ns = 32;
     const x_hat = [n * nf]f64{ 0.5, 0.1, -0.2, 0.03, 0.04, 1.0, 0, 0.8, 0.1, -0.05 };
-    const orb = try orbit(&x_hat, n, 1e3, ns, true, gpa);
+    const orb = try orbit(&x_hat, n, 1e3, ns, gpa);
     defer gpa.free(orb.wave);
     var back: [n * nf]f64 = undefined;
     seed(&back, orb, n, 1);
     try std.testing.expectApproxEqAbs(@as(f64, 0.8), back[nf + 1], 1e-12);
     try std.testing.expectEqual(@as(f64, 0), back[nf + 2]);
-    const shifted = try orbit(&back, n, 1e3, ns, true, gpa);
+    const shifted = try orbit(&back, n, 1e3, ns, gpa);
     defer gpa.free(shifted.wave);
     for (0..ns) |k| for (shifted.state(k, n), orb.state((k + ns / 4) % ns, n)) |got, want| {
         try std.testing.expectApproxEqAbs(want, got, 1e-12);
@@ -754,7 +753,7 @@ test "orbit frees its table and wave on every allocation failure" {
     const x_hat = [_]f64{ 0.5, 0.1, -0.2 };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn f(gpa: std.mem.Allocator, x: []const f64) !void {
-            const orb = try orbit(x, 1, 1e3, 8, true, gpa);
+            const orb = try orbit(x, 1, 1e3, 8, gpa);
             gpa.free(orb.wave);
         }
     }.f, .{&x_hat});

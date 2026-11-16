@@ -13,17 +13,6 @@
 //! - `pub fn spectrum(gpa: std.mem.Allocator, tones: []const f64, nharms: []const u16, intmodmax: u16, sub: u16) !Spectrum`
 
 const std = @import("std");
-const root = @import("../types.zig");
-const take = root.take;
-const pss = @import("pss.zig");
-const num = @import("core").numerics;
-const solvers = @import("solver");
-const converger = solvers.converger;
-const dense_lu = solvers.dense_lu;
-const FreqSolver = solvers.freq_solve.FreqSolver;
-const Gmres = solvers.gmres.Gmres;
-const Gcrodr = solvers.gcrodr.Gcrodr;
-const SolveResult = pss.SolveResult;
 
 /// The most tones a spectrum takes.
 pub const max_tones = @import("core").validate.mhb_max_tones;

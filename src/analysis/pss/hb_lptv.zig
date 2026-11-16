@@ -309,7 +309,7 @@ fn orbit(ckt: *root.Circuit, x_dc: []const f64, opts: HbLptv, allocator: std.mem
     const st = try hb.solveSpectrumAt(ckt, x_dc, x_hat, &.{}, opts.hb(), allocator);
     if (!st.status.converged) return error.HbDidNotConverge;
     const n_sb = 2 * @as(usize, opts.n_sidebands) + 1;
-    return hb.orbit(x_hat, n, opts.f0, pnoise.samplesFor(@max(min_samples, 2 * nf), n_sb), true, allocator);
+    return hb.orbit(x_hat, n, opts.f0, pnoise.samplesFor(@max(min_samples, 2 * nf), n_sb), allocator);
 }
 
 /// The HB orbit linearized under `kind`. The caller owns the result.

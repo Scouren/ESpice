@@ -19,17 +19,8 @@
 //! - `pub fn dft(tr: Transform, nf: usize, x_td: []const f64, x_hat: []f64) void`
 
 const std = @import("std");
-const root = @import("../types.zig");
-const take = root.take;
-const pss = @import("pss.zig");
 const num = @import("core").numerics;
-const solvers = @import("solver");
-const converger = solvers.converger;
-const dense_lu = solvers.dense_lu;
-const FreqSolver = solvers.freq_solve.FreqSolver;
-const Gmres = solvers.gmres.Gmres;
-const Gcrodr = solvers.gcrodr.Gcrodr;
-const SolveResult = pss.SolveResult;
+const dense_lu = @import("solver").dense_lu;
 const mhb_spectrum = @import("mhb_spectrum.zig");
 const Spectrum = mhb_spectrum.Spectrum;
 const max_tones = mhb_spectrum.max_tones;
