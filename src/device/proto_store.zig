@@ -262,7 +262,7 @@ pub fn ProtoStore(comptime D: type) type {
             }
             self.models.deinit(staging_gpa);
             self.models = .empty;
-            if (comptime @hasDecl(D, "nextBreakpoint") and traits.skipsTimerState(D)) store.bp = .{ .lo = std.math.inf(f64), .hi = std.math.inf(f64) };
+            if (comptime traits.hasBreakpointCache(D)) store.bp = .{ .lo = std.math.inf(f64), .hi = std.math.inf(f64) };
             if (comptime traits.hasSpiceBreaks(D)) {
                 store.src_brk = try gpa.alloc(SrcBrk, count);
                 @memset(store.src_brk, .{});

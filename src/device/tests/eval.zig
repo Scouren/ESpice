@@ -1803,3 +1803,128 @@ fn checkBypassReplay(tied: bool) !void {
     try std.testing.expect(largest > 1e-12);
     for (1..m) |r| try std.testing.expectApproxEqAbs(moved[r], got.rhs[r] - plain0.rhs[r], 1e-6 * largest);
 }
+
+test "bind_model through a vtable binds no host-reserved Model field" {
+    // Regression (D1) at the object boundary a runtime-loaded module binds
+    // through. Seen red on b788538d: `expected 300.15, found 400.15`.
+    // Oracle: by hand; `temperature__` keeps its declared default.
+    const R = struct {
+        pub const U = enum(u8) { p, n };
+        pub const num_ports: usize = 2;
+        pub const Model = struct { r: f64 = 1000, temperature__: f64 = 300.15 };
+        pub const Instance = struct { mfactor: f64 = 1 };
+        pub fn eval(comptime Sc: type, xv: *const [2]Sc.V, m: *const Model, _: *const Instance, _: SimState) contract.Rows(@This(), Sc) {
+            const x = contract.probes(@This(), Sc, xv);
+            const i = x[0].sub(x[1]).scale(1.0 / m.r);
+            return contract.rows(@This(), Sc, .{ i, i.neg() });
+        }
+    };
+    const vt = deviceVtable(R, "tres2");
+    var mblob: [@sizeOf(R.Model)]u8 align(16) = undefined;
+    vt.init_model(&mblob);
+    const m: *R.Model = @ptrCast(@alignCast(&mblob));
+    _ = vt.bind_model(&mblob, &.{ .{ .key = "temperature__", .value = 400.15 }, .{ .key = "r", .value = 50 } });
+    try std.testing.expectEqual(@as(f64, 300.15), m.temperature__);
+    try std.testing.expectEqual(@as(f64, 50), m.r);
+}
+
+test "KNOWN GAP D1b: a card can write an Instance field the model owns" {
+    // Confirmed on the binary: `d1 a 0 dm bound_step=1e-12` runs with no
+    // word, where ngspice 44.2 stops with "unknown parameter (bound_step)".
+    // On a generated Instance the host owns `mfactor` alone; the binder
+    // does not know which struct it binds. Closes with the catalog binder
+    // (section D reserves every Instance field but `mfactor`): then expect
+    // `inf` here and drop KNOWN GAP from the name.
+    const R = struct {
+        pub const U = enum(u8) { p, n };
+        pub const num_ports: usize = 2;
+        pub const Model = struct { r: f64 = 1000 };
+        pub const Instance = struct { mfactor: f64 = 1, bound_step: f64 = std.math.inf(f64) };
+        pub fn eval(comptime Sc: type, xv: *const [2]Sc.V, m: *const Model, _: *const Instance, _: SimState) contract.Rows(@This(), Sc) {
+            const x = contract.probes(@This(), Sc, xv);
+            const i = x[0].sub(x[1]).scale(1.0 / m.r);
+            return contract.rows(@This(), Sc, .{ i, i.neg() });
+        }
+    };
+    const vt = deviceVtable(R, "tres4");
+    var iblob: [@sizeOf(R.Instance)]u8 align(16) = undefined;
+    vt.init_instance(&iblob);
+    const inst: *R.Instance = @ptrCast(@alignCast(&iblob));
+    _ = vt.bind_instance(&iblob, &.{.{ .key = "bound_step", .value = 1.0e-12 }});
+    try std.testing.expectEqual(@as(f64, 1.0e-12), inst.bound_step);
+}
+
+test "KNOWN GAP U1: copy_state loses a row the source split when the destination still shares it" {
+    // Three instances; 0 and 2 share one Model row (r = 1000). `src` gives
+    // instance 0 its own row (r = 10); `dst` still shares. `copyState`
+    // (batch.zig) then writes both instances through `dst`'s one row and
+    // the last writer wins. Seen red on b788538d with the right
+    // expectation: `expected 10, found 1000`. The fix has to give `dst`
+    // the source's row map, which needs an allocator the hook does not
+    // take. When it lands: expect 10 for instance 0 and drop KNOWN GAP.
+    const D = struct {
+        pub const U = enum(u8) { p, n };
+        pub const num_ports: usize = 2;
+        pub const Model = struct { r: f64 = 1000 };
+        pub const Instance = struct { mfactor: f64 = 1 };
+        pub fn eval(comptime S: type, xv: *const [2]S.V, m: *const Model, _: *const Instance, _: SimState) contract.Rows(@This(), S) {
+            const x = contract.probes(@This(), S, xv);
+            const current = x[0].sub(x[1]).scale(1 / m.r);
+            return contract.rows(@This(), S, .{ current, current.neg() });
+        }
+    };
+    const a = std.testing.allocator;
+    var proto: ProtoStore(D) = .{};
+    for ([_]f64{ 1000, 50, 1000 }, [_][2]u32{ .{ 1, 2 }, .{ 2, 0 }, .{ 1, 0 } }) |r, nodes|
+        try proto.append(&.{ .r = r }, &.{}, nodes);
+    const batch = try ProtoStore(D).finalize(&proto, a, dense3).unwrap();
+    defer batch.hooks.deinit(batch.ctx, a);
+    const src = try batch.hooks.instantiate(batch.ctx, a).unwrap();
+    defer src.hooks.deinit(src.ctx, a);
+    const dst = try batch.hooks.instantiate(batch.ctx, a).unwrap();
+    defer dst.hooks.deinit(dst.ctx, a);
+    // Ordinal 3 is `r` of instance 0: `src` gives that instance its own row.
+    try src.hooks.write_params.?(src.ctx, &.{3}, &.{10}, 0, 6).unwrap();
+    const s: *DeviceBatch(D) = @ptrCast(@alignCast(src.ctx));
+    const d: *DeviceBatch(D) = @ptrCast(@alignCast(dst.ctx));
+    try std.testing.expectEqual(@as(f64, 10), s.model(0).r);
+    try std.testing.expectEqual(@as(f64, 1000), s.model(2).r);
+    // Both are instances of one template, which the hook's contract allows.
+    dst.hooks.copy_state(dst.ctx, src.ctx);
+    try std.testing.expectEqual(@as(f64, 1000), d.model(0).r);
+    try std.testing.expectEqual(@as(f64, 1000), d.model(2).r);
+}
+
+test "KNOWN GAP D4: a batch is named after its type, not the name its vtable was exported under" {
+    // `Batch.type_name` is the last component of `@typeName(D)`
+    // (batch.zig, `traits.baseName`), so every runtime-loaded module's
+    // batch is named `device` while its proto and vtable carry the module's
+    // name. Seen red on b788538d with the right expectation: expected
+    // `tres3`, found `R`. When the batch takes the registry's name: expect
+    // "tres3" for the batch and drop KNOWN GAP.
+    const R = struct {
+        pub const U = enum(u8) { p, n };
+        pub const num_ports: usize = 2;
+        pub const Model = struct { r: f64 = 1000 };
+        pub const Instance = struct { mfactor: f64 = 1 };
+        pub fn eval(comptime Sc: type, xv: *const [2]Sc.V, m: *const Model, _: *const Instance, _: SimState) contract.Rows(@This(), Sc) {
+            const x = contract.probes(@This(), Sc, xv);
+            const i = x[0].sub(x[1]).scale(1.0 / m.r);
+            return contract.rows(@This(), Sc, .{ i, i.neg() });
+        }
+    };
+    const a = std.testing.allocator;
+    const vt = deviceVtable(R, "tres3");
+    var mblob: [@sizeOf(R.Model)]u8 align(16) = undefined;
+    var iblob: [@sizeOf(R.Instance)]u8 align(16) = undefined;
+    vt.init_model(&mblob);
+    vt.init_instance(&iblob);
+    const proto = try vt.proto_create(a).unwrap();
+    defer proto.destroy(proto.ctx, a);
+    const nodes = [2]u32{ 1, 2 };
+    try vt.proto_add(proto.ctx, a, &mblob, &iblob, &nodes).unwrap();
+    const batch = try proto.finalize(proto.ctx, a, dense3).unwrap();
+    defer batch.hooks.deinit(batch.ctx, a);
+    try std.testing.expectEqualStrings("tres3", proto.type_name);
+    try std.testing.expectEqualStrings("R", batch.type_name);
+}
