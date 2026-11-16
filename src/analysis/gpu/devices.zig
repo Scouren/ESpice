@@ -96,9 +96,10 @@ pub const TapeShare = struct {
 
     /// Slice 0's tape, a copy the caller owns in `gpa`; null when slice 0
     /// built none. Waits for slice 0.
-    /// ponytail: a yield loop; slice 0 publishes within its
-    /// `GpuLanes.init` (milliseconds), or before running its lanes on the
-    /// CPU (`fail`).
+    /// ponytail: a yield loop; slice 0 publishes or fails within its
+    /// `GpuLanes.init` (milliseconds). A lane driver that leaves the device
+    /// without calling `GpuLanes.init` must `fail` the share itself, or the
+    /// wait lasts until its slice has run on the CPU (`multi.zig`).
     pub fn take(self: *TapeShare, gpa: std.mem.Allocator) std.mem.Allocator.Error!?Tape {
         var state = self.state.load(.acquire);
         while (state == .pending) : (state = self.state.load(.acquire)) std.Thread.yield() catch {};
@@ -472,4 +473,33 @@ test "multi.runLanes: a pooled thread gets its device ordinal back" {
     try std.testing.expectEqual(@as(c_int, 0), ordinal);
     try std.testing.expectEqual(@as(c_int, 0), before);
     try std.testing.expectEqual(@as(c_int, 0), after);
+}
+
+test "GpuLanes.init: a tape builder that fails frees the waiting slices at once" {
+    // Oracle: `TapeShare`'s protocol, by hand. Once the builder's
+    // `GpuLanes.init` has returned an error the share must not be pending:
+    // while it is, every other slice's `take` waits, and the builder goes on
+    // to run its lanes on the CPU before `multi.zig` fails the share.
+    if (comptime backend != null) return error.SkipZigTest;
+    const GpuLanes = @import("lanes.zig").GpuLanes;
+    const none: []const u8 = &.{};
+    var share: TapeShare = .{ .gpa = std.testing.allocator };
+    defer share.deinit();
+    var other: TapeShare = .{ .gpa = std.testing.allocator };
+    defer other.deinit();
+    defer {
+        tape = null;
+        tape_builds = false;
+    }
+    // The builder: without kernel images `init` refuses before it reads an
+    // argument, so empty lanes stand in.
+    tape = &share;
+    tape_builds = true;
+    try std.testing.expectError(error.NoLaneImage, GpuLanes.init(std.testing.allocator, &.{}, none, &.{}));
+    try std.testing.expect(share.state.load(.acquire) == .failed);
+    // Any other slice leaves the share for the builder to settle.
+    tape = &other;
+    tape_builds = false;
+    try std.testing.expectError(error.NoLaneImage, GpuLanes.init(std.testing.allocator, &.{}, none, &.{}));
+    try std.testing.expect(other.state.load(.acquire) == .pending);
 }
