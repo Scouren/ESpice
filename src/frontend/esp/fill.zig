@@ -13,7 +13,8 @@
 //! - `pub const End`
 //! - `pub const Problem`, `Problem.Code`, `Problem.no_field`
 //! - `pub const Rule`
-//! - `pub fn Info(comptime S: type) type`
+//! - `pub fn Info(comptime S: type) type`: `names`, `types`, `keys`, `pos`,
+//!   `flags`, `required`, `open`, `rules`, `body`, `indexOf`
 //! - `pub fn fill(comptime S: type, ctx: anytype, c: *Cursor, end: End) Error!S`
 //! - `pub fn skipValue(c: *Cursor, end: End) void`
 
@@ -344,17 +345,17 @@ fn item(comptime S: type, ctx: anytype, c: *Cursor, end: End, row: *S, seen: *u6
     if (!keyed and next_pos.* < I.pos.len) {
         const k = I.pos[next_pos.*];
         const bit = @as(u64, 1) << @intCast(k);
-        if (seen.* & bit != 0 and I.flags & bit == 0) {
-            // A subject already given by its key.
-            try ctx.problem(.{ .code = .repeated_key, .field = k, .at = at });
-        }
+        const given = seen.* & bit != 0;
         seen.* |= bit;
         inline for (I.names, I.types, 0..) |name, F, i| {
             if (i == k) {
                 const T = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
                 if (comptime kindOf(F) == .many) {
+                    // A `Many` subject takes every value left: none repeats it.
                     try ctx.push(T, c, &@field(row, name));
                 } else {
+                    // A subject already given by its key.
+                    if (given and I.flags & bit == 0) try ctx.problem(.{ .code = .repeated_key, .field = k, .at = at });
                     if (T != bool) @field(row, name) = try ctx.slot(T, c);
                     next_pos.* += 1;
                 }

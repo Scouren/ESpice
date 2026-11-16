@@ -452,3 +452,15 @@ test "an allocation failure anywhere is OutOfMemory, with nothing leaked" {
     };
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{"nch bsim4 type=n vth0=0.45 bogus\n"});
 }
+
+test "a Many subject takes every value left, and none of them repeats its key" {
+    // Oracle: language.md "Structure": `.global <nodes>`, one or more;
+    // "Initial conditions and output": `.probe v(out) i(Vdd)`.
+    // Regression: every value after the first was `repeated_key` (found
+    // by reading the guide's own examples; the test of positional
+    // subjects compared a count and no problem list).
+    try expectProblems(schema.SpecOf(.global), "vdd vss vbb\n", "");
+    try expectProblems(schema.SpecOf(.probe), "v(out) i(Vdd) op(M1, gm)\n", "");
+    // A subject that is no Many still repeats.
+    try expectProblems(schema.SpecOf(.lib), "\"f\" tt section=ss\n", "repeated_key:section");
+}
