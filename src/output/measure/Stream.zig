@@ -299,6 +299,11 @@ fn start(s: *Stream, m: core.Measure, c: *Card, data: []const f64) void {
             return .{ .cross = .init(Wave.bounds(cl), .tran) };
         }
     }.of;
+    const extremum = struct {
+        fn of(wv: Wave, cl: Clause, op: scan.Extremum.Op) Scan {
+            return .init(wv, cl, .{ .extremum = .{ .c = Wave.bounds(cl), .dc = false, .op = op } }, .none);
+        }
+    }.of;
     switch (m.func) {
         .when => c.scans[0] = .init(w, a, cross(a), .waveform),
         .trig_targ => {
@@ -326,22 +331,11 @@ fn start(s: *Stream, m: core.Measure, c: *Card, data: []const f64) void {
             c.slope = m.func == .deriv;
             if (c.rule == .scan) c.ring_y = w.waveform(a.vec, a.ops, a.vectype) catch null;
         },
-        .avg, .min, .max, .min_at, .max_at => c.scans[0] = .init(w, a, .{
-            .extremum = .{
-                .c = Wave.bounds(a),
-                .dc = false,
-                .op = switch (m.func) {
-                    .avg => .avg,
-                    .min, .min_at => .min,
-                    else => .max, // else: MAX and MAX_AT
-                },
-            },
-        }, .none),
+        .avg => c.scans[0] = extremum(w, a, .avg),
+        .min, .min_at => c.scans[0] = extremum(w, a, .min),
+        .max, .max_at => c.scans[0] = extremum(w, a, .max),
         .pp => {
-            c.scans = .{
-                .init(w, a, .{ .extremum = .{ .c = Wave.bounds(a), .dc = false, .op = .min } }, .none),
-                .init(w, a, .{ .extremum = .{ .c = Wave.bounds(a), .dc = false, .op = .max } }, .none),
-            };
+            c.scans = .{ extremum(w, a, .min), extremum(w, a, .max) };
             c.n = 2;
             return s.catchUp(c, data);
         },
