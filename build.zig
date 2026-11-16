@@ -277,6 +277,11 @@ pub fn build(b: *Build) void {
     run_lang_tests.addFileInput(b.path("docs/using/reference.md"));
     run_lang_tests.addFileInput(b.path("src/frontend/Circuit/spice.zig"));
 
+    // The ESPice reader (src/frontend/esp): its nine test files through
+    // one root. Its guide test reads the language page at run time.
+    const run_esp_tests = t.run(M.make(b.path("src/frontend/esp/tests.zig"), &.{.{ .name = "core", .module = g.core }}), &.{}, false);
+    run_esp_tests.addFileInput(b.path("docs/using/language.md"));
+
     for ([_]*Build.Step.Run{
         run_espice_tests,
         run_c_api_tests,
@@ -285,6 +290,7 @@ pub fn build(b: *Build) void {
         t.run(g.netlist, &.{}, false),
         t.run(g.wfit, &.{}, false),
         run_lang_tests,
+        run_esp_tests,
         t.run(g.tests.frontend, &.{.{ .name = "build_options", .module = bo }}, true),
         // spice.zig and Circuit.zig's own tests live only in the builder module.
         t.run(g.tests.builder, &.{}, true),
