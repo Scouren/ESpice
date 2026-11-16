@@ -191,6 +191,9 @@ pub const Cursor = struct {
     }
 };
 
+/// `text`, for `Cursor.text`, whose own name hides it.
+const lexer_text = text;
+
 /// Splits `src` into tokens, with one `Issue` per byte run that is no
 /// token; lexing goes on after each. Fails only with `OutOfMemory`.
 /// Asserts `src` fits a `u32` offset.
@@ -354,8 +357,6 @@ pub fn isNameChar(src: []const u8, i: usize) bool {
 }
 
 // ---- private ----
-
-const lexer_text = text;
 
 fn at(src: []const u8, i: usize) ?u8 {
     return if (i < src.len) src[i] else null;

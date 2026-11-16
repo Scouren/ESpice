@@ -24,6 +24,9 @@ const std = @import("std");
 const core = @import("core");
 const lexer = @import("lexer.zig");
 const number = @import("number.zig");
+// The one place the reader names its number reader: a faster `read` of
+// the same signature and the same bits replaces it by this line alone.
+const readNumber = @import("number.zig").read;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Cursor = lexer.Cursor;
@@ -204,7 +207,7 @@ const R = struct {
         const c = r.c;
         switch (c.peek()) {
             .number => {
-                const got = number.read(c.text());
+                const got = readNumber(c.text());
                 if (got.code) |code| try r.out.problems.append(r.out.gpa, .{ .code = numberCode(code), .at = c.at() });
                 const n = got.number orelse number.Number{ .value = 0, .prefix = null, .unit = null };
                 r.unit_seen += 1;

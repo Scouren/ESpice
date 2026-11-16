@@ -4,8 +4,9 @@
 //! (an unknown, a missing and a repeated key are each reported, and the
 //! file goes on); the rule rows' definitions in schema.zig `RuleKind`,
 //! applied by hand to each case; codes pinned, never message text. The
-//! slot reader here is a fake that takes one token per value, so only
-//! the filler is under test.
+//! slot reader here is a fake that takes one token per value (its
+//! `problem`, `slot`, `open` and `push` are what the filler calls), so
+//! only the filler is under test.
 
 const std = @import("std");
 const testing = std.testing;
@@ -18,8 +19,6 @@ const fill_ = @import("fill.zig");
 const Cursor = lexer.Cursor;
 const Code = fill_.Problem.Code;
 const Error = fill_.Error;
-
-// ---- private ----
 
 /// A slot reader that takes one token per value and stores the token's
 /// row where the schema stores a value, so a test can ask for its text.
@@ -156,6 +155,10 @@ const Fake = struct {
     }
 };
 
+const Tran = schema.SpecOf(.tran);
+
+// ---- private ----
+
 /// One statement filled by the fake: the row (null after `Syntax`), the
 /// problems, and the text of the token the cursor stopped on.
 fn Got(comptime S: type) type {
@@ -211,8 +214,6 @@ fn expectProblems(comptime S: type, src: []const u8, want: []const u8) !void {
     var buf: [512]u8 = undefined;
     try testing.expectEqualStrings(want, g.problems(&buf));
 }
-
-const Tran = schema.SpecOf(.tran);
 
 test "keys fill their fields in any order; an absent optional is null, an absent flag false" {
     // Oracle: language.md "Transient": `.tran stop= step= [start=]

@@ -66,6 +66,22 @@ comptime {
     assert(@sizeOf(Code) == 1);
 }
 
+/// One row per unit: a unit with no row does not compile.
+const quantities = std.EnumArray(Unit, Quantity).init(.{
+    .V = .voltage,
+    .A = .current,
+    .s = .time,
+    .Hz = .frequency,
+    .Ohm = .resistance,
+    .S = .conductance,
+    .F = .capacitance,
+    .H = .inductance,
+    .m = .length,
+    .C = .temperature,
+    .deg = .angle,
+    .pct = .ratio,
+});
+
 /// Reads one number token's text (as `lexer.tokenEnd` delimits it).
 /// Asserts the text starts with a digit.
 pub fn read(text: []const u8) Read {
@@ -115,22 +131,6 @@ pub fn quantityOf(u: Unit) Quantity {
 }
 
 // ---- private ----
-
-/// One row per unit: a unit with no row does not compile.
-const quantities = std.EnumArray(Unit, Quantity).init(.{
-    .V = .voltage,
-    .A = .current,
-    .s = .time,
-    .Hz = .frequency,
-    .Ohm = .resistance,
-    .S = .conductance,
-    .F = .capacitance,
-    .H = .inductance,
-    .m = .length,
-    .C = .temperature,
-    .deg = .angle,
-    .pct = .ratio,
-});
 
 fn finish(mantissa: []const u8, prefix: ?Prefix, unit: ?Unit, scale_exp: i32) Read {
     assert(mantissa.len > 0);

@@ -20,6 +20,10 @@
 //! - rules and placement: `RuleKind`, `Place`
 //! - `pub const Directive`, `pub fn SpecOf(comptime d: Directive) type`
 //! - one `pub const` struct per directive and per call
+//! - `Count`, `SourceValue`, `Threshold`, `unbounded`, `Time`, `Freq`,
+//!   `Volt`, `Ohms`, `Vout`, `One`, `Grid`, `GridNL`, `Axis`, `StepAxis`,
+//!   `Times`, `Src`, `Vsrc`, `Mod`, `Edge`, `NodeOrProbe`, `Signal`,
+//!   `EventCount`, `Elem`, `B`, `Key`, `Val`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -125,21 +129,6 @@ pub const Slot = union(enum) {
 /// An absent row index or name (a probe's second node).
 pub const none: u32 = std.math.maxInt(u32);
 
-// ---- slot types ----
-
-/// A value slot checked as `d` says. `v` holds an expr.zig `Val`'s bits.
-pub fn Value(comptime d: ValueSlot) type {
-    return struct {
-        v: u32,
-        pub const slot: Slot = .{ .value = d };
-    };
-}
-
-/// A number with its unit or none, or an expression.
-pub fn Quantity(comptime q: Q) type {
-    return Value(.{ .q = q });
-}
-
 /// A number with no unit or `%`, or an expression.
 pub const Real = Value(.{ .pct = true });
 /// A whole number, or an expression.
@@ -152,11 +141,6 @@ pub const Behav = Value(.{ .any_unit = true, .reads = .behavioural });
 pub const MeasVal = Value(.{ .any_unit = true, .reads = .meas_value });
 /// A measurement's signal written as an expression of probes and names.
 pub const SignalExpr = Value(.{ .any_unit = true, .reads = .signal });
-
-/// A literal number with the unit of `q` or none: no expression.
-pub fn Lit(comptime q: Q) type {
-    return Value(.{ .q = q, .literal = true });
-}
 
 /// A literal whole number.
 pub const LitInt = Value(.{ .int = true, .literal = true });
@@ -186,106 +170,6 @@ pub const Node = struct {
     n: core.Name,
     pub const slot: Slot = .node;
 };
-
-/// The name of something the deck defines, of kind `kind`.
-pub fn Ref(comptime kind: RefKind) type {
-    return struct {
-        n: core.Name,
-        pub const slot: Slot = .{ .ref = kind };
-    };
-}
-
-/// A probe: its function and one or two names (`b` is `none` for one).
-pub fn Probe(comptime kind: ProbeKind) type {
-    return struct {
-        f: ProbeFn,
-        a: u32,
-        b: u32,
-        pub const slot: Slot = .{ .probe = kind };
-    };
-}
-
-/// A range of the given forms: `id` is its row in the file's ranges.
-pub fn Range(comptime forms: RangeForms) type {
-    return struct {
-        id: u32,
-        pub const slot: Slot = .{ .range = forms };
-    };
-}
-
-/// `[a, b]`: `len` elements of `T` from row `start` of the file's lists.
-pub fn List(comptime E: type, comptime min: u32, comptime max: u32) type {
-    return struct {
-        start: u32,
-        len: u32,
-        pub const Elem = E;
-        pub const slot: Slot = .{ .list = .{ .min = min, .max = max } };
-    };
-}
-
-/// `(a, b)`, comma-separated: stored as a list.
-pub fn Tuple(comptime E: type, comptime min: u32, comptime max: u32) type {
-    return struct {
-        start: u32,
-        len: u32,
-        pub const Elem = E;
-        pub const slot: Slot = .{ .tuple = .{ .min = min, .max = max } };
-    };
-}
-
-/// `(a b c)`, blank-separated: a port list.
-pub fn Group(comptime E: type) type {
-    return struct {
-        start: u32,
-        len: u32,
-        pub const Elem = E;
-        pub const slot: Slot = .group;
-    };
-}
-
-/// Positional values to the statement's end, at least one.
-pub fn Many(comptime E: type) type {
-    return struct {
-        start: u32,
-        len: u32,
-        pub const Elem = E;
-        pub const slot: Slot = .many;
-    };
-}
-
-/// `(a, b)`.
-pub fn Pair(comptime First: type, comptime Second: type) type {
-    return struct {
-        a: First,
-        b: Second,
-        pub const A = First;
-        pub const B = Second;
-        pub const slot: Slot = .pair;
-    };
-}
-
-/// An `A` when the token admits one, else a `B`.
-pub fn Either(comptime First: type, comptime Second: type) type {
-    return union(enum) {
-        a: First,
-        b: Second,
-        pub const A = First;
-        pub const B = Second;
-        pub const slot: Slot = .either;
-    };
-}
-
-/// The `key = value` settings no field names: `len` rows from `start` of
-/// the file's settings.
-pub fn Open(comptime K: type, comptime V: type, comptime min: u32, comptime max: u32) type {
-    return struct {
-        start: u32,
-        len: u32,
-        pub const Key = K;
-        pub const Val = V;
-        pub const slot: Slot = .{ .open = .{ .min = min, .max = max } };
-    };
-}
 
 /// `name(a, b) = expr`: a function's name, its formals and its body.
 pub const FuncDef = struct {
@@ -461,6 +345,136 @@ pub const Directive = enum(u8) {
     sample,
 };
 
+comptime {
+    assert(@sizeOf(Q) == 1);
+    assert(@sizeOf(RangeForms) == 1);
+    assert(@sizeOf(Real) == 4);
+    assert(@sizeOf(Probe(.v)) == 12);
+    assert(@typeInfo(Directive).@"enum".field_names.len == 79);
+}
+
+// ---- the type constructors ----
+
+// ---- slot types ----
+
+/// A value slot checked as `d` says. `v` holds an expr.zig `Val`'s bits.
+pub fn Value(comptime d: ValueSlot) type {
+    return struct {
+        v: u32,
+        pub const slot: Slot = .{ .value = d };
+    };
+}
+
+/// A number with its unit or none, or an expression.
+pub fn Quantity(comptime q: Q) type {
+    return Value(.{ .q = q });
+}
+
+/// A literal number with the unit of `q` or none: no expression.
+pub fn Lit(comptime q: Q) type {
+    return Value(.{ .q = q, .literal = true });
+}
+
+/// The name of something the deck defines, of kind `kind`.
+pub fn Ref(comptime kind: RefKind) type {
+    return struct {
+        n: core.Name,
+        pub const slot: Slot = .{ .ref = kind };
+    };
+}
+
+/// A probe: its function and one or two names (`b` is `none` for one).
+pub fn Probe(comptime kind: ProbeKind) type {
+    return struct {
+        f: ProbeFn,
+        a: u32,
+        b: u32,
+        pub const slot: Slot = .{ .probe = kind };
+    };
+}
+
+/// A range of the given forms: `id` is its row in the file's ranges.
+pub fn Range(comptime forms: RangeForms) type {
+    return struct {
+        id: u32,
+        pub const slot: Slot = .{ .range = forms };
+    };
+}
+
+/// `[a, b]`: `len` elements of `T` from row `start` of the file's lists.
+pub fn List(comptime E: type, comptime min: u32, comptime max: u32) type {
+    return struct {
+        start: u32,
+        len: u32,
+        pub const Elem = E;
+        pub const slot: Slot = .{ .list = .{ .min = min, .max = max } };
+    };
+}
+
+/// `(a, b)`, comma-separated: stored as a list.
+pub fn Tuple(comptime E: type, comptime min: u32, comptime max: u32) type {
+    return struct {
+        start: u32,
+        len: u32,
+        pub const Elem = E;
+        pub const slot: Slot = .{ .tuple = .{ .min = min, .max = max } };
+    };
+}
+
+/// `(a b c)`, blank-separated: a port list.
+pub fn Group(comptime E: type) type {
+    return struct {
+        start: u32,
+        len: u32,
+        pub const Elem = E;
+        pub const slot: Slot = .group;
+    };
+}
+
+/// Positional values to the statement's end, at least one.
+pub fn Many(comptime E: type) type {
+    return struct {
+        start: u32,
+        len: u32,
+        pub const Elem = E;
+        pub const slot: Slot = .many;
+    };
+}
+
+/// `(a, b)`.
+pub fn Pair(comptime First: type, comptime Second: type) type {
+    return struct {
+        a: First,
+        b: Second,
+        pub const A = First;
+        pub const B = Second;
+        pub const slot: Slot = .pair;
+    };
+}
+
+/// An `A` when the token admits one, else a `B`.
+pub fn Either(comptime First: type, comptime Second: type) type {
+    return union(enum) {
+        a: First,
+        b: Second,
+        pub const A = First;
+        pub const B = Second;
+        pub const slot: Slot = .either;
+    };
+}
+
+/// The `key = value` settings no field names: `len` rows from `start` of
+/// the file's settings.
+pub fn Open(comptime K: type, comptime V: type, comptime min: u32, comptime max: u32) type {
+    return struct {
+        start: u32,
+        len: u32,
+        pub const Key = K;
+        pub const Val = V;
+        pub const slot: Slot = .{ .open = .{ .min = min, .max = max } };
+    };
+}
+
 /// The struct a directive's statement is read into. A directive with no
 /// prong here does not compile.
 pub fn SpecOf(comptime d: Directive) type {
@@ -545,12 +559,4 @@ pub fn SpecOf(comptime d: Directive) type {
         .appendmodel => runs.Appendmodel,
         .sample => runs.Sample,
     };
-}
-
-comptime {
-    assert(@sizeOf(Q) == 1);
-    assert(@sizeOf(RangeForms) == 1);
-    assert(@sizeOf(Real) == 4);
-    assert(@sizeOf(Probe(.v)) == 12);
-    assert(@typeInfo(Directive).@"enum".field_names.len == 79);
 }

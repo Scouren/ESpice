@@ -2,6 +2,12 @@
 //! statement or call, its fields its keys. In: nothing. Out: types
 //! schema.zig's `SpecOf` and the other schema files name.
 //! Cites: docs/using/language.md (the statements' signatures).
+//!
+//! Contents:
+//! - `Title`, `pos`, `place`, `Param`, `Func`, `Model`, `Subckt`, `body`,
+//!   `Global`, `Connect`, `If`, `Elseif`, `Else`, `Include`, `Lib`,
+//!   `Section`, `Hdl`, `Verilog`, `Load`, `Save`, `Alter`, `Option`,
+//!   `Ic`, `Nodeset`, `ProbeD`, `ErrorD`
 
 const schema = @import("schema.zig");
 const runs = @import("schema_runs.zig");
