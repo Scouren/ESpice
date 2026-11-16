@@ -419,9 +419,10 @@ const NoiseHook = struct {
 };
 
 /// Returns the noise sources at ctx.x_op integrated as point-major rows
-/// (time, probes..., and `onoise` for SDE) in `ctx.allocator`. A run cut
-/// short by dt_min says so in the plot name rather than failing, and a run
-/// of a SAMPLES set names its index.
+/// (time, probes..., and `onoise` for SDE) in `ctx.allocator`. A run that
+/// stops short of t_stop (dt under dt_min, or `max_steps`) fails with
+/// error.TimestepTooSmall, as `.tran` does, and a run of a SAMPLES set
+/// names its index.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const a = ctx.allocator;
     const scratch = ctx.scratch_allocator;
@@ -437,7 +438,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     errdefer wf.deinit();
     var onoise: std.ArrayList(f64) = .empty;
     defer onoise.deinit(scratch);
-    const completed = try simulate(ctx.circuit, x, ctx.probes, srcs, &wf, &onoise, opts, scratch);
+    if (!try simulate(ctx.circuit, x, ctx.probes, srcs, &wf, &onoise, opts, scratch)) return error.TimestepTooSmall;
     if (opts.sde) assert(onoise.items.len == wf.len);
 
     const probe_names = try root.probeNames(ctx, "time");
@@ -456,7 +457,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         all[s] = "onoise";
         names = all;
     }
-    const base = if (completed) "Transient Noise Analysis" else "Transient Noise Analysis (stopped early)";
+    const base = "Transient Noise Analysis";
     return .{
         .plotname = if (opts.sample == 0) base else try a.print("{s} (sample={d})", .{ base, opts.sample }),
         .varnames = names,
@@ -530,7 +531,8 @@ fn simulate(
     if (cov != null) try onoise.append(scratch, 0);
 
     var t: f64 = 0;
-    var dt: f64 = options.dt_init;
+    // The first step obeys the bounds every later one does.
+    var dt: f64 = @min(options.dt_init, options.dt_max, options.t_stop);
     var steps: u32 = 0;
     const nr_opts = converger.optionsFromTolerances(options.tol, options.tol.itl4);
     var attempts: u64 = 0;

@@ -241,3 +241,84 @@ test "regress: a MATEX march that cannot reach t_stop fails" {
     };
     try testing.expectError(error.MatexDidNotConverge, matex.run(&ctx, .{ .t_stop = 2e-6, .h_output_cap = 1e-40, .max_points = 64 }));
 }
+
+test "regress: a transient noise run that stops short of t_stop is an error" {
+    // Oracle: `.tran`'s contract for the same stop (`Run.take` returns
+    // error.TimestepTooSmall, as ngspice reports it). Deck check: where
+    // `.tran` printed TimestepTooSmall, `.trannoise` published 4 of 11
+    // points with exit status 0.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const noise = @import("tran_noise.zig");
+    var lib = try @import("device").Library.init(gpa);
+    defer lib.deinit();
+    var b = try @import("builder").Builder.init(gpa, &lib);
+    const in = try b.addNode();
+    const out = try b.addNode();
+    try b.addDevice(@import("models").vsource, "", &.{ .dc = 0 }, &.{}, .{ in, root.GROUND });
+    try b.addDevice(@import("models").resistor, "", &.{ .r = 1e3 }, &.{}, .{ in, out });
+    try b.addDevice(@import("models").capacitor, "", &.{ .c = 1e-9 }, &.{}, .{ out, root.GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    var ckt = try root.Circuit.instantiate(&prepared, gpa);
+    defer ckt.deinit();
+    try ckt.computeBaseline();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const x_op = try gpa.alloc(f64, ckt.n);
+    defer gpa.free(x_op);
+    @memset(x_op, 0);
+    const ctx: root.RunCtx = .{
+        .circuit = &ckt,
+        .x_op = x_op,
+        .probes = &.{out},
+        .source_node = 0,
+        .source_branch = 0,
+        .allocator = arena.allocator(),
+        .scratch_allocator = gpa,
+    };
+    // Three steps of 10 ns cannot reach 1 us.
+    try testing.expectError(error.TimestepTooSmall, noise.run(&ctx, .{ .t_stop = 1e-6, .dt_init = 1e-8, .dt_max = 1e-8, .max_steps = 3 }));
+}
+
+test "regress: transient noise never steps past t_stop or dt_max" {
+    // Oracle: the options' own bounds, by hand. With t_stop under dt_init
+    // the one step is t_stop itself; with dt_max under dt_init the first
+    // step is dt_max.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const noise = @import("tran_noise.zig");
+    var lib = try @import("device").Library.init(gpa);
+    defer lib.deinit();
+    var b = try @import("builder").Builder.init(gpa, &lib);
+    const node = try b.addNode();
+    try b.addDevice(@import("models").vsource, "", &.{ .dc = 0 }, &.{}, .{ node, root.GROUND });
+    try b.addDevice(@import("models").capacitor, "", &.{ .c = 1e-12 }, &.{}, .{ node, root.GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    var ckt = try root.Circuit.instantiate(&prepared, gpa);
+    defer ckt.deinit();
+    try ckt.computeBaseline();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const x_op = try gpa.alloc(f64, ckt.n);
+    defer gpa.free(x_op);
+    @memset(x_op, 0);
+    const ctx: root.RunCtx = .{
+        .circuit = &ckt,
+        .x_op = x_op,
+        .probes = &.{node},
+        .source_node = 0,
+        .source_branch = 0,
+        .allocator = arena.allocator(),
+        .scratch_allocator = gpa,
+    };
+    const short = try noise.run(&ctx, .{ .t_stop = 1e-10 });
+    const short_last = short.data[(short.npoints - 1) * short.varnames.len];
+    std.debug.print("regress: trannoise t_stop = 1e-10: {d} rows, last time = {e}\n", .{ short.npoints, short_last });
+    try testing.expect(short_last <= 1e-10);
+    const capped = try noise.run(&ctx, .{ .t_stop = 1e-6, .dt_init = 1e-7, .dt_max = 1e-8 });
+    const first_step = capped.data[capped.varnames.len];
+    std.debug.print("regress: trannoise dt_max = 1e-8: first step = {e}\n", .{first_step});
+    try testing.expect(first_step <= 1e-8);
+}
