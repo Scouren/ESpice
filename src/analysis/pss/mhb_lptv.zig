@@ -240,7 +240,8 @@ pub fn xf(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const e = vecs[0 .. 2 * big];
     const x = vecs[2 * big ..];
     @memset(e, 0);
-    e[opts.out_node * nf + nf / 2] = 1;
+    // The ground row is the v(0) = 0 clamp and takes no drive (`root.outputDrive`).
+    if (opts.out_node != root.GROUND) e[opts.out_node * nf + nf / 2] = 1;
     var sw = opts.sweep.iter();
     var fi: usize = 0;
     while (sw.next()) |f| : (fi += 1) {
