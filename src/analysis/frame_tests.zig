@@ -106,3 +106,36 @@ test "frame D3: release of a split .mc frees its lane rows and its OP" {
 test "frame D3 control: release of an unsplit .mc frees it and its OP" {
     try t.expectEqual(@as(usize, 0), try frameRelease(1));
 }
+
+// Oracle: the leader's own error. Nobody cancelled the batch, so a lane it
+// never ran cannot end as a cancel.
+test "frame D4: a peer its batch never ran takes its leader's error, not a cancel" {
+    var lib = try Library.init(t.allocator);
+    defer lib.deinit();
+    var b = try Builder.init(t.allocator, &lib);
+    const vin = try b.addNode();
+    try b.addDevice(models.vsource, "", &.{ .dc = 1 }, &.{}, .{ vin, GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    const deck = bareDeck(&.{vin}, &.{"v(vin)"});
+    var s = Session.init(t.allocator, t.io, &prepared, &deck, laneConfig(true));
+    defer s.deinit();
+    var ids: [2]requests.QueryId = undefined;
+    _ = try s.append(&.{ .{ .op = .{} }, .{ .op = .{ .tol = .{ .temp_c = 85 } } } }, &ids);
+    const leader_row: usize = @backingInt(ids[0]);
+    const peer_row: usize = @backingInt(ids[1]);
+    // The session's own grouping step: builds both executors, marks the peer running.
+    const leader = s.lead(leader_row, &.{peer_row}) orelse return error.TestUnexpectedResult;
+    // What `executeBatch` leaves when its leader returns early
+    // (executor_lanes.zig, `outcomes` and the `try` before any lane runs):
+    // the peer's outcome is still the initial `error.QueryCancelled`,
+    // which `publishPeers` stores here.
+    leader.peers[0].peer_failure = error.QueryCancelled;
+    // The leader's quantum ended with the allocation failure, as `settle` records it.
+    s.rows.items(.status)[leader_row] = .failed;
+    s.rows.items(.failure)[leader_row] = error.OutOfMemory;
+    s.settlePeers(leader_row);
+    const peer = try s.info(ids[1]);
+    try t.expectEqual(Status.failed, peer.status);
+    try t.expectEqual(@as(?session_mod.Failure, error.OutOfMemory), peer.failure);
+}

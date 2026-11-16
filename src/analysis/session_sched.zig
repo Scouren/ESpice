@@ -245,7 +245,8 @@ pub fn shareWithHost(self: *Session, peers: *std.ArrayList(usize)) void {
 }
 
 /// Settles the peers of batch leader `i`, which has stopped: each takes
-/// the outcome its lane left, or the leader's cancel.
+/// the outcome its lane left, or the leader's cancel, or, for a lane the
+/// batch never reached, the leader's failure.
 pub fn settlePeers(self: *Session, i: usize) void {
     const leader = self.rows.items(.executor)[i].?;
     const cancelled = self.rows.items(.status)[i] == .cancelled;
@@ -254,13 +255,19 @@ pub fn settlePeers(self: *Session, i: usize) void {
         assert(self.rows.items(.running)[j]);
         self.rows.items(.running)[j] = false;
         const first = self.rows.items(.status)[j] == .pending;
+        // A lane its batch never reached still holds the outcome every
+        // lane starts with (`error.QueryCancelled`, executor_lanes.zig), or
+        // none. Nobody cancelled it unless its leader was cancelled, so it
+        // ends as its leader did.
+        const own: ?Failure = if (p.peer_failure) |e| (if (e == error.QueryCancelled) null else e) else null;
+        const failure: ?Failure = own orelse self.rows.items(.failure)[i];
         if (p.published != null) {
             self.rows.items(.status)[j] = .complete;
-        } else if (cancelled or p.peer_failure == null) {
+        } else if (cancelled or failure == null) {
             self.rows.items(.status)[j] = .cancelled;
         } else {
             self.rows.items(.status)[j] = .failed;
-            self.rows.items(.failure)[j] = p.peer_failure;
+            self.rows.items(.failure)[j] = failure;
         }
         if (first) self.readerDone(j);
         self.releaseIfRead(j);
