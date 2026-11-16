@@ -52,6 +52,35 @@ fn frameRefuse(refuse: bool) !struct { u32, bool } {
     return .{ s.root_readers, moved };
 }
 
+/// One `.mc` of `n_trials` (split into lane rows from 2 trials on), run and
+/// released. Returns how many rows still hold an executor.
+fn frameRelease(n_trials: u16) !usize {
+    var lib = try Library.init(t.allocator);
+    defer lib.deinit();
+    var b = try Builder.init(t.allocator, &lib);
+    const vin = try b.addNode();
+    const mid = try b.addNode();
+    const low = try b.addNode();
+    try b.addDevice(models.vsource, "", &.{ .dc = 3 }, &.{}, .{ vin, GROUND });
+    try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ vin, mid });
+    try b.addDevice(models.diode, "", &.{ .is = 1e-14 }, &.{}, .{ mid, low });
+    try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ low, GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    const deck = bareDeck(&.{ vin, mid, low }, &.{ "v(in)", "v(mid)", "v(low)" });
+    var s = Session.init(t.allocator, t.io, &prepared, &deck, laneConfig(false));
+    defer s.deinit();
+    var ids: [1]requests.QueryId = undefined;
+    _ = try s.append(&.{.{ .mc = .{ .n_trials = n_trials, .variation = 0.2, .seed = 5 } }}, &ids);
+    try s.runAll(.{ .quantum = .completion });
+    try t.expectEqual(null, s.failure());
+    try s.release(ids[0]);
+    try t.expect(s.released(ids[0]));
+    var live: usize = 0;
+    for (s.rows.items(.executor)) |e| live += @intFromBool(e != null);
+    return live;
+}
+
 // Oracle: the row counts. Two root rows were appended; the refused one
 // never runs, so after the run no root row reads the template, and the
 // only root query that ran was its last reader (7c198450: it then moves the
@@ -66,4 +95,14 @@ test "frame D5 control: without a refusal the last root query moves the template
     const readers, const moved = try frameRefuse(false);
     try t.expectEqual(@as(u32, 0), readers);
     try t.expect(moved);
+}
+
+// Oracle: `release`'s contract. A released query holds no executor, and
+// its lane rows and unrequested OP have no id a caller could release.
+test "frame D3: release of a split .mc frees its lane rows and its OP" {
+    try t.expectEqual(@as(usize, 0), try frameRelease(4));
+}
+
+test "frame D3 control: release of an unsplit .mc frees it and its OP" {
+    try t.expectEqual(@as(usize, 0), try frameRelease(1));
 }

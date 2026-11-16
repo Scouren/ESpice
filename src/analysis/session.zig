@@ -409,7 +409,8 @@ pub const Session = struct {
     }
 
     /// Frees ended query `id`'s executor: its circuit, work and result.
-    /// Its status stays; `result` then fails `error.ResultUnavailable`. Its
+    /// Its status stays; `result` then fails `error.ResultUnavailable`. A
+    /// split query's lane rows go with it. Its
     /// prerequisite OP goes too once no unreleased query reads it, and
     /// leaves the OP index, so a later query gets a new one. A query
     /// already released is left alone. `error.QueryNotReady` while it, or
@@ -430,6 +431,18 @@ pub const Session = struct {
         if (self.rows.items(.executor)[i]) |worker| worker.destroy();
         self.rows.items(.executor)[i] = null;
         self.rows.items(.released)[i] = true;
+        // A split query's lane rows have no id a caller holds: they go with
+        // it, before the OP they read (its release below needs every child
+        // released).
+        const n_lanes = self.rows.items(.lanes)[i];
+        assert(n_lanes <= i);
+        for (i - n_lanes..i) |l| {
+            assert(self.rows.items(.owner)[l] == id);
+            assert(!self.rows.items(.running)[l]);
+            if (self.rows.items(.executor)[l]) |worker| worker.destroy();
+            self.rows.items(.executor)[l] = null;
+            self.rows.items(.released)[l] = true;
+        }
         if (self.kindAt(i) == .op) {
             const key = self.opKey(i);
             if (self.ops.get(key)) |at| if (@backingInt(at) == i) {
