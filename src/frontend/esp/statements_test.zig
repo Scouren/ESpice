@@ -349,3 +349,27 @@ test "a repeated key is found wherever it stands among 1,600" {
         try testing.expectEqual(1601, (try g.first(.model)).params.len);
     }
 }
+
+test "the name pool is reserved once per file, from the instance count" {
+    // Oracle: by hand. The bound is the names the pool holds plus two per
+    // instance the file's tokens count (I1-intern.md, section 5): an empty
+    // pool and 5 instances give 10; three names more give 13. A deck of
+    // 1,000 instances on two nodes holds 1,003 names; a pool that grows on
+    // demand holds them in a capacity under 2,000 (it grows by half), so a
+    // capacity above the bound of 2,000 shows the reserve.
+    var pool: core.InternPool = .{};
+    defer pool.deinit(testing.allocator);
+    const five: statements.Counts = .{ .directives = 0, .instances = 5, .numbers = 0 };
+    try testing.expectEqual(10, statements.nameBound(&pool, five));
+    for ([_][]const u8{ "a", "b", "c" }) |name| _ = try pool.intern(testing.allocator, name);
+    try testing.expectEqual(13, statements.nameBound(&pool, five));
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    for (0..1000) |i| try text.print(testing.allocator, "R{d} (a b) resistor r=1\n", .{i});
+    var g = try read(text.items);
+    defer g.deinit();
+    try g.expectRows(&.{});
+    try testing.expectEqual(1000, g.deck.instances.len);
+    try testing.expect(g.deck.names.offs.capacity > 2000);
+}

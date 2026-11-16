@@ -15,6 +15,7 @@
 //! - `pub const Once`
 //! - `pub const Counts`
 //! - `pub fn count(tags: []const lexer.Tag) Counts`
+//! - `pub fn nameBound(names: *const core.InternPool, n: Counts) u32`
 //! - `pub fn isRetired(word: []const u8) bool`
 //! - `pub fn read(r: *slots.Reader, once: *Once, top: bool) Allocator.Error!void`
 
@@ -353,6 +354,18 @@ pub fn count(tags: []const lexer.Tag) Counts {
     return .{ .directives = directives, .instances = instances, .numbers = numbers };
 }
 
+/// The size `read` reserves the name pool to before a file's statements:
+/// the names it holds and two more per instance the file's tokens count
+/// (the bound the node table uses). Too high costs memory, 10 bytes a
+/// name, and no time; too low is safe, the pool grows. A pool sized once
+/// does not hash its stored names again each time it doubles.
+pub fn nameBound(names: *const core.InternPool, n: Counts) u32 {
+    assert(n.instances <= std.math.maxInt(u32) / 2);
+    const bound = @min((names.offs.items.len -| 1) + 2 * @as(usize, n.instances), std.math.maxInt(u32) / 2);
+    assert(bound >= names.offs.items.len -| 1 or bound == std.math.maxInt(u32) / 2);
+    return @intCast(bound);
+}
+
 /// Reads every statement of the file `r` is over, appending its rows
 /// and its problems to `r.deck`. `once` is the deck's; `top` says the
 /// file is the deck's own. Fails only with `OutOfMemory`.
@@ -374,6 +387,7 @@ pub fn read(r: *slots.Reader, once: *Once, top: bool) Allocator.Error!void {
     try deck.nodes.ensureUnusedCapacity(r.gpa, 2 * @as(usize, n.instances));
     try deck.nums.ensureUnusedCapacity(r.gpa, n.numbers);
     try deck.words.ensureUnusedCapacity(r.gpa, 4 * statements);
+    try deck.names.reserve(r.gpa, nameBound(&deck.names, n));
     var c: Cursor = .init(r.src, tokens);
     var file: File = .{ .r = r, .c = &c, .once = once, .top = top };
     try file.run();
