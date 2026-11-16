@@ -362,11 +362,11 @@ pub fn read(r: *slots.Reader, once: *Once, top: bool) Allocator.Error!void {
     const lexed = try lex(r.gpa, r.src);
     for (lexed.issues.items) |issue| try r.deck.diags.append(r.gpa, .{ .code = issue.code, .file = r.file, .at = issue.start, .len = issue.len });
     const tokens = lexed.tokens.slice();
-    r.tags = tokens.items(.tag);
+    r.ends = tokens.items(.end);
     r.starts = tokens.items(.start);
     // Tables sized once per file from its token counts: a hint, every
     // append below still grows its table when the hint was short.
-    const n = count(r.tags);
+    const n = count(tokens.items(.tag));
     const deck = r.deck;
     const statements: usize = @as(usize, n.directives) + n.instances;
     try deck.stmts.ensureUnusedCapacity(r.gpa, statements);
