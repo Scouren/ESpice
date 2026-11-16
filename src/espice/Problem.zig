@@ -347,10 +347,11 @@ const Run = struct { session: Session, next_output: usize = 0 };
 ///
 /// Fails on a netlist error, a backend the build lacks, zero
 /// `max_parallel` (`error.InvalidConcurrency`), an unknown
-/// `point.abort_measure` (`error.UnknownMeasure`), or a query the output
-/// format cannot hold. Caller owns the result and frees it with `deinit`.
+/// `point.abort_measure` (`error.UnknownMeasure`), `point.emir` with an
+/// explicit GPU (`error.EmirNeedsCpu`), or a query the output format cannot
+/// hold. Caller owns the result and frees it with `deinit`.
 pub fn init(gpa: Allocator, io: std.Io, given: Options) !*Problem {
-    const options = config.threadsFromEnv(given);
+    const options = try config.emirOnCpu(config.threadsFromEnv(given));
     config.printLevers(options.timing_in_depth);
     var lap = lapStart(io, options.timing_in_depth);
     if (options.max_parallel == 0) return error.InvalidConcurrency;

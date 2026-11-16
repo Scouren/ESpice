@@ -4005,3 +4005,41 @@ test "Monte Carlo statistics count trials by their row's kind, never by a parame
     try t.expectEqual(@as(usize, 0), parsed.value.object.get("statistics").?.array.items.len);
     try t.expect(std.mem.indexOf(u8, text.written(), "Monte Carlo statistics") == null);
 }
+
+test "--emir (#237): a .step temp point's document carries the temperature it ran at" {
+    // Oracle: the deck's own `.step` values, and Ohm's law at each. tc1 =
+    // 0.01 makes R = 1k (1 + 0.01 (T - 27)): 980 ohm at 25 degC, 1580 ohm
+    // at 85 degC, so the current says which temperature the point ran at.
+    // Red at b788538d: `"temp": null` in both documents (confirmed by deck
+    // run).
+    const source = "emir step temp\nV1 in 0 dc 2\nR1 in 0 1k tc1=0.01\n.tran 1n 20n\n.step temp list 25 85\n.end\n";
+    var run = try emirRun(source, 1, .{ 0, 0 });
+    defer run.deinit();
+    try t.expectEqual(@as(usize, 2), run.docs.items.len);
+    for (run.docs.items, [_]f64{ 25, 85 }, [_]f64{ 980, 1580 }) |doc, temp, r| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, doc, .{});
+        defer parsed.deinit();
+        for (parsed.value.object.get("terminals").?.array.items) |term| {
+            const sign: f64 = if (std.mem.eql(u8, "p", term.object.get("terminal").?.string)) 1 else -1;
+            try t.expectApproxEqRel(sign * 2 / r, emirField(term, "avg"), 1e-9);
+        }
+        try t.expectEqual(false, parsed.value.object.get("temp").? == .null);
+        try t.expectEqual(temp, jsonFloat(parsed.value.object.get("temp").?));
+    }
+}
+
+test "Options.point.emir forces the CPU backend, as a deck emirfile does" {
+    // Oracle: `PointOptions.emir`'s contract (terminal currents are read off
+    // the host device batches, so the run is a CPU run) and the deck-side
+    // control, which already holds. Red at b788538d: `.auto` stayed for the
+    // option (confirmed by run, CD-2).
+    const body = "d5\nV1 in 0 dc 2\nR1 in 0 1k\n.tran 1n 20n\n";
+    const by_deck = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = body ++ ".options emirfile=\"d5.json\"\n.end\n", .origin = "d5.sp" } }, .backend = .{ .backend = .auto } });
+    defer by_deck.deinit();
+    try t.expectEqual(api.Request.cpu, by_deck.session.config.backend);
+    const by_option = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = body ++ ".end\n", .origin = "d5.sp" } }, .backend = .{ .backend = .auto }, .point = .{ .emir = true } });
+    defer by_option.deinit();
+    try t.expectEqual(api.Request.cpu, by_option.session.config.backend);
+    // An explicit GPU cannot serve it: refused before anything is built.
+    try t.expectError(error.EmirNeedsCpu, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = body ++ ".end\n", .origin = "d5.sp" } }, .backend = .{ .backend = .auto, .gpu_explicit = true }, .point = .{ .emir = true } }));
+}

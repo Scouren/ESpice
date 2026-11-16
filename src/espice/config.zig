@@ -13,6 +13,7 @@
 //! - `pub const HdlToolchain = frontend.Library.Toolchain`
 //! - `pub const Shared = struct`
 //! - `pub fn threadsFromEnv(options: Options) Options`
+//! - `pub fn emirOnCpu(options: Options) error{EmirNeedsCpu}!Options`
 //! - `pub fn printLevers(on: bool) void`
 //! - `pub fn execution(options: Options, prepared: *const frontend.Prepared, shared: Shared) error{ EmirNeedsCpu, UnknownLever }!analysis.ExecutionConfig`
 //! - `pub fn pointOptions(options: Options, prepared: *const frontend.Prepared, save_path: ?[]const u8) requests.PointOptions`
@@ -137,6 +138,22 @@ pub fn threadsFromEnv(options: Options) Options {
     fixed.auto_threads = false;
     assert(fixed.backend.device_threads >= 1);
     assert(fixed.backend.solver_threads >= 1 and fixed.backend.solver_threads <= 16);
+    return fixed;
+}
+
+/// Returns `options` on the CPU backend when `options.point.emir` asks for
+/// terminal currents: they are read off the host device batches (#237),
+/// which a GPU context leaves stale. `error.EmirNeedsCpu` when the caller
+/// asked for a GPU explicitly. `Problem.init` calls it before it starts any
+/// GPU driver; a deck's own `emirfile` is known only after the build, and
+/// `execution` holds it to the same rule.
+pub fn emirOnCpu(options: Options) error{EmirNeedsCpu}!Options {
+    if (!options.point.emir) return options;
+    if (options.backend.gpu_explicit) return error.EmirNeedsCpu;
+    var fixed = options;
+    fixed.backend.backend = .cpu;
+    assert(fixed.point.emir);
+    assert(!fixed.backend.gpu_explicit);
     return fixed;
 }
 

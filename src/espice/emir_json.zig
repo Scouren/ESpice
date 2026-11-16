@@ -75,7 +75,10 @@ fn writeEmir(out: *std.Io.Writer, deck: []const u8, lib: *const frontend.Library
     try out.print(",\n  \"analysis\": \"{t}\",\n  \"variant\": ", .{@as(requests.Kind, job)});
     try output.writeVariantJson(out, d.variants, points.variantOf(job), points.tempOf(job));
     try out.writeAll(",\n  \"temp\": ");
-    if (points.tempOf(job) orelse d.deck_temp) |temp| try output.writeJsonNumber(out, temp) else try out.writeAll("null");
+    // As the executor picks it: the query's own temperature, else its
+    // variant row's (a `.step temp` point), else the deck's.
+    const row_temp = if (points.variantOf(job)) |v| d.variants.tempAt(v) else null;
+    if (points.tempOf(job) orelse row_temp orelse d.deck_temp) |temp| try output.writeJsonNumber(out, temp) else try out.writeAll("null");
     // A static point has no window.
     if (job == .tran) {
         try out.writeAll(",\n  \"window\": [");
