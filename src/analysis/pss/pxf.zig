@@ -18,7 +18,10 @@ pub const Options = pac.Options;
 
 /// Contract entry: output at `opts.out_node`. Point-major complex rows
 /// (frequency, pxf_h{m}(node) for every sideband then node), (re, im) each.
+/// An unconverged PSS says so in the plot name and in a warning rather than
+/// failing.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+    try ctx.circuit.refuseDigital("pxf");
     const n: usize = ctx.circuit.n;
     const n_freqs: usize = opts.sweep.count();
     const n_sb: usize = 2 * @as(usize, opts.n_harmonics) + 1;
@@ -36,7 +39,8 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const lin = try pac.settle(ctx.circuit, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
     try pac.sweep(true, ctx.circuit, lin, drive, 0, freqs_buf, transfer, opts, scratch);
-    return result(ctx, freqs_buf, transfer, opts.n_harmonics, "Periodic Transfer Function Analysis");
+    if (!lin.converged) @import("std").debug.print("Warning: pxf: shooting did not converge; the transfer is about its last period\n", .{});
+    return result(ctx, freqs_buf, transfer, opts.n_harmonics, if (lin.converged) "Periodic Transfer Function Analysis" else "Periodic Transfer Function Analysis (PSS not converged)");
 }
 
 /// PXF's published shape, shared with `.hbxf`: point-major complex rows

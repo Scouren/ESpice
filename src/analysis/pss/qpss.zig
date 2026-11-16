@@ -5,8 +5,8 @@
 //!
 //! Contents:
 //! - `pub const Options = @import("core").query.Qpss`
-//! - `pub fn boxLines(spec: mhb.Spectrum, f1: f64, f2: f64, k1: u16, k2: u16, lines: []u32) void`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn boxLines(spec: mhb.Spectrum, f1: f64, f2: f64, k1: u16, k2: u16, lines: []u32) void`
 
 const std = @import("std");
 const root = @import("../types.zig");
@@ -14,30 +14,6 @@ const mhb = @import("mhb.zig");
 
 /// The `.qpss` query: tones f1, f2 and their truncations k1, k2.
 pub const Options = @import("core").query.Qpss;
-
-/// Fills `lines[(l + k2)(2k1 + 1) + (k + k1)]` with the index of the
-/// one-sided line of `spec` (ascending `spec.freqs`) at |k*f1 + l*f2|: k in
-/// -k1..k1 fastest, l in -k2..k2 slowest. A product the spectrum merged into
-/// another line within its 1e-14 relative tolerance maps to that line.
-/// Asserts lines.len is the box size and `spec` has a line.
-pub fn boxLines(spec: mhb.Spectrum, f1: f64, f2: f64, k1: u16, k2: u16, lines: []u32) void {
-    const nf1 = 2 * @as(usize, k1) + 1;
-    std.debug.assert(lines.len == nf1 * (2 * @as(usize, k2) + 1));
-    std.debug.assert(spec.freqs.len >= 1);
-    for (lines, 0..) |*line, flat| {
-        const kl = signedKL(flat, k1, k2);
-        const f = @abs(@as(f64, @floatFromInt(kl.k)) * f1 + @as(f64, @floatFromInt(kl.l)) * f2);
-        // The nearest line: the first at or above f, or the one below it.
-        const hi = std.sort.lowerBound(f64, spec.freqs, f, struct {
-            fn order(target: f64, x: f64) std.math.Order {
-                return std.math.order(target, x);
-            }
-        }.order);
-        const j = if (hi == spec.freqs.len or (hi > 0 and f - spec.freqs[hi - 1] < spec.freqs[hi] - f)) hi - 1 else hi;
-        std.debug.assert(@abs(spec.freqs[j] - f) <= 1e-12 * @max(f, 1));
-        line.* = @intCast(j);
-    }
-}
 
 /// Contract entry: one row per mix product (frequency k*f1 + l*f2, then each
 /// probe's |X_kl|). The grid is two-sided, so a real tone splits across its
@@ -60,7 +36,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const nf = 2 * spec.freqs.len - 1;
     const x_hat = try scratch.alloc(f64, @as(usize, ctx.circuit.n) * nf);
     defer scratch.free(x_hat);
-    const st = mhb.solve(ctx.circuit, x_hat, spec, &tones, hb_opts, scratch) catch |err| switch (err) {
+    const st = mhb.solve(ctx.circuit, ctx.x_op, x_hat, spec, &tones, hb_opts, scratch) catch |err| switch (err) {
         error.HbDidNotConverge => return error.QpssDidNotConverge,
         else => |e| return e, // else: every other error passes through unchanged
     };
@@ -93,6 +69,30 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         .npoints = n_rows,
         .data = data,
     };
+}
+
+/// Fills `lines[(l + k2)(2k1 + 1) + (k + k1)]` with the index of the
+/// one-sided line of `spec` (ascending `spec.freqs`) at |k*f1 + l*f2|: k in
+/// -k1..k1 fastest, l in -k2..k2 slowest. A product the spectrum merged into
+/// another line within its 1e-14 relative tolerance maps to that line.
+/// Asserts lines.len is the box size and `spec` has a line.
+pub fn boxLines(spec: mhb.Spectrum, f1: f64, f2: f64, k1: u16, k2: u16, lines: []u32) void {
+    const nf1 = 2 * @as(usize, k1) + 1;
+    std.debug.assert(lines.len == nf1 * (2 * @as(usize, k2) + 1));
+    std.debug.assert(spec.freqs.len >= 1);
+    for (lines, 0..) |*line, flat| {
+        const kl = signedKL(flat, k1, k2);
+        const f = @abs(@as(f64, @floatFromInt(kl.k)) * f1 + @as(f64, @floatFromInt(kl.l)) * f2);
+        // The nearest line: the first at or above f, or the one below it.
+        const hi = std.sort.lowerBound(f64, spec.freqs, f, struct {
+            fn order(target: f64, x: f64) std.math.Order {
+                return std.math.order(target, x);
+            }
+        }.order);
+        const j = if (hi == spec.freqs.len or (hi > 0 and f - spec.freqs[hi - 1] < spec.freqs[hi] - f)) hi - 1 else hi;
+        std.debug.assert(@abs(spec.freqs[j] - f) <= 1e-12 * @max(f, 1));
+        line.* = @intCast(j);
+    }
 }
 // ---- private ----
 

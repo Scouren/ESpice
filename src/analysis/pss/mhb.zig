@@ -27,24 +27,19 @@
 //! - `pub const Orbit = struct`
 //! - `Orbit`: `deinit`
 //! - `pub const test_access` (tests only)
-//! - `pub fn querySpectrum(gpa: std.mem.Allocator, opts: Options, tones: *[max_tones]f64) !Spectrum`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn querySpectrum(gpa: std.mem.Allocator, opts: Options, tones: *[max_tones]f64) !Spectrum`
 //! - `pub fn publish(ctx: *const root.RunCtx, opts: Options, spec: Spectrum, x_hat: []const f64) !root.Result`
 //! - `pub fn orbit(ckt: *root.Circuit, opts: Options, allocator: std.mem.Allocator) !Orbit`
+//! - `pub fn orbitAt(ckt: *root.Circuit, x_dc: []const f64, opts: Options, allocator: std.mem.Allocator) !Orbit`
 //! - `pub fn lineCount(gpa: std.mem.Allocator, opts: Options) !usize`
 //! - `pub fn solveOneTone(ckt: *root.Circuit, x_hat: []f64, options: Options, allocator: std.mem.Allocator) !SolveResult`
+//! - `pub fn solveOneToneAt(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, options: Options, allocator: std.mem.Allocator) !SolveResult`
 
 const std = @import("std");
 const root = @import("../types.zig");
 const take = root.take;
 const pss = @import("pss.zig");
-const num = @import("core").numerics;
-const solvers = @import("solver");
-const converger = solvers.converger;
-const dense_lu = solvers.dense_lu;
-const FreqSolver = solvers.freq_solve.FreqSolver;
-const Gmres = solvers.gmres.Gmres;
-const Gcrodr = solvers.gcrodr.Gcrodr;
 const SolveResult = pss.SolveResult;
 const mhb_gpu = @import("mhb_gpu.zig");
 const mhb_newton = @import("mhb_newton.zig");
@@ -121,20 +116,6 @@ pub const test_access = if (@import("builtin").is_test) .{
     .dft = dft,
 } else {};
 
-/// `spectrum` of `opts`' tones, f0 first, which land in `tones[0..spec.tones]`.
-/// error.InvalidQueryOptions for more than `max_tones` tones or a harmonic
-/// list that does not match them, and as `spectrum` otherwise.
-pub fn querySpectrum(gpa: std.mem.Allocator, opts: Options, tones: *[max_tones]f64) !Spectrum {
-    const count = 1 + opts.extra_tones.len;
-    if (count > max_tones or opts.extra_harmonics.len != opts.extra_tones.len) return error.InvalidQueryOptions;
-    var nharms: [max_tones]u16 = undefined;
-    tones[0] = opts.f0;
-    nharms[0] = opts.n_harmonics;
-    @memcpy(tones[1..count], opts.extra_tones);
-    @memcpy(nharms[1..count], opts.extra_harmonics);
-    return spectrum(gpa, tones[0..count], nharms[0..count], opts.intmodmax, opts.subharms);
-}
-
 /// Contract entry for `.hb TONES=` (any tone count) and the positional
 /// card with several tones: one row per spectral line, DC first then by
 /// frequency. With `opts.phasors` the rows are complex, (frequency, each
@@ -150,10 +131,24 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const nf = 2 * spec.freqs.len - 1;
     const x_hat = try scratch.alloc(f64, @as(usize, ctx.circuit.n) * nf);
     defer scratch.free(x_hat);
-    const st = try solve(ctx.circuit, x_hat, spec, tones[0..spec.tones], opts, scratch);
+    const st = try solve(ctx.circuit, ctx.x_op, x_hat, spec, tones[0..spec.tones], opts, scratch);
     if (!st.converged) return error.HbDidNotConverge;
 
     return publish(ctx, opts, spec, x_hat);
+}
+
+/// `spectrum` of `opts`' tones, f0 first, which land in `tones[0..spec.tones]`.
+/// error.InvalidQueryOptions for more than `max_tones` tones or a harmonic
+/// list that does not match them, and as `spectrum` otherwise.
+pub fn querySpectrum(gpa: std.mem.Allocator, opts: Options, tones: *[max_tones]f64) !Spectrum {
+    const count = 1 + opts.extra_tones.len;
+    if (count > max_tones or opts.extra_harmonics.len != opts.extra_tones.len) return error.InvalidQueryOptions;
+    var nharms: [max_tones]u16 = undefined;
+    tones[0] = opts.f0;
+    nharms[0] = opts.n_harmonics;
+    @memcpy(tones[1..count], opts.extra_tones);
+    @memcpy(nharms[1..count], opts.extra_harmonics);
+    return spectrum(gpa, tones[0..count], nharms[0..count], opts.intmodmax, opts.subharms);
 }
 
 /// `run`'s published rows from the converged `x_hat`, in `ctx.allocator`.
@@ -188,12 +183,20 @@ pub fn publish(ctx: *const root.RunCtx, opts: Options, spec: Spectrum, x_hat: []
     };
 }
 
-/// Solves `opts`' harmonic balance and samples the solution for
+/// `orbitAt` with no operating point given: the solve then finds its DC
+/// point here, from zero (`dcSeed`). For a caller that holds no session
+/// operating point; its callee makes every check.
+pub fn orbit(ckt: *root.Circuit, opts: Options, allocator: std.mem.Allocator) !Orbit {
+    return orbitAt(ckt, &.{}, opts, allocator);
+}
+
+/// Solves `opts`' harmonic balance from the operating point `x_dc`
+/// (`dcSeed`) and samples the solution for
 /// linearization. error.HbDidNotConverge when Newton stops short,
 /// error.InvalidQueryOptions when the spectrum has fewer than two lines,
 /// and as `solve` and `spectrum` otherwise. Free with `Orbit.deinit` on
 /// `allocator`.
-pub fn orbit(ckt: *root.Circuit, opts: Options, allocator: std.mem.Allocator) !Orbit {
+pub fn orbitAt(ckt: *root.Circuit, x_dc: []const f64, opts: Options, allocator: std.mem.Allocator) !Orbit {
     var tones: [max_tones]f64 = undefined;
     const spec = try querySpectrum(allocator, opts, &tones);
     errdefer spec.deinit(allocator);
@@ -212,7 +215,7 @@ pub fn orbit(ckt: *root.Circuit, opts: Options, allocator: std.mem.Allocator) !O
     const p = takePlanes(buf, &off, n * nt, nnz * nt);
     const x_sample = take(buf, &off, n);
     std.debug.assert(off == len);
-    const st = try solve(ckt, x_hat, spec, tone_list, opts, allocator);
+    const st = try solve(ckt, x_dc, x_hat, spec, tone_list, opts, allocator);
     if (!st.converged) return error.HbDidNotConverge;
     const tr = try transform(spec, tone_list, tr_buf, allocator);
     @memset(p.c, 0);
@@ -228,11 +231,19 @@ pub fn lineCount(gpa: std.mem.Allocator, opts: Options) !usize {
     return spec.freqs.len;
 }
 
-/// Solves one tone at f0 with K = `options.n_harmonics` through `solve`;
-/// `x_hat` in `hb.solveSpectrum`'s layout. Asserts K >= 1.
+/// `solveOneToneAt` with no operating point given (`dcSeed` then solves
+/// the DC point here). For a caller that holds no session operating point;
+/// its callee makes every check.
 pub fn solveOneTone(ckt: *root.Circuit, x_hat: []f64, options: Options, allocator: std.mem.Allocator) !SolveResult {
+    return solveOneToneAt(ckt, &.{}, x_hat, options, allocator);
+}
+
+/// Solves one tone at f0 with K = `options.n_harmonics` through `solve`,
+/// from the operating point `x_dc`; `x_hat` in `hb.solveSpectrum`'s
+/// layout. Asserts K >= 1.
+pub fn solveOneToneAt(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, options: Options, allocator: std.mem.Allocator) !SolveResult {
     const tones = [_]f64{options.f0};
     const spec = try spectrum(allocator, &tones, &.{options.n_harmonics}, 0, 1);
     defer spec.deinit(allocator);
-    return solve(ckt, x_hat, spec, &tones, options, allocator);
+    return solve(ckt, x_dc, x_hat, spec, &tones, options, allocator);
 }

@@ -12,16 +12,9 @@
 
 const std = @import("std");
 const root = @import("../types.zig");
-const take = root.take;
-const pss = @import("pss.zig");
-const num = @import("core").numerics;
 const solvers = @import("solver");
-const converger = solvers.converger;
-const dense_lu = solvers.dense_lu;
 const FreqSolver = solvers.freq_solve.FreqSolver;
 const Gmres = solvers.gmres.Gmres;
-const Gcrodr = solvers.gcrodr.Gcrodr;
-const SolveResult = pss.SolveResult;
 const mhb = @import("mhb.zig");
 const mhb_newton = @import("mhb_newton.zig");
 const mhb_spectrum = @import("mhb_spectrum.zig");
@@ -187,7 +180,7 @@ fn runGpuBatch(comptime backend: @import("gompute").Backend, ctxs: []const root.
             out[p] = err;
             continue;
         };
-        states[p] = Newton.init(ctx.circuit, spectra[p], spec, tones[0..spec.tones], options, ctx.scratch_allocator, false) catch |err| {
+        states[p] = Newton.init(ctx.circuit, ctx.x_op, spectra[p], spec, tones[0..spec.tones], options, ctx.scratch_allocator, false) catch |err| {
             out[p] = err;
             continue;
         };

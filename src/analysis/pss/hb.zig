@@ -16,11 +16,12 @@
 //! - `pub const Options = @import("core").query.Hb`
 //! - `pub const LaneOutcome = root.ErrorOf(run)!root.Result`
 //! - `pub const Spectrum = struct { status: SolveResult, f0: f64 }`
+//! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 //! - `pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void`
 //! - `pub fn solveSpectrum(ckt: *root.Circuit, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
+//! - `pub fn solveSpectrumAt(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
 //! - `pub fn solveOscillator(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum`
-//! - `pub fn orbit(x_hat: []const f64, n: usize, f0: f64, n_samples: usize, converged: bool, allocator: std.mem.Allocator) !pac.Orbit`
-//! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn orbit(x_hat: []const f64, n: usize, f0: f64, n_samples: usize, allocator: std.mem.Allocator) !pac.Orbit`
 
 const std = @import("std");
 const root = @import("../types.zig");
@@ -50,6 +51,45 @@ const oversample: usize = 2;
 
 const project_lanes = std.simd.suggestVectorLength(f64) orelse 4;
 
+/// Contract entry: harmonic magnitudes per probe as point-major rows
+/// (frequency = k*f0, probes...) for k = 0 .. n_harmonics; the DC row keeps
+/// its sign. Non-convergence is error.HbDidNotConverge.
+pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+    try ctx.circuit.refuseDigital("hb");
+    if (opts.extra_tones.len != 0 or opts.phasors) return mhb.run(ctx, opts);
+    const a = ctx.allocator;
+    const nf: usize = 2 * @as(usize, opts.n_harmonics) + 1;
+
+    const scratch = ctx.scratch_allocator;
+    const x_hat = try scratch.alloc(f64, @as(usize, ctx.circuit.n) * nf);
+    defer scratch.free(x_hat);
+    const st = if (opts.osc_node != root.GROUND)
+        try solveOscillator(ctx.circuit, ctx.x_op, x_hat, &.{}, opts, scratch)
+    else
+        try solveSpectrumAt(ctx.circuit, ctx.x_op, x_hat, &.{}, opts, scratch);
+    if (!st.status.converged) return error.HbDidNotConverge;
+
+    const names = try root.probeNames(ctx, "frequency");
+    const ncols = names.len;
+    const n_rows: usize = @as(usize, opts.n_harmonics) + 1;
+    const data = try a.alloc(f64, n_rows * ncols);
+    for (0..n_rows) |k| {
+        const row = data[k * ncols ..][0..ncols];
+        row[0] = @as(f64, @floatFromInt(k)) * st.f0;
+        for (ctx.probes, 0..) |node, p| {
+            const spec = x_hat[node * nf ..][0..nf];
+            row[p + 1] = if (k == 0) spec[0] else std.math.hypot(spec[2 * k - 1], spec[2 * k]);
+        }
+    }
+    return .{
+        .plotname = "Harmonic Balance",
+        .varnames = names,
+        .is_complex = false,
+        .npoints = n_rows,
+        .data = data,
+    };
+}
+
 /// Wide scheduler entry for driven sparse periodic systems. Dense and
 /// autonomous problems retain their ordinary query behavior.
 pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void {
@@ -69,7 +109,15 @@ pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome)
     mhb.runGpuLanes(ctxs, grouped_options, out);
 }
 
-/// Harmonic balance from the DC operating point, keeping every unknown's
+/// `solveSpectrumAt` with no operating point given: a driven solve then
+/// finds its DC point here, from zero (`mhb.dcSeed`). For a caller that
+/// holds no session operating point; its callee makes every check.
+pub fn solveSpectrum(ckt: *root.Circuit, x_hat: []f64, ppv: []f64, options: Options, allocator: std.mem.Allocator) !Spectrum {
+    return solveSpectrumAt(ckt, &.{}, x_hat, ppv, options, allocator);
+}
+
+/// Harmonic balance from the DC operating point `x_dc` (a driven solve
+/// seeds its DC coefficients with it, `mhb.dcSeed`), keeping every unknown's
 /// spectrum: `x_hat` (n * (2*n_harmonics+1), caller-owned) receives
 /// node-major blocks x_hat[node*nf..][0..nf] = [dc, cos_1, sin_1, ...,
 /// cos_K, sin_K], the last iterate when Newton does not converge. `orbit`
@@ -91,8 +139,9 @@ pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome)
 /// QueryCancelled from the per-iteration checkpoint, and error.Singular
 /// when the dense spectral Jacobian does not factor (a large driven
 /// circuit fails as `mhb.solve` instead).
-pub fn solveSpectrum(
+pub fn solveSpectrumAt(
     ckt: *root.Circuit,
+    x_dc: []const f64,
     x_hat: []f64,
     ppv: []f64,
     options: Options,
@@ -108,7 +157,7 @@ pub fn solveSpectrum(
     std.debug.assert(ppv.len == 0 or (ppv.len == total_unknowns and options.osc_node != root.GROUND));
     std.debug.assert(options.osc_node == root.GROUND or nh > 0);
     if (options.osc_node == root.GROUND and useGmres(n, nf))
-        return .{ .status = try mhb.solveOneTone(ckt, x_hat, options, allocator), .f0 = options.f0 };
+        return .{ .status = try mhb.solveOneToneAt(ckt, x_dc, x_hat, options, allocator), .f0 = options.f0 };
 
     var period: f64 = 1.0 / options.f0;
     var omega0: f64 = 2.0 * std.math.pi * options.f0;
@@ -159,7 +208,7 @@ pub fn solveSpectrum(
     const gs = take(arena, &off, 2 * nh + 1);
     std.debug.assert(off == total_f64);
 
-    if (osc == root.GROUND) try mhb.dcSeed(ckt, x_hat, x_sample, nf, options.tol);
+    if (osc == root.GROUND) try mhb.dcSeed(ckt, x_dc, x_hat, x_sample, nf, options.tol);
 
     // Harmonic-major basis: basis_cos[hi * nt + k] = cos((hi+1)*w0*t_k).
     // The IDFT/DFT read harmonics 1..K; the Jacobian's G(t) spectrum needs
@@ -432,7 +481,6 @@ pub fn orbit(
     n: usize,
     f0: f64,
     n_samples: usize,
-    converged: bool,
     allocator: std.mem.Allocator,
 ) !pac.Orbit {
     const nf = x_hat.len / n;
@@ -463,47 +511,9 @@ pub fn orbit(
             x.* = v;
         }
     }
-    return .{ .wave = wave, .converged = converged };
+    return .{ .wave = wave, .converged = true };
 }
 
-/// Contract entry: harmonic magnitudes per probe as point-major rows
-/// (frequency = k*f0, probes...) for k = 0 .. n_harmonics; the DC row keeps
-/// its sign. Non-convergence is error.HbDidNotConverge.
-pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    try ctx.circuit.refuseDigital("hb");
-    if (opts.extra_tones.len != 0 or opts.phasors) return mhb.run(ctx, opts);
-    const a = ctx.allocator;
-    const nf: usize = 2 * @as(usize, opts.n_harmonics) + 1;
-
-    const scratch = ctx.scratch_allocator;
-    const x_hat = try scratch.alloc(f64, @as(usize, ctx.circuit.n) * nf);
-    defer scratch.free(x_hat);
-    const st = if (opts.osc_node != root.GROUND)
-        try solveOscillator(ctx.circuit, ctx.x_op, x_hat, &.{}, opts, scratch)
-    else
-        try solveSpectrum(ctx.circuit, x_hat, &.{}, opts, scratch);
-    if (!st.status.converged) return error.HbDidNotConverge;
-
-    const names = try root.probeNames(ctx, "frequency");
-    const ncols = names.len;
-    const n_rows: usize = @as(usize, opts.n_harmonics) + 1;
-    const data = try a.alloc(f64, n_rows * ncols);
-    for (0..n_rows) |k| {
-        const row = data[k * ncols ..][0..ncols];
-        row[0] = @as(f64, @floatFromInt(k)) * st.f0;
-        for (ctx.probes, 0..) |node, p| {
-            const spec = x_hat[node * nf ..][0..nf];
-            row[p + 1] = if (k == 0) spec[0] else std.math.hypot(spec[2 * k - 1], spec[2 * k]);
-        }
-    }
-    return .{
-        .plotname = "Harmonic Balance",
-        .varnames = names,
-        .is_complex = false,
-        .npoints = n_rows,
-        .data = data,
-    };
-}
 // ---- private ----
 
 /// True when a driven solve of n unknowns and nf = 2K+1 coefficients each
@@ -672,7 +682,7 @@ test orbit {
     const nf = 7;
     const ns = 32;
     const x_hat = [n * nf]f64{ 0.5, 0.1, -0.2, 0.03, 0.04, -0.01, 0.02, 1.0, 0.8, 0, 0.1, -0.05, 0.02, 0.01 };
-    const orb = try orbit(&x_hat, n, 1e3, ns, true, gpa);
+    const orb = try orbit(&x_hat, n, 1e3, ns, gpa);
     defer gpa.free(orb.wave);
     try std.testing.expectEqual(@as(usize, ns), orb.samples(n));
     try std.testing.expectApproxEqRel(@as(f64, 1e-3), orb.wave[ns * (n + 1)], 1e-15);
@@ -727,13 +737,13 @@ test "seed shifts time so the osc node's fundamental is a pure cosine" {
     const nf = 5;
     const ns = 32;
     const x_hat = [n * nf]f64{ 0.5, 0.1, -0.2, 0.03, 0.04, 1.0, 0, 0.8, 0.1, -0.05 };
-    const orb = try orbit(&x_hat, n, 1e3, ns, true, gpa);
+    const orb = try orbit(&x_hat, n, 1e3, ns, gpa);
     defer gpa.free(orb.wave);
     var back: [n * nf]f64 = undefined;
     seed(&back, orb, n, 1);
     try std.testing.expectApproxEqAbs(@as(f64, 0.8), back[nf + 1], 1e-12);
     try std.testing.expectEqual(@as(f64, 0), back[nf + 2]);
-    const shifted = try orbit(&back, n, 1e3, ns, true, gpa);
+    const shifted = try orbit(&back, n, 1e3, ns, gpa);
     defer gpa.free(shifted.wave);
     for (0..ns) |k| for (shifted.state(k, n), orb.state((k + ns / 4) % ns, n)) |got, want| {
         try std.testing.expectApproxEqAbs(want, got, 1e-12);
@@ -744,7 +754,7 @@ test "orbit frees its table and wave on every allocation failure" {
     const x_hat = [_]f64{ 0.5, 0.1, -0.2 };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn f(gpa: std.mem.Allocator, x: []const f64) !void {
-            const orb = try orbit(x, 1, 1e3, 8, true, gpa);
+            const orb = try orbit(x, 1, 1e3, 8, gpa);
             gpa.free(orb.wave);
         }
     }.f, .{&x_hat});

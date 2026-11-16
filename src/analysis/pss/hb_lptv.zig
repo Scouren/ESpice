@@ -42,6 +42,7 @@ pub const Ac = struct {
     /// `opts.out_node`, in `.pac`'s shape: point-major complex rows
     /// (frequency, tf_h{-M}..tf_h{+M}). Several tones go to `mhb_lptv.ac`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+        try ctx.circuit.refuseDigital("hbac");
         if (opts.extra_tones.len != 0) return mhb_lptv.ac(ctx, opts);
         const scratch = ctx.scratch_allocator;
         const n_freqs: usize = opts.sweep.count();
@@ -49,7 +50,7 @@ pub const Ac = struct {
         defer scratch.free(freqs);
         const transfer = try scratch.alloc(Complex, n_freqs * (2 * @as(usize, opts.n_sidebands) + 1));
         defer scratch.free(transfer);
-        const lin = try linearize(ctx.circuit, opts, .ac, scratch);
+        const lin = try linearize(ctx.circuit, ctx.x_op, opts, .ac, scratch);
         defer lin.deinit(scratch);
         try pac.sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, pacOptions(opts), scratch);
         return pac.result(ctx.allocator, freqs, transfer, opts.n_sidebands, "Harmonic Balance AC Analysis");
@@ -66,6 +67,7 @@ pub const Xf = struct {
     /// (frequency, pxf_h{m}(node) for every sideband then node). Several
     /// tones go to `mhb_lptv.xf`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+        try ctx.circuit.refuseDigital("hbxf");
         if (opts.extra_tones.len != 0) return mhb_lptv.xf(ctx, opts);
         const scratch = ctx.scratch_allocator;
         const n: usize = ctx.circuit.n;
@@ -77,7 +79,7 @@ pub const Xf = struct {
         const drive = try scratch.alloc(f64, 2 * n);
         defer scratch.free(drive);
         root.outputDrive(drive, opts.out_node, root.GROUND);
-        const lin = try linearize(ctx.circuit, opts, .ac, scratch);
+        const lin = try linearize(ctx.circuit, ctx.x_op, opts, .ac, scratch);
         defer lin.deinit(scratch);
         try pac.sweep(true, ctx.circuit, lin, drive, 0, freqs, transfer, pacOptions(opts), scratch);
         return pxf.result(ctx, freqs, transfer, opts.n_sidebands, "Harmonic Balance Transfer Function Analysis");
@@ -93,6 +95,7 @@ pub const Noise = struct {
     /// `.pnoise`'s shape: point-major rows (frequency, hbnoise_density).
     /// Several tones go to `mhb_lptv.noise`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+        try ctx.circuit.refuseDigital("hbnoise");
         if (opts.extra_tones.len != 0) return mhb_lptv.noise(ctx, opts);
         const scratch = ctx.scratch_allocator;
         const srcs = try ctx.circuit.collectNoiseSources(ctx.x_op, scratch);
@@ -102,7 +105,7 @@ pub const Noise = struct {
         defer scratch.free(freqs);
         const density = try scratch.alloc(f64, n_points);
         defer scratch.free(density);
-        const orb = try orbit(ctx.circuit, opts, scratch);
+        const orb = try orbit(ctx.circuit, ctx.x_op, opts, scratch);
         defer scratch.free(orb.wave);
         try pnoise.orbitSweep(ctx.circuit, orb, srcs, freqs, density, .{
             .tol = opts.tol,
@@ -138,6 +141,7 @@ pub const Lin = struct {
     /// error.PortBandOutsideSidebands when a band's harmonic exceeds
     /// `opts.n_sidebands`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+        try ctx.circuit.refuseDigital("hblin");
         const a = ctx.allocator;
         const scratch = ctx.scratch_allocator;
         const ckt = ctx.circuit;
@@ -147,7 +151,7 @@ pub const Lin = struct {
         const n_harm: usize = opts.n_sidebands;
         for (ports) |p| if (@abs(p.band.harmonic) > n_harm) return error.PortBandOutsideSidebands;
         const lptv = opts.lptv();
-        const orb = try orbit(ckt, lptv, scratch);
+        const orb = try orbit(ckt, ctx.x_op, lptv, scratch);
         defer scratch.free(orb.wave);
         const lin = try pac.linearize(ckt, orb, .ac, scratch);
         defer lin.deinit(scratch);
@@ -295,21 +299,22 @@ const min_samples: usize = 64;
 
 /// Solves HB and samples its orbit on a power-of-two grid wide enough for
 /// HB's own 2(2K+1) points and for sideband offsets up to 2M.
+/// The solve starts from the operating point `x_dc` (`mhb.dcSeed`).
 /// error.HbDidNotConverge when Newton stops short. The caller frees `wave`.
-fn orbit(ckt: *root.Circuit, opts: HbLptv, allocator: std.mem.Allocator) !pac.Orbit {
+fn orbit(ckt: *root.Circuit, x_dc: []const f64, opts: HbLptv, allocator: std.mem.Allocator) !pac.Orbit {
     const n: usize = ckt.n;
     const nf = 2 * @as(usize, opts.n_harmonics) + 1;
     const x_hat = try allocator.alloc(f64, n * nf);
     defer allocator.free(x_hat);
-    const st = try hb.solveSpectrum(ckt, x_hat, &.{}, opts.hb(), allocator);
+    const st = try hb.solveSpectrumAt(ckt, x_dc, x_hat, &.{}, opts.hb(), allocator);
     if (!st.status.converged) return error.HbDidNotConverge;
     const n_sb = 2 * @as(usize, opts.n_sidebands) + 1;
-    return hb.orbit(x_hat, n, opts.f0, pnoise.samplesFor(@max(min_samples, 2 * nf), n_sb), true, allocator);
+    return hb.orbit(x_hat, n, opts.f0, pnoise.samplesFor(@max(min_samples, 2 * nf), n_sb), allocator);
 }
 
 /// The HB orbit linearized under `kind`. The caller owns the result.
-fn linearize(ckt: *root.Circuit, opts: HbLptv, kind: root.AnalysisKind, allocator: std.mem.Allocator) !pac.Linearization {
-    const orb = try orbit(ckt, opts, allocator);
+fn linearize(ckt: *root.Circuit, x_dc: []const f64, opts: HbLptv, kind: root.AnalysisKind, allocator: std.mem.Allocator) !pac.Linearization {
+    const orb = try orbit(ckt, x_dc, opts, allocator);
     defer allocator.free(orb.wave);
     return pac.linearize(ckt, orb, kind, allocator);
 }
@@ -327,6 +332,7 @@ test "Lin.sideband offsets the signed band by M" {
 }
 
 test {
-    // mhb_lptv.zig is reached only through here.
+    // mhb_lptv.zig and entry_tests.zig are reached only through here.
     _ = mhb_lptv;
+    _ = @import("entry_tests.zig");
 }

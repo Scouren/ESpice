@@ -71,6 +71,7 @@ const Diffusion = struct {
 /// Contract entry: phase noise of the oscillator `opts.osc_node` names, as
 /// point-major rows (frequency offset, phnoise in dBc/Hz).
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+    try ctx.circuit.refuseDigital("phasenoise");
     const scratch = ctx.scratch_allocator;
     const n: usize = ctx.circuit.n;
     const nf = 2 * @as(usize, opts.n_harmonics) + 1;
@@ -130,9 +131,9 @@ fn diffusion(ckt: *root.Circuit, x_hat: []const f64, y: []f64, f0: f64, n_sample
         spec[0] = -spec[0];
         for (spec[1..]) |*coeff| coeff.* *= -2;
     }
-    const orb = try hb.orbit(x_hat, n, f0, n_samples, true, allocator);
+    const orb = try hb.orbit(x_hat, n, f0, n_samples, allocator);
     defer allocator.free(orb.wave);
-    const ppv = try hb.orbit(y, n, f0, n_samples, true, allocator);
+    const ppv = try hb.orbit(y, n, f0, n_samples, allocator);
     defer allocator.free(ppv.wave);
 
     var d: Diffusion = .{ .white = 0, .dc = &.{}, .ef = &.{} };
@@ -187,7 +188,7 @@ fn periodic(ckt: *root.Circuit, x_hat: []const f64, f0: f64, srcs: []const root.
     const freqs = try allocator.alloc(f64, offsets.len);
     defer allocator.free(freqs);
     for (freqs, offsets) |*f, fm| f.* = fm + k * f0;
-    const orb = try hb.orbit(x_hat, n, f0, pnoise.samplesFor(@max(min_samples, 2 * nf), nf), true, allocator);
+    const orb = try hb.orbit(x_hat, n, f0, pnoise.samplesFor(@max(min_samples, 2 * nf), nf), allocator);
     defer allocator.free(orb.wave);
     try pnoise.orbitSweep(ckt, orb, srcs, freqs, out, .{
         .tol = opts.tol,

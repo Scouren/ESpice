@@ -15,6 +15,7 @@
 //! - `Linearization`: `deinit`
 //! - `pub const Orbit = struct`
 //! - `Orbit`: `state`, `samples`
+//! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 //! - `pub fn sweep(comptime adjoint: bool, ckt: *root.Circuit, lin: Linearization, drive: []const f64, probe_node: u32, freqs: []f64, out: []Complex, options: Options, allocator: std.mem.Allocator) !void`
 //! - `pub fn sidebandOmegas(omegas: []f64, f_in: f64, f_lo: f64, n_harm: usize) void`
 //! - `pub fn orbit(ckt: *root.Circuit, x_init: []const f64, options: pss.Options, allocator: std.mem.Allocator) !Orbit`
@@ -24,7 +25,6 @@
 //! - `pub fn dynSpectra(ckt: *root.Circuit, lin: Linearization, omegas: []const f64, work: []f64, hat: []Complex) void`
 //! - `pub fn addDynConversion(comptime transpose: bool, a_work: []f64, lin: Linearization, slots: []const u32, hat: []const Complex, n: usize, n_sb: usize, nn: usize, nn2: usize) void`
 //! - `pub inline fn buildConversionMatrix(comptime transpose: bool, a_work: []f64, lin: Linearization, n: usize, n_sb: usize, nn: usize, nn2: usize, f_in: f64, options: Options) void`
-//! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 //! - `pub fn result(a: std.mem.Allocator, freqs: []const f64, transfer: []const Complex, n_harmonics: u16, plotname: []const u8) !root.Result`
 //! - `pub fn mapHarmonicToFftBin(m: i32, n_samples: usize) ?usize`
 //! - `?`: `matvec`, `precond`
@@ -66,6 +66,10 @@ pub const Linearization = struct {
     /// frequency. Empty otherwise.
     wave: []const f64 = &.{},
     kind: root.AnalysisKind = .ac,
+    /// False when the orbit these were sampled on did not converge (a
+    /// shooting that stopped short, or one whose period integration failed
+    /// and left it zeroed): `run` and `pxf.run` then say so in the plot name.
+    converged: bool = true,
 
     /// Frees g_hat, c_hat and wave with the allocator `linearize` took;
     /// the pattern slices stay the circuit's.
@@ -102,6 +106,29 @@ const krylov_restart: u32 = 60;
 const krylov_tol: f64 = 1e-11;
 
 const krylov_max_restarts: u32 = 20;
+
+/// Contract entry: the deck's AC excitation (`ctx.ac_drive`, applied as
+/// `.ac` applies it) on sideband 0, read at `opts.out_node`. Point-major
+/// complex rows (frequency, tf_h{-M}..tf_h{+M}), (re, im) per variable. An
+/// unconverged PSS says so in the plot name and in a warning rather than
+/// failing.
+pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+    try ctx.circuit.refuseDigital("pac");
+    const a = ctx.allocator;
+    const n_freqs: usize = opts.sweep.count();
+    const n_sb: usize = 2 * @as(usize, opts.n_harmonics) + 1;
+    const scratch = ctx.scratch_allocator;
+    const freqs = try scratch.alloc(f64, n_freqs);
+    defer scratch.free(freqs);
+    const transfer = try scratch.alloc(Complex, n_freqs * n_sb);
+    defer scratch.free(transfer);
+
+    const lin = try settle(ctx.circuit, ctx.x_op, opts, scratch);
+    defer lin.deinit(scratch);
+    try sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, opts, scratch);
+    if (!lin.converged) std.debug.print("Warning: pac: shooting did not converge; the transfer is about its last period\n", .{});
+    return result(a, freqs, transfer, opts.n_harmonics, if (lin.converged) "Periodic AC Analysis" else "Periodic AC Analysis (PSS not converged)");
+}
 
 /// The LPTV sweep PAC, PXF and PNOISE share: per input frequency build the
 /// conversion matrix A(f) (A^T when `adjoint`) from `lin`, drive sideband
@@ -195,7 +222,7 @@ pub fn linearize(ckt: *root.Circuit, orb: Orbit, kind: root.AnalysisKind, alloca
     try spectra(td[plane..], n_samples, c_hat, allocator);
     const wave: []const f64 = if (ckt.ac_dyn_slots.len != 0) try allocator.dupe(f64, orb.wave) else &.{};
 
-    return .{ .g_hat = g_hat, .c_hat = c_hat, .col_ptr = ckt.col_ptr, .row_idx = ckt.row_idx, .wave = wave, .kind = kind };
+    return .{ .g_hat = g_hat, .c_hat = c_hat, .col_ptr = ckt.col_ptr, .row_idx = ckt.row_idx, .wave = wave, .kind = kind, .converged = orb.converged };
 }
 
 /// Fourier coefficients of the `td.len / n_samples` series stored
@@ -337,25 +364,6 @@ pub inline fn buildConversionMatrix(
             }
         }
     }
-}
-
-/// Contract entry: the deck's AC excitation (`ctx.ac_drive`, applied as
-/// `.ac` applies it) on sideband 0, read at `opts.out_node`. Point-major
-/// complex rows (frequency, tf_h{-M}..tf_h{+M}), (re, im) per variable.
-pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    const a = ctx.allocator;
-    const n_freqs: usize = opts.sweep.count();
-    const n_sb: usize = 2 * @as(usize, opts.n_harmonics) + 1;
-    const scratch = ctx.scratch_allocator;
-    const freqs = try scratch.alloc(f64, n_freqs);
-    defer scratch.free(freqs);
-    const transfer = try scratch.alloc(Complex, n_freqs * n_sb);
-    defer scratch.free(transfer);
-
-    const lin = try settle(ctx.circuit, ctx.x_op, opts, scratch);
-    defer lin.deinit(scratch);
-    try sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, opts, scratch);
-    return result(a, freqs, transfer, opts.n_harmonics, "Periodic AC Analysis");
 }
 
 /// PAC's published shape, shared with `.hbac`: point-major complex rows

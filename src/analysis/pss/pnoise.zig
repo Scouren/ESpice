@@ -12,13 +12,13 @@
 //! Contents:
 //! - `pub const Options = @import("core").query.Pnoise`
 //! - `pub const NoiseSource = root.NoiseSource`
+//! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 //! - `pub inline fn sourcePsd(white: f64, flicker: f64, ef: f64, f_sideband: f64) f64`
 //! - `pub fn samplesFor(requested: usize, n_sb: usize) usize`
 //! - `pub fn orbitSweep(ckt: *root.Circuit, orb: pac.Orbit, noise_sources: []const NoiseSource, freqs: []f64, density: []f64, options: Options, allocator: std.mem.Allocator) !void`
 //! - `pub fn sampleAmplitudes(ckt: *const root.Circuit, x: []const f64, srcs: []const NoiseSource, k: usize, n_samples: usize, amp: []f64, exponent: []f64, allocator: std.mem.Allocator) !void`
 //! - `pub inline fn whiteShape(src: NoiseSource, f: f64) f64`
 //! - `pub inline fn signedSqrt(d: f64) f64`
-//! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 //! - `pub fn result(a: std.mem.Allocator, freqs: []const f64, density: []const f64, column: []const u8, plotname: []const u8) !root.Result`
 
 const std = @import("std");
@@ -31,6 +31,32 @@ pub const Options = @import("core").query.Pnoise;
 
 /// One device noise generator between two nodes, as `collectNoiseSources` lists it.
 pub const NoiseSource = root.NoiseSource;
+
+/// Contract entry: device noise sources at ctx.x_op, LPTV sweep. Point-major
+/// rows (frequency, pnoise_density); an unconverged PSS says so in the plot
+/// name rather than failing.
+pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+    try ctx.circuit.refuseDigital("pnoise");
+    const x_op = ctx.x_op;
+
+    const scratch = ctx.scratch_allocator;
+    const srcs = try ctx.circuit.collectNoiseSources(x_op, scratch);
+    defer scratch.free(srcs);
+
+    const n_points = opts.sweep.count();
+    const freqs_buf = try scratch.alloc(f64, n_points);
+    defer scratch.free(freqs_buf);
+    const density_buf = try scratch.alloc(f64, n_points);
+    defer scratch.free(density_buf);
+
+    const pss_converged = try sweep(ctx.circuit, x_op, srcs, freqs_buf, density_buf, opts, scratch);
+    if (opts.strobe) |t| {
+        var res = try result(ctx.allocator, freqs_buf, density_buf, "ptdnoise_density", "");
+        res.plotname = try ctx.allocator.print("Periodic Time-Dependent Noise Analysis (time={e}){s}", .{ t, if (pss_converged) "" else " (PSS not converged)" });
+        return res;
+    }
+    return result(ctx.allocator, freqs_buf, density_buf, "pnoise_density", if (pss_converged) "Periodic Noise Analysis" else "Periodic Noise Analysis (PSS not converged)");
+}
 
 /// S(f) = white + flicker/|f|^ef at one sideband, from one time sample's
 /// coefficients.
@@ -175,31 +201,6 @@ pub inline fn whiteShape(src: NoiseSource, f: f64) f64 {
 /// sign(d)*sqrt(|d|): a source amplitude whose square is the density d.
 pub inline fn signedSqrt(d: f64) f64 {
     return std.math.copysign(@sqrt(@abs(d)), d);
-}
-
-/// Contract entry: device noise sources at ctx.x_op, LPTV sweep. Point-major
-/// rows (frequency, pnoise_density); an unconverged PSS says so in the plot
-/// name rather than failing.
-pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    const x_op = ctx.x_op;
-
-    const scratch = ctx.scratch_allocator;
-    const srcs = try ctx.circuit.collectNoiseSources(x_op, scratch);
-    defer scratch.free(srcs);
-
-    const n_points = opts.sweep.count();
-    const freqs_buf = try scratch.alloc(f64, n_points);
-    defer scratch.free(freqs_buf);
-    const density_buf = try scratch.alloc(f64, n_points);
-    defer scratch.free(density_buf);
-
-    const pss_converged = try sweep(ctx.circuit, x_op, srcs, freqs_buf, density_buf, opts, scratch);
-    if (opts.strobe) |t| {
-        var res = try result(ctx.allocator, freqs_buf, density_buf, "ptdnoise_density", "");
-        res.plotname = try ctx.allocator.print("Periodic Time-Dependent Noise Analysis (time={e}){s}", .{ t, if (pss_converged) "" else " (PSS not converged)" });
-        return res;
-    }
-    return result(ctx.allocator, freqs_buf, density_buf, "pnoise_density", if (pss_converged) "Periodic Noise Analysis" else "Periodic Noise Analysis (PSS not converged)");
 }
 
 /// The periodic-noise shape, shared with `.hbnoise`: point-major rows

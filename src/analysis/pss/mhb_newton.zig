@@ -26,8 +26,8 @@
 //! - `pub fn takePlanes(slab: []f64, off: *usize, node_len: usize, slot_len: usize) Planes`
 //! - `pub fn sampleDt(spec: Spectrum) f64`
 //! - `pub fn sample(ckt: *root.Circuit, tr: Transform, nf: usize, dt: f64, x_hat: []const f64, x_sample: []f64, p: Planes) void`
-//! - `pub fn dcSeed(ckt: *root.Circuit, x_hat: []f64, x_sample: []f64, nf: usize, tol: converger.Tolerances) !void`
-//! - `pub fn solve(ckt: *root.Circuit, x_hat: []f64, spec: Spectrum, tones: []const f64, options: Options, allocator: std.mem.Allocator) !SolveResult`
+//! - `pub fn dcSeed(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, x_sample: []f64, nf: usize, tol: converger.Tolerances) !void`
+//! - `pub fn solve(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, spec: Spectrum, tones: []const f64, options: Options, allocator: std.mem.Allocator) !SolveResult`
 
 const std = @import("std");
 const root = @import("../types.zig");
@@ -36,15 +36,13 @@ const pss = @import("pss.zig");
 const num = @import("core").numerics;
 const solvers = @import("solver");
 const converger = solvers.converger;
-const dense_lu = solvers.dense_lu;
 const FreqSolver = solvers.freq_solve.FreqSolver;
 const Gmres = solvers.gmres.Gmres;
 const Gcrodr = solvers.gcrodr.Gcrodr;
 const SolveResult = pss.SolveResult;
-const mhb = @import("mhb.zig");
 const mhb_spectrum = @import("mhb_spectrum.zig");
 const mhb_transform = @import("mhb_transform.zig");
-const Options = mhb.Options;
+const Options = @import("core").query.Hb;
 const Spectrum = mhb_spectrum.Spectrum;
 const Transform = mhb_transform.Transform;
 const Fold = mhb_transform.Fold;
@@ -202,9 +200,10 @@ pub const Newton = struct {
     iter: u16 = 0,
     backtracks: usize = 0,
 
-    /// Returns one point's Newton state from `x_hat`'s start. Caller owns it;
-    /// free with `deinit`.
-    pub fn init(ckt: *root.Circuit, x_hat: []f64, spec: Spectrum, tones: []const f64, options: Options, allocator: std.mem.Allocator, single_gpu: bool) !Newton {
+    /// Returns one point's Newton state, `x_hat` seeded at the operating
+    /// point `x_dc` (`dcSeed`; empty: solved here). Caller owns it; free
+    /// with `deinit`.
+    pub fn init(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, spec: Spectrum, tones: []const f64, options: Options, allocator: std.mem.Allocator, single_gpu: bool) !Newton {
         const n: usize = ckt.n;
         const nnz: usize = ckt.nnz;
         const m = spec.freqs.len;
@@ -233,7 +232,7 @@ pub const Newton = struct {
         std.debug.assert(off == len);
         for (omegas, spec.freqs) |*w, f| w.* = 2 * std.math.pi * f;
         if (!ckt.has_charge) @memset(planes.c, 0);
-        try dcSeed(ckt, x_hat, x_sample, nf, options.tol);
+        try dcSeed(ckt, x_dc, x_hat, x_sample, nf, options.tol);
         var fs = try FreqSolver.fromCircuit(allocator, ckt, x_sample);
         errdefer fs.deinit();
         // Complex held factors for the single driver, host or device; the
@@ -491,27 +490,36 @@ pub fn sample(ckt: *root.Circuit, tr: Transform, nf: usize, dt: f64, x_hat: []co
 }
 
 /// Zeroes `x_hat` (node-major, `nf` coefficients per node) and seeds each
-/// node's DC coefficient with the DC operating point, solved into
-/// `x_sample`, which cuts the iteration count on biased circuits. Best
-/// effort: a failed solve seeds its last iterate; only cancellation and out
-/// of memory propagate. Asserts that `x_hat` holds `nf` per unknown.
-pub fn dcSeed(ckt: *root.Circuit, x_hat: []f64, x_sample: []f64, nf: usize, tol: converger.Tolerances) !void {
+/// node's DC coefficient with the operating point, left in `x_sample`:
+/// `x_dc` when it holds the circuit's unknowns (the session's point, with
+/// its nodesets and ladder), else the DC point solved here from zero. That
+/// solve is best effort: a failure seeds its last iterate; only
+/// cancellation and out of memory propagate. Asserts that `x_hat` holds
+/// `nf` per unknown and that `x_dc` is empty or holds every unknown.
+pub fn dcSeed(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, x_sample: []f64, nf: usize, tol: converger.Tolerances) !void {
     const n: usize = ckt.n;
     std.debug.assert(x_hat.len == n * nf);
     std.debug.assert(x_sample.len >= n);
+    std.debug.assert(x_dc.len == 0 or x_dc.len >= n);
     @memset(x_hat, 0);
-    const ws = try ckt.workspace();
-    ckt.setSimState(.{ .kind = .dc });
-    @memset(x_sample, 0);
-    _ = converger.run(ckt, ws, x_sample, 0, converger.optionsFromTolerances(tol, null), root.EvalHook{}) catch |err| switch (err) {
-        error.QueryCancelled, error.OutOfMemory => return err,
-        else => {}, // else: the DC seed is best effort
-    };
+    if (x_dc.len != 0) {
+        ckt.setSimState(.{ .kind = .dc });
+        @memcpy(x_sample[0..n], x_dc[0..n]);
+    } else {
+        const ws = try ckt.workspace();
+        ckt.setSimState(.{ .kind = .dc });
+        @memset(x_sample, 0);
+        _ = converger.run(ckt, ws, x_sample, 0, converger.optionsFromTolerances(tol, null), root.EvalHook{}) catch |err| switch (err) {
+            error.QueryCancelled, error.OutOfMemory => return err,
+            else => {}, // else: the DC seed is best effort
+        };
+    }
     for (0..n) |node| x_hat[node * nf] = x_sample[node];
 }
 
 /// Driven harmonic balance on `spec` (tones `tones` Hz) from the DC
-/// operating point. `x_hat` (n·(2m-1), caller-owned) receives node-major
+/// operating point `x_dc` (`dcSeed`; empty: solved here). `x_hat`
+/// (n·(2m-1), caller-owned) receives node-major
 /// blocks [dc, c_1, s_1, ...], the last iterate when Newton does not
 /// converge. Newton takes the `LineSearch`; each step
 /// is GMRES on the matrix-free Jacobian with the block-diagonal
@@ -521,8 +529,8 @@ pub fn dcSeed(ckt: *root.Circuit, x_hat: []f64, x_sample: []f64, nf: usize, tol:
 /// step that stops short is taken as it stands. Errors: OutOfMemory,
 /// QueryCancelled, error.HbDidNotConverge when the collocation transform
 /// of several tones is singular, and `FreqSolver.factorEach`'s.
-pub fn solve(ckt: *root.Circuit, x_hat: []f64, spec: Spectrum, tones: []const f64, options: Options, allocator: std.mem.Allocator) !SolveResult {
-    var state = try Newton.init(ckt, x_hat, spec, tones, options, allocator, true);
+pub fn solve(ckt: *root.Circuit, x_dc: []const f64, x_hat: []f64, spec: Spectrum, tones: []const f64, options: Options, allocator: std.mem.Allocator) !SolveResult {
+    var state = try Newton.init(ckt, x_dc, x_hat, spec, tones, options, allocator, true);
     defer state.deinit();
     while (state.phase != .done) switch (state.phase) {
         .sample => {
