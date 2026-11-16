@@ -10,7 +10,7 @@
 //! - `pub const bypass_models`, `bypass_models_c4`, `pub const charge_only`, `pub const load_check`
 //! - `pub const GpuRefusal = enum`
 //! - `pub fn chargeOnlyFields(comptime D: type) []const []const u8`
-//! - `pub fn skipsTimerState(comptime D: type) bool`, `hasSpiceBreaks`,
+//! - `pub fn skipsTimerState(comptime D: type) bool`, `hasBreakpointCache`, `hasSpiceBreaks`,
 //!   `predictsOverDeltaOld2`, `hasAbsdelayState`, `walksPending`,
 //!   `holdsOnlyHeld`, `hasInstanceField`, `gpuEligible`, `gpuHostStepped`,
 //!   `statusOnlyMutable`, `hasStateKernel`, `hasCtlKernel`, `constJacobian`
@@ -129,11 +129,18 @@ pub fn skipsTimerState(comptime D: type) bool {
     return true;
 }
 
+/// Whether D's batch caches its next breakpoint. Only timer-only models do:
+/// their breakpoints are pure in (model, t). Native lines rewrite
+/// `Model.brk` as they step, so theirs are not.
+pub fn hasBreakpointCache(comptime D: type) bool {
+    return @hasDecl(D, "nextBreakpoint") and skipsTimerState(D);
+}
+
 /// A source model whose PULSE and PWL corners follow ngspice's request-time
 /// rounding (`spicePulseBreak`, `spicePwlBreak`) instead of VerA's timer
 /// arithmetic.
 pub fn hasSpiceBreaks(comptime D: type) bool {
-    return @hasDecl(D, "nextBreakpoint") and skipsTimerState(D) and @hasField(D.Model, "pulse_td");
+    return hasBreakpointCache(D) and @hasField(D.Model, "pulse_td");
 }
 
 pub fn predictsOverDeltaOld2(comptime D: type) bool {

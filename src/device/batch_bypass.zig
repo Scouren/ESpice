@@ -109,8 +109,7 @@ pub fn Bypass(comptime D: type) type {
         /// no time-dependent stimulus, no Newton history, no evaluation that
         /// writes the instance beyond a status latch, and not a constant
         /// Jacobian (whose evaluation costs less than a replay).
-        pub const bypassable = !(@hasDecl(D, "nextBreakpoint") and traits.skipsTimerState(D)) and
-            !traits.hasSpiceBreaks(D) and !traits.skipsTimerState(D) and
+        pub const bypassable = !traits.skipsTimerState(D) and
             !@hasDecl(D, "advanceIteration") and !@hasDecl(D, "checkConvergence") and
             !(@hasDecl(D, "mutable_eval") and D.mutable_eval and !traits.statusOnlyMutable(D)) and
             !(@hasDecl(D, "constant") and D.constant.g) and (@hasDecl(D, "u_kinds") or c4_only) and

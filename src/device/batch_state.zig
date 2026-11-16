@@ -19,7 +19,6 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const Allocator = std.mem.Allocator;
 const contract = @import("contract");
 const abi = @import("device_abi");
 const layout = @import("layout.zig");
@@ -43,13 +42,9 @@ pub fn State(comptime D: type) type {
     return struct {
         const Batch = DeviceBatch(D);
         const n_u: usize = contract.nU(D);
-        const has_state = @hasDecl(D, "State");
-        const has_q = @hasDecl(D, "q");
         const has_limit = @hasDecl(D, "limit");
-        // Only timer-only models: their breakpoints are pure in (model, t).
-        const has_bp = @hasDecl(D, "nextBreakpoint") and traits.skipsTimerState(D);
+        const has_bp = traits.hasBreakpointCache(D);
         const has_src_brk = traits.hasSpiceBreaks(D);
-        const Ac = traits.AcTerms(D);
 
         pub fn advanceIteration(ctx: *anyopaque, previous_x: []const f64) void {
             const self = Batch.of(ctx);

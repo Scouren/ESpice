@@ -48,9 +48,7 @@ pub fn DeviceBatch(comptime D: type) type {
     const has_q = @hasDecl(D, "q");
     const has_limit = @hasDecl(D, "limit");
     const narrowable = layout.canNarrow(D);
-    // Only timer-only models: their breakpoints are pure in (model, t).
-    // Native lines rewrite `Model.brk` as they step, so theirs are not.
-    const has_bp = @hasDecl(D, "nextBreakpoint") and traits.skipsTimerState(D);
+    const has_bp = traits.hasBreakpointCache(D);
     const has_src_brk = traits.hasSpiceBreaks(D);
     const Ac = traits.AcTerms(D);
     // `update_state` stages: not the delay lines (`commit_state`), not

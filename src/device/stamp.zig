@@ -18,7 +18,6 @@
 //! - `pub inline fn anyNonzero(comptime w: usize, v: @Vector(w, f64)) bool`
 
 const std = @import("std");
-const assert = std.debug.assert;
 const contract = @import("contract");
 const abi = @import("device_abi");
 const dual = @import("dual.zig");
