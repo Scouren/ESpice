@@ -66,6 +66,10 @@ pub const Linearization = struct {
     /// frequency. Empty otherwise.
     wave: []const f64 = &.{},
     kind: root.AnalysisKind = .ac,
+    /// False when the orbit these were sampled on did not converge (a
+    /// shooting that stopped short, or one whose period integration failed
+    /// and left it zeroed): `run` and `pxf.run` then say so in the plot name.
+    converged: bool = true,
 
     /// Frees g_hat, c_hat and wave with the allocator `linearize` took;
     /// the pattern slices stay the circuit's.
@@ -195,7 +199,7 @@ pub fn linearize(ckt: *root.Circuit, orb: Orbit, kind: root.AnalysisKind, alloca
     try spectra(td[plane..], n_samples, c_hat, allocator);
     const wave: []const f64 = if (ckt.ac_dyn_slots.len != 0) try allocator.dupe(f64, orb.wave) else &.{};
 
-    return .{ .g_hat = g_hat, .c_hat = c_hat, .col_ptr = ckt.col_ptr, .row_idx = ckt.row_idx, .wave = wave, .kind = kind };
+    return .{ .g_hat = g_hat, .c_hat = c_hat, .col_ptr = ckt.col_ptr, .row_idx = ckt.row_idx, .wave = wave, .kind = kind, .converged = orb.converged };
 }
 
 /// Fourier coefficients of the `td.len / n_samples` series stored
@@ -341,7 +345,9 @@ pub inline fn buildConversionMatrix(
 
 /// Contract entry: the deck's AC excitation (`ctx.ac_drive`, applied as
 /// `.ac` applies it) on sideband 0, read at `opts.out_node`. Point-major
-/// complex rows (frequency, tf_h{-M}..tf_h{+M}), (re, im) per variable.
+/// complex rows (frequency, tf_h{-M}..tf_h{+M}), (re, im) per variable. An
+/// unconverged PSS says so in the plot name and in a warning rather than
+/// failing.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     try ctx.circuit.refuseDigital("pac");
     const a = ctx.allocator;
@@ -356,7 +362,8 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const lin = try settle(ctx.circuit, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
     try sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, opts, scratch);
-    return result(a, freqs, transfer, opts.n_harmonics, "Periodic AC Analysis");
+    if (!lin.converged) std.debug.print("Warning: pac: shooting did not converge; the transfer is about its last period\n", .{});
+    return result(a, freqs, transfer, opts.n_harmonics, if (lin.converged) "Periodic AC Analysis" else "Periodic AC Analysis (PSS not converged)");
 }
 
 /// PAC's published shape, shared with `.hbac`: point-major complex rows
