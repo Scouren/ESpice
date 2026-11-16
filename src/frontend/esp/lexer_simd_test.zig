@@ -8,12 +8,14 @@
 //! `e`, signs); a megabyte of statements; every allocation failing once.
 //! One test has another oracle, a count of allocations: a deck of plain
 //! lines must be lexed by the vector path alone, whatever byte a block's
-//! edge falls on.
+//! edge falls on. The last test checks the wiring: the reader's one
+//! `lex` entry is the vector lexer.
 
 const std = @import("std");
 const testing = std.testing;
 const lexer = @import("lexer.zig");
 const simd = @import("lexer_simd.zig");
+const statements = @import("statements.zig");
 
 /// The vector lexer's block, in bytes.
 const block = 64;
@@ -271,4 +273,11 @@ test "an allocation failure anywhere is OutOfMemory, with nothing leaked" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{filler ++ filler ++ filler ++ "R1 (a b) resistor r=1k ^ \"open\n" ++ filler ++ filler ++ filler});
+}
+
+test "the reader's lexer is the vector lexer" {
+    // Oracle: the one line of statements.zig that names the reader's
+    // lexer, compared by address with `lexer_simd.lex`.
+    try testing.expect(&statements.lex == &simd.lex);
+    try testing.expect(&statements.lex != &lexer.lex);
 }

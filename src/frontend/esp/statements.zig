@@ -21,9 +21,10 @@
 const std = @import("std");
 const core = @import("core");
 const lexer = @import("lexer.zig");
-/// The one place the reader names its lexer: a vector `lex` of the same
-/// signature and the same rows replaces it by this line alone.
-pub const lex = @import("lexer.zig").lex;
+/// The one place the reader names its lexer: the vector lexer. The scalar
+/// `lexer.lex`, its oracle and its fallback, has the same signature and
+/// gives the same rows; it replaces it by this line alone.
+pub const lex = @import("lexer_simd.zig").lex;
 const schema = @import("schema.zig");
 const devices = @import("schema_devices.zig");
 const fill = @import("fill.zig");

@@ -4,10 +4,11 @@
 //! nothing but the tests. Run from the repository root: one test reads
 //! `docs/using/language.md` and two write under `.zig-cache/tmp`.
 //!
-//! Contents: one `test` block that names the nine test files.
+//! Contents: one `test` block that names the ten test files.
 
 test {
     _ = @import("lexer_test.zig");
+    _ = @import("lexer_simd_test.zig");
     _ = @import("number_test.zig");
     _ = @import("expr_test.zig");
     _ = @import("schema_test.zig");
