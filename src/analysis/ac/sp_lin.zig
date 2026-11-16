@@ -8,7 +8,7 @@
 //! Cites HSPICE [SA Ch.17]; dev/analysis/s-parameters.md.
 //!
 //! Contents:
-//! - `pub fn columns(n_ports: usize, lin: ?Lin) usize`
+//! - `pub fn columns(n_ports: usize, lin: Lin) usize`
 //! - `pub fn names(a: Allocator, n_ports: usize, lin: Lin) Allocator.Error![]const []const u8`
 //! - `pub fn fill(ctx: *const RunCtx, fs: *FreqSolver, basis: *const Basis, omegas: []const f64, rhs: []const f64, data: []f64, row_len: usize, lin: Lin) !void`
 
@@ -38,13 +38,12 @@ comptime {
     assert(stab_names.len == net.stability_count);
 }
 
-/// Returns the columns `.sp` publishes for `n_ports` modes, the frequency
-/// included; `session.schemaOf` sizes the result with it before the run.
-pub fn columns(n_ports: usize, lin: ?Lin) usize {
-    const l = lin orelse return 1 + n_ports * n_ports;
+/// Returns the columns `.lin` publishes for `n_ports` modes, the frequency
+/// included; `sp.columns` sizes the result with it before the run.
+pub fn columns(n_ports: usize, lin: Lin) usize {
     const m = net.paramCount(n_ports);
-    const two_port = stab_names.len + if (l.noise) noise_names.len else 0;
-    return 1 + m * (1 + @as(usize, @intFromBool(l.group_delay))) + if (n_ports >= 2) two_port else 0;
+    const two_port = stab_names.len + if (lin.noise) noise_names.len else 0;
+    return 1 + m * (1 + @as(usize, @intFromBool(lin.group_delay))) + if (n_ports >= 2) two_port else 0;
 }
 
 /// Returns the `.lin` column names: `frequency`, then `X(i,j)` for X = S, Y,
