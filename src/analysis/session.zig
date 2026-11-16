@@ -564,7 +564,7 @@ pub const Pool = struct {
             // A batch publishes peer outcomes only when its leader ends.
             // Interactive checkpoint quanta must keep independent workers:
             // a parked leader has not completed or cancelled its peers.
-            if (pool.quantum == .completion) session.gather(i);
+            if (pool.quantum == .completion) session.gather(i, pool.limit);
             if (session.launch(i, pool.quantum, &pool.signal)) {
                 pool.running.appendAssumeCapacity(.{ .session = session, .row = @intCast(i) });
             } else {

@@ -137,6 +137,55 @@ fn frameOpLanes(temps: [2]?f64, warm: bool) !usize {
     return batched;
 }
 
+/// Ten `.ac` rows on variant rows, run with lanes on at `workers` quanta at
+/// once. Fails when a row differs bitwise from its run alone; returns how
+/// many peers the `.ac` rows grouped.
+fn frameAcLanes(workers: u16) !usize {
+    var lib = try Library.init(t.allocator);
+    defer lib.deinit();
+    var b = try Builder.init(t.allocator, &lib);
+    const vin = try b.addNode();
+    try b.addDevice(models.vsource, "", &.{ .dc = 2 }, &.{}, .{ vin, GROUND });
+    var prev = vin;
+    for (0..4) |_| {
+        const mid = try b.addNode();
+        try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ prev, mid });
+        try b.addDevice(models.capacitor, "", &.{ .c = 1e-9 }, &.{}, .{ mid, GROUND });
+        try b.addDevice(models.diode, "", &.{ .is = 1e-14, .cjo = 1e-12 }, &.{}, .{ mid, GROUND });
+        prev = mid;
+    }
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    const drive = try t.allocator.alloc(f64, 2 * @as(usize, prepared.n));
+    defer t.allocator.free(drive);
+    @memset(drive, 0);
+    drive[prev] = 1e-3;
+    var deck = bareDeck(&.{ vin, prev }, &.{ "v(in)", "v(out)" });
+    deck.ac_drive = drive;
+    // Each row at its own temperature: ten operating points, ten sweeps.
+    const temps = [_]f64{ -40, -20, 0, 20, 40, 60, 80, 100, 120, 140 };
+    var jobs: [temps.len]requests.Query = undefined;
+    for (&jobs, temps) |*j, temp| j.* = .{ .ac = .{ .sweep = .{ .f_start = 1e3, .f_stop = 1e9 }, .tol = .{ .temp_c = temp } } };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out: [2][jobs.len][]const f64 = undefined;
+    var ac_batched: usize = 0;
+    for ([_]bool{ false, true }, &out) |lanes, *o| {
+        var s = Session.init(t.allocator, t.io, &prepared, &deck, laneConfig(lanes));
+        defer s.deinit();
+        var ids: [jobs.len]requests.QueryId = undefined;
+        _ = try s.append(&jobs, &ids);
+        try s.runAll(.{ .max_parallel = workers, .quantum = .completion });
+        try t.expectEqual(null, s.failure());
+        for (s.rows.items(.executor), s.rows.items(.job)) |e, j| if (e) |x| {
+            if (s.jobs.items[j] == .ac) ac_batched += x.peers.len;
+        };
+        for (ids, o) |id, *d| d.* = try arena.allocator().dupe(f64, (try s.result(id)).data);
+    }
+    for (out[0], out[1]) |alone, laned| try t.expectEqualSlices(u64, @ptrCast(alone), @ptrCast(laned));
+    return ac_batched;
+}
+
 // Oracle: the row counts. Two root rows were appended; the refused one
 // never runs, so after the run no root row reads the template, and the
 // only root query that ran was its last reader (7c198450: it then moves the
@@ -209,4 +258,17 @@ test "frame D1b: OP rows, cold then warm, equal their runs alone bitwise and do 
 
 test "frame D1 control: the same two rows with no warm point both start cold and share a batch" {
     try t.expectEqual(@as(usize, 1), try frameOpLanes(.{ null, 85 }, false));
+}
+
+// Oracle: each row's run alone, bitwise, and the grouping rule. An
+// AC-family batch on the CPU runs its members one after another on one
+// worker (measured: four `.step` points at `--jobs=4` took 10.8-15.3 s with
+// `--lanes` against 5.1-6.3 s without, user/wall 0.96 against 2.5-2.9), so
+// it may form only when there is one worker.
+test "frame D6: with several workers AC-family rows do not group on the CPU" {
+    try t.expectEqual(@as(usize, 0), try frameAcLanes(4));
+}
+
+test "frame D6 control: with one worker AC-family rows still group" {
+    try t.expect(try frameAcLanes(1) > 0);
 }

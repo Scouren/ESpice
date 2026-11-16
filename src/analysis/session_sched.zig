@@ -112,13 +112,19 @@ pub fn makeExecutor(self: *Session, i: usize) !void {
 /// left to run alone.
 /// ponytail: looks `lane_window` rows into `urgent` and the queue, not
 /// all of them; a sweep's rows are adjacent in row order.
-pub fn gather(self: *Session, i: usize) void {
+/// `workers` is how many quanta the caller's pool runs at once. An
+/// AC-family batch on the CPU has no kernel across its lanes: its members
+/// run one after another on the leader's worker (`runFreqLanes`), so it
+/// forms only when there is one worker, where nothing is lost.
+pub fn gather(self: *Session, i: usize, workers: u16) void {
+    assert(workers >= 1);
     const lane_width = execution.lane_width;
     const config = self.config;
     if (config.gpu_lanes and self.gpuLaned(i)) return self.gatherWide(i);
     if (!execution.lanesOn(config) or config.backend != .cpu or config.device_threads != 1 or config.timing_in_depth) return;
     const ji = self.jobAt(i);
     if (!batchable(ji) or self.rows.items(.executor)[i] != null) return;
+    if (workers > 1 and execution.freqLaneKind(ji)) return;
     var peers: [lane_width - 1]usize = undefined;
     var n: usize = 0;
     // A finished batch's dependents wait in `urgent`, newest last.
