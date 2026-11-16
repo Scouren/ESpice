@@ -20,6 +20,7 @@
 //!   `executeGpuBatch`, `runGpuWave`, `runGpuOps`, `executeGpuFreqBatch`,
 //!   `precompute`, `frequencyPlan`, `gpuMembers`)
 //! - `pub const LanePlan`, `lanePlan`, `borrow_min_weight`, `borrow_min_nnz`
+//! - `pub const OpStart = enum(u8)`, `pub fn opStartOf(deck: *const Deck, job: requests.Query) OpStart`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -78,6 +79,16 @@ pub const batchWidth = exec_config.batchWidth;
 pub const freqLaneKind = exec_config.freqLaneKind;
 /// The sweeps with a GPU (point, frequency) provider.
 pub const gpuFreqLaneKind = exec_config.gpuFreqLaneKind;
+
+/// Where an operating point's Newton starts (`opStartOf`).
+pub const OpStart = enum(u8) {
+    /// From `Deck.op_guess`.
+    guess,
+    /// From `Deck.warm_op`, at tolerances a thousand times tighter.
+    warm,
+    /// From zero, then the cold ladder.
+    cold,
+};
 
 /// One query: its own Circuit instance, work and result arenas, and worker.
 /// Heap-pinned because the worker and the progress callback hold its address.
@@ -177,15 +188,6 @@ pub const Executor = struct {
         };
         self.controller = Controller.init(io, self, execute, .{ .report_nonlinear = job == .op, .threads = config.threads });
         return self;
-    }
-
-    /// Whether this query runs at another temperature than the nominal
-    /// point, whose operating point then sits too far away for a warm start
-    /// to land where the cold ladder does (variants/step_temp_source.sp).
-    fn movesTemp(self: *const Executor) bool {
-        if (queryTemp(self.job) != null) return true;
-        const v = queryVariant(self.job) orelse return false;
-        return self.deck.variants.tempAt(v) != null;
     }
 
     /// The circuit copy, variant and AC overrides `create` deferred, built
@@ -470,22 +472,27 @@ pub const Executor = struct {
         self.x = try self.work.allocator().alloc(f64, self.circuit.n);
         @memset(self.x.?, 0);
         var options = self.job.op;
-        if (self.deck.op_guess.len != 0) {
-            assert(self.deck.op_guess.len == self.circuit.n);
-            @memcpy(self.x.?, self.deck.op_guess);
-            options.warm_start = true;
-        } else if ((options.warm_start or options.tol.warm_op) and self.deck.warm_op.len != 0 and !self.movesTemp()) {
-            assert(self.deck.warm_op.len == self.circuit.n);
-            @memcpy(self.x.?, self.deck.warm_op);
-            options.warm_start = true;
-            // From another point's solution Newton stops within reltol of
-            // this one's, on the far side from where the cold ladder stops:
-            // converge a thousand times tighter (one or two more quadratic
-            // iterations) so the answer is the point's own, not the path's.
-            options.tol.reltol *= 1e-3;
-            options.tol.vntol *= 1e-3;
-            options.tol.abstol *= 1e-3;
-        } else options.warm_start = false;
+        switch (opStartOf(self.deck, self.job)) {
+            .guess => {
+                assert(self.deck.op_guess.len == self.circuit.n);
+                @memcpy(self.x.?, self.deck.op_guess);
+                options.warm_start = true;
+            },
+            .warm => {
+                assert(self.deck.warm_op.len == self.circuit.n);
+                @memcpy(self.x.?, self.deck.warm_op);
+                options.warm_start = true;
+                // From another point's solution Newton stops within reltol
+                // of this one's, on the far side from where the cold ladder
+                // stops: converge a thousand times tighter (one or two more
+                // quadratic iterations) so the answer is the point's own,
+                // not the path's.
+                options.tol.reltol *= 1e-3;
+                options.tol.vntol *= 1e-3;
+                options.tol.abstol *= 1e-3;
+            },
+            .cold => options.warm_start = false,
+        }
         return options;
     }
 
@@ -646,6 +653,25 @@ pub fn lanePlan(weight: u64, nnz: u32) LanePlan {
     const eval = weight >= borrow_min_weight;
     const want: u32 = if (eval or nnz >= borrow_min_nnz) ThreadPool.per_query else 1;
     return .{ .want = want, .eval = eval };
+}
+
+/// The start `Executor.opStart` gives `.op` query `job` on `deck`: the
+/// deck's guess when it has one; else the template's warm point when the
+/// query asks for a warm start, the deck holds one, and the query runs at
+/// the nominal temperature (at another one, its own or its variant's, the
+/// operating point sits too far away for a warm start to land where the
+/// cold ladder does: variants/step_temp_source.sp); else cold. A lane batch
+/// solves every lane from one start (`op_lanes.solveLanes` takes one
+/// `Options`), so `Session.peerOf` groups only rows whose starts agree.
+/// Asserts that `job` is an `.op`.
+pub fn opStartOf(deck: *const Deck, job: requests.Query) OpStart {
+    assert(job == .op);
+    if (deck.op_guess.len != 0) return .guess;
+    const options = job.op;
+    const moves_temp = queryTemp(job) != null or (if (queryVariant(job)) |v| deck.variants.tempAt(v) != null else false);
+    const warm = (options.warm_start or options.tol.warm_op) and deck.warm_op.len != 0 and !moves_temp;
+    assert(!warm or deck.warm_op.len != 0);
+    return if (warm) .warm else .cold;
 }
 
 // ---- private ----

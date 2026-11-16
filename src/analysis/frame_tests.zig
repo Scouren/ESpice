@@ -81,6 +81,62 @@ fn frameRelease(n_trials: u16) !usize {
     return live;
 }
 
+/// Two `.op` rows that ask for a warm start, at `temps`, run alone and as
+/// lanes. Fails when a row's operating point differs bitwise between the
+/// two; returns how many peers the lane run grouped. With `warm` the deck
+/// carries the nominal operating point (`Deck.warm_op`), so a row at null
+/// starts warm and a row at a temperature starts cold.
+fn frameOpLanes(temps: [2]?f64, warm: bool) !usize {
+    var lib = try Library.init(t.allocator);
+    defer lib.deinit();
+    var b = try Builder.init(t.allocator, &lib);
+    const vin = try b.addNode();
+    try b.addDevice(models.vsource, "", &.{ .dc = 3 }, &.{}, .{ vin, GROUND });
+    var prev = vin;
+    for (0..4) |_| {
+        const mid = try b.addNode();
+        try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ prev, mid });
+        try b.addDevice(models.diode, "", &.{ .is = 1e-14 }, &.{}, .{ mid, GROUND });
+        prev = mid;
+    }
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    var deck = bareDeck(&.{ vin, prev }, &.{ "v(in)", "v(out)" });
+    const nominal = try t.allocator.alloc(f64, prepared.n);
+    defer t.allocator.free(nominal);
+    {
+        var s = Session.init(t.allocator, t.io, &prepared, &deck, laneConfig(false));
+        defer s.deinit();
+        var id: [1]requests.QueryId = undefined;
+        _ = try s.append(&.{.{ .op = .{} }}, &id);
+        try s.runAll(.{ .quantum = .completion });
+        @memcpy(nominal, (try s.operatingPoint(id[0])).?);
+    }
+    if (warm) deck.warm_op = nominal;
+    const jobs = [_]requests.Query{
+        .{ .op = .{ .warm_start = true, .tol = .{ .temp_c = temps[0] } } },
+        .{ .op = .{ .warm_start = true, .tol = .{ .temp_c = temps[1] } } },
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out: [2][jobs.len][]const f64 = undefined;
+    var batched: usize = 0;
+    for ([_]bool{ false, true }, &out) |lanes, *o| {
+        var s = Session.init(t.allocator, t.io, &prepared, &deck, laneConfig(lanes));
+        defer s.deinit();
+        var ids: [jobs.len]requests.QueryId = undefined;
+        _ = try s.append(&jobs, &ids);
+        try s.runAll(.{ .max_parallel = 1, .quantum = .completion });
+        try t.expectEqual(null, s.failure());
+        for (s.rows.items(.executor)) |e| if (e) |x| {
+            batched += x.peers.len;
+        };
+        for (ids, o) |id, *d| d.* = try arena.allocator().dupe(f64, (try s.operatingPoint(id)).?);
+    }
+    for (out[0], out[1]) |alone, laned| try t.expectEqualSlices(u64, @ptrCast(alone), @ptrCast(laned));
+    return batched;
+}
+
 // Oracle: the row counts. Two root rows were appended; the refused one
 // never runs, so after the run no root row reads the template, and the
 // only root query that ran was its last reader (7c198450: it then moves the
@@ -138,4 +194,19 @@ test "frame D4: a peer its batch never ran takes its leader's error, not a cance
     const peer = try s.info(ids[1]);
     try t.expectEqual(Status.failed, peer.status);
     try t.expectEqual(@as(?session_mod.Failure, error.OutOfMemory), peer.failure);
+}
+
+// Oracle: each row's run alone, bitwise (the lane contract). A row that
+// starts warm and a row that starts cold cannot share a batch, which
+// solves every lane from one start.
+test "frame D1a: OP rows, warm then cold, equal their runs alone bitwise and do not share a batch" {
+    try t.expectEqual(@as(usize, 0), try frameOpLanes(.{ null, 85 }, true));
+}
+
+test "frame D1b: OP rows, cold then warm, equal their runs alone bitwise and do not share a batch" {
+    try t.expectEqual(@as(usize, 0), try frameOpLanes(.{ 85, null }, true));
+}
+
+test "frame D1 control: the same two rows with no warm point both start cold and share a batch" {
+    try t.expectEqual(@as(usize, 1), try frameOpLanes(.{ null, 85 }, false));
 }

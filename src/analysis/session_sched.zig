@@ -137,13 +137,18 @@ pub fn gather(self: *Session, i: usize) void {
 
 /// Row `j` may join leader `i` (whose query is `ji`) in a lane batch: a
 /// ready, never-started row other than `i` on its template, with a
-/// prerequisite exactly when `i` has one, and `sameLaneJob` options.
+/// prerequisite exactly when `i` has one, `sameLaneJob` options and, for an
+/// operating point, the same start (`executor.opStartOf`).
 pub fn peerOf(self: *const Session, i: usize, ji: requests.Query, j: usize) bool {
     const rows = self.rows.slice();
+    const jj = self.jobAt(j);
     return j != i and self.ready(j) and !rows.items(.running)[j] and rows.items(.executor)[j] == null and
         rows.items(.template)[j] == rows.items(.template)[i] and
         (rows.items(.dependency)[j] == none) == (rows.items(.dependency)[i] == none) and
-        sameLaneJob(ji, self.jobAt(j));
+        sameLaneJob(ji, jj) and
+        // One batch, one start: `op_lanes.solveLanes` takes one `Options`
+        // for every lane.
+        (ji != .op or execution.opStartOf(self.deck, ji) == execution.opStartOf(self.deck, jj));
 }
 
 /// Makes row `i` the leader of `peers` (rows): builds every executor
