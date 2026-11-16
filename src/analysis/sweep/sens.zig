@@ -71,9 +71,9 @@ pub const Adjoint = struct {
     }
 
     /// Returns dy/dp = -lambda^T dF/dp by a forward difference that moves
-    /// `p` to `to` and back: 0 when the move would change the topology,
-    /// error.ZeroDelta when it rounds away. Overwrites the planes.
-    pub fn fd(self: Adjoint, ckt: *root.Circuit, x_op: []const f64, p: root.ParamRef, to: f64) error{ZeroDelta}!f64 {
+    /// `p` to `to` and back: 0 when the move would change the topology or
+    /// rounds away, so no step is stored. Overwrites the planes.
+    pub fn fd(self: Adjoint, ckt: *root.Circuit, x_op: []const f64, p: root.ParamRef, to: f64) f64 {
         assert(self.lambda.len == ckt.n);
         assert(self.rhs_nom.len == ckt.n);
         const orig = p.get();
@@ -97,7 +97,7 @@ pub const Adjoint = struct {
         // Difference against the step actually stored: an f32 parameter
         // rounds it, and the requested delta would give a wrong derivative.
         const delta = p.get() - orig;
-        if (delta == 0) return error.ZeroDelta;
+        if (delta == 0) return 0;
         ckt.eval(x_op, 0);
         // dF = F(p + delta) - F(p) in the plane itself; `num.dot`'s fixed
         // fold keeps `.sens` and `.dcmatch` bit-reproducible.
@@ -170,10 +170,10 @@ pub fn sensParams(ckt: *root.Circuit, names: root.CardNames, gpa: Allocator) ![]
 /// parallel to `params` and owned by `gpa`. `x_op` is the executor's
 /// operating point (the full OP ladder; a plain Newton here fails on
 /// circuits that need stepping). Each parameter is restored before the
-/// next. A parameter whose step would change the topology reads 0, and so
-/// does one at its "infinite" default 0 whose quotient does not survive a
-/// doubled step (#91). Overwrites the planes and the workspace
-/// factorization. Fails with error.ZeroDelta when a step rounds away.
+/// next. A parameter whose step would change the topology or rounds away
+/// reads 0, and so does one at its "infinite" default 0 whose quotient does
+/// not survive a doubled step (#91). Overwrites the planes and the
+/// workspace factorization.
 pub fn solve(ckt: *root.Circuit, x_op: []const f64, params: []const root.ParamRef, output_node: u32, output_neg: u32, gpa: Allocator) ![]f64 {
     // No `computeBaseline()`: the baseline would freeze the const-Jacobian
     // stamps (resistors) and mask the very perturbations being measured.
@@ -186,7 +186,7 @@ pub fn solve(ckt: *root.Circuit, x_op: []const f64, params: []const root.ParamRe
     for (params, sens, 0..) |p, *out, index| {
         if (index != 0) try ckt.checkpoint(.{ .phase = .sweep, .completed = index, .total = params.len });
         const orig: f64 = p.get();
-        out.* = try adj.fd(ckt, x_op, p, orig + fdStep(orig));
+        out.* = adj.fd(ckt, x_op, p, orig + fdStep(orig));
         // 0 is the "infinite" default of a 1/p parameter (gummel_poon VAF,
         // IKF), where dV/dp tends to 0, while the step lands on a finite p
         // and swaps the term in whole: the quotient is roundoff-dominated
@@ -194,7 +194,7 @@ pub fn solve(ckt: *root.Circuit, x_op: []const f64, params: []const root.ParamRe
         // quotient barely moves when the step doubles; this one's halves or
         // worse, so it reports 0 as ngspice does.
         if (orig == 0 and out.* != 0) {
-            const twice = try adj.fd(ckt, x_op, p, 2 * fdStep(0));
+            const twice = adj.fd(ckt, x_op, p, 2 * fdStep(0));
             if (@abs(twice - out.*) > 0.25 * @abs(out.*)) out.* = 0;
         }
     }

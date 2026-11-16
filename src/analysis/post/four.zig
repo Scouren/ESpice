@@ -82,7 +82,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         try analyzeColumns(c.times, c.pos, c.neg, opts.f_fundamental, opts.n_harmonics, scratch)
     else blk: {
         const probes = [_]u32{ opts.output_node, opts.output_neg };
-        const n_probes: u32 = if (opts.output_neg == 0) 1 else 2;
+        const n_probes: u32 = if (opts.output_neg == root.GROUND) 1 else 2;
         var waveform = try tran.Waveform.init(scratch, n_probes, tran.initialCapacity(tran_opts));
         defer waveform.deinit();
 

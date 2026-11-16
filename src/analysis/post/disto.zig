@@ -112,7 +112,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         }
     }
 
-    try sweep(ctx.circuit, x_op, out, o, scratch);
+    try solve(ctx.circuit, x_op, out, o, scratch);
 
     if (harmonic) {
         const names = try root.probeNames(ctx, "frequency");
@@ -187,7 +187,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
 /// `freqs` in length, that each non-empty `h2`/`h3` holds
 /// `freqs.len * probes.len * 2` values, and that a two-tone output comes
 /// with `options.f2_ratio > 0`.
-fn sweep(
+fn solve(
     ckt: *root.Circuit,
     x_op: []const f64,
     out: Out,

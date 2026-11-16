@@ -1,8 +1,9 @@
 //! All-source DC transfer (`.dcxf`, VACASK `dcxf`) and the incremental
 //! solve (`.dcinc`): G at the operating point, factored once, against every
-//! source's unit drive or the deck's AC excitation. In: a linearized circuit
-//! and the query's sources. Out: one real point per query. `ac/xf.zig` runs
-//! the same readout over a frequency sweep and borrows the helpers here.
+//! source's unit drive or the deck's AC excitation. `ac/xf.zig` runs the
+//! same readout over a frequency sweep and borrows the helpers here.
+//! In: a linearized circuit and the query's sources. Out: one real point
+//! per query.
 //! Cites VACASK coredcxf.cpp:268-282 and coreacxf.cpp:484-497.
 //!
 //! Contents:

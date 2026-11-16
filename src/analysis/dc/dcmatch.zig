@@ -255,9 +255,7 @@ pub fn solve(
             assert(m.param < refs.len);
             const p = refs[m.param];
             const orig = p.get();
-            const dydp = adj.fd(ckt, x_op, p, orig + sens.fdStep(orig)) catch |e| switch (e) {
-                error.ZeroDelta => 0,
-            };
+            const dydp = adj.fd(ckt, x_op, p, orig + sens.fdStep(orig));
             const d = dydp * m.scale;
             s = if (k == 0) d else s + d;
         }
