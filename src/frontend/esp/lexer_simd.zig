@@ -34,6 +34,9 @@ const Mask = u64;
 /// at x86-64-v1, v2 and v3: 64 is the fastest at each.
 const block = @bitSizeOf(Mask);
 
+/// The bit of a block's last byte.
+const top: Mask = 1 << (block - 1);
+
 const Chunk = @Vector(block, u8);
 
 /// A block's bytes by class. The classes are disjoint, but `expo`, which
@@ -63,19 +66,30 @@ const Classes = struct {
 const Carry = packed struct(u16) {
     /// A comment runs on into the next block.
     comment: u1 = 0,
-    /// The last byte is a name byte, a digit, a letter, one of `= * /`.
+    /// The last byte is a name byte, a digit, a letter, a `=` or `*`.
     name: u1 = 0,
     digit: u1 = 0,
     letter: u1 = 0,
-    pair: u1 = 0,
-    /// The last byte is the `.` after a number's leading digits.
+    op: u1 = 0,
+    /// The last byte is a `/` outside a comment. It has no row yet: the
+    /// next byte makes it a comment's start or a token.
+    slash: u1 = 0,
+    /// The last byte is the `.` after a number's leading digits, an `e`
+    /// after a digit, a number's exponent `e`, a sign after such an `e`
+    /// (taken for an exponent's sign: the next byte must be a digit), a
+    /// `.` that starts a run (taken for a directive's: the next byte must
+    /// be a letter).
     point: u1 = 0,
+    e: u1 = 0,
+    exponent: u1 = 0,
+    sign: u1 = 0,
+    directive: u1 = 0,
     /// The block ends in a number's leading digits, in its fraction
     /// digits, in a run that a digit or a `.` leads.
     lead: u1 = 0,
     fraction: u1 = 0,
     odd: u1 = 0,
-    _: u7 = 0,
+    _: u2 = 0,
 };
 
 /// `scan`'s result. When `refused` is not 0 the block is the oracle's and
@@ -85,6 +99,8 @@ const Scan = struct {
     starts: Mask,
     /// The bytes that make the block one the vector path does not lex.
     refused: Mask,
+    /// The `/` the block before ended on is a token: no `/` follows it.
+    slash_before: u1,
     next: Carry,
 };
 
@@ -145,6 +161,11 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed {
         while (i + block < src.len) {
             const got = kernel(src[i..][0..block], carry);
             if (got.refused != 0) break;
+            // The row of a `/` that ended the block before, kept only when
+            // it is a token: written always, counted when so.
+            starts[n] = @intCast(i -| 1);
+            tags[n] = .slash;
+            n += got.slash_before;
             var m = got.starts;
             // Bound: one pass per set bit.
             while (m != 0) : (m &= m - 1) {
@@ -259,12 +280,15 @@ inline fn classify(v: Chunk) Classes {
 inline fn scan(c: Classes, carry: Carry) Scan {
     // A comment runs from the first `//` of a line to the line's end.
     // `first` is that `//`: subtracting each line's first bit borrows
-    // through to the lowest `//` or line feed above it.
+    // through to the lowest `//` or line feed above it. A `//` cut by the
+    // block's edge opens its comment here.
+    const cut: u1 = @truncate(c.slash & carry.slash);
+    const comment_in = carry.comment | cut;
     const slashes = c.slash & (c.slash >> 1);
-    const line_starts = (c.newline << 1) | (carry.comment ^ 1);
+    const line_starts = (c.newline << 1) | (comment_in ^ 1);
     const first = slashes & ~((slashes | c.newline) -% line_starts);
     const text = ~c.newline;
-    const commented = add(text, first, carry.comment);
+    const commented = add(text, first, comment_in);
     const live = ~((text ^ commented.sum) & text);
     var refused = c.other & live;
 
@@ -279,10 +303,11 @@ inline fn scan(c: Classes, carry: Carry) Scan {
 
     // A run is a row of name bytes, and starts one token: a word, a
     // number or a directive. An exponent's sign is inside its number, so
-    // the sign in digit, `e`, sign, digit counts as a name byte.
+    // the sign in digit, `e`, sign, digit counts as a name byte. As the
+    // block's last byte it is taken for one; the next block checks.
     const e_after_digit = expo & after(digit, carry.digit);
-    const sign_after_e = sign & (e_after_digit << 1);
-    const exp_sign = sign_after_e & (digit >> 1);
+    const sign_after_e = sign & after(e_after_digit, carry.e);
+    const exp_sign = sign_after_e & ((digit >> 1) | top);
     const name = letter | digit | under | dot | exp_sign;
     const run = name & ~after(name, carry.name);
     const number = run & digit;
@@ -296,7 +321,8 @@ inline fn scan(c: Classes, carry: Carry) Scan {
     const point = dot & lead.sum;
     const after_point = after(point, carry.point);
     const fraction = add(digit, digit & after_point, carry.fraction);
-    const after_e = (expo & (lead.sum | fraction.sum)) << 1;
+    const exponent = expo & (lead.sum | fraction.sum);
+    const after_e = after(exponent, carry.exponent);
 
     // A run that a letter or `_` leads is one word whatever it holds. A
     // run that a digit or a dot leads (`odd`) is one number or one
@@ -304,14 +330,14 @@ inline fn scan(c: Classes, carry: Carry) Scan {
     const odd_run = add(name, number | directive, carry.odd);
     const odd = (name ^ odd_run.sum) & name;
     refused |= (exp_sign & ~after_e) | (odd & under) | (odd & dot & ~run & ~point) | (after_point & ~digit) |
-        ((directive << 1) & ~letter) | (odd & digit & after(letter, carry.letter) & ~after_e);
-    // What the next block would have to settle: a number's `e` or its
-    // sign, a directive's dot, as the block's last byte.
-    refused |= (e_after_digit | sign_after_e | directive) >> (block - 1);
-    // `==`, `**`, and `=`, `*` or `/` on both sides of the block's edge.
-    refused |= (op & (op << 1)) | ((op | c.slash) & carry.pair);
+        (after(directive, carry.directive) & ~letter) | (odd & digit & after(letter, carry.letter) & ~after_e);
+    // The sign the block before ended on was taken for an exponent's.
+    refused |= carry.sign & ~digit;
+    // `==` and `**`, inside the block or cut by its edge.
+    refused |= op & after(op, carry.op);
 
-    const starts = run | (sign & ~exp_sign) | (c.punct & live) | op | slash | c.newline;
+    // The block's last byte, when a `/`, has its row from the next block.
+    const starts = run | (sign & ~exp_sign) | (c.punct & live) | op | (slash & ~top) | c.newline;
     assert(first & ~slashes == 0);
     assert(starts & ~live == 0);
     // The two views of a number agree: its point lies in a digit-led run.
@@ -320,13 +346,19 @@ inline fn scan(c: Classes, carry: Carry) Scan {
     return .{
         .starts = starts,
         .refused = refused,
+        .slash_before = carry.slash & ~cut,
         .next = .{
             .comment = commented.carry,
             .name = last(name),
             .digit = last(digit),
             .letter = last(letter),
-            .pair = last(op | slash),
+            .op = last(op),
+            .slash = last(slash),
             .point = last(point),
+            .e = last(e_after_digit),
+            .exponent = last(exponent),
+            .sign = last(sign_after_e),
+            .directive = last(directive),
             .lead = lead.carry,
             .fraction = fraction.carry,
             .odd = odd_run.carry,

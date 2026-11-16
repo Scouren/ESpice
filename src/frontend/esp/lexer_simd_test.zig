@@ -6,6 +6,9 @@
 //! block's edge; 150,000 seeded random decks weighted toward the bytes
 //! that are hard (quotes, backslashes, slashes, line feeds, dots, digits,
 //! `e`, signs); a megabyte of statements; every allocation failing once.
+//! One test has another oracle, a count of allocations: a deck of plain
+//! lines must be lexed by the vector path alone, whatever byte a block's
+//! edge falls on.
 
 const std = @import("std");
 const testing = std.testing;
@@ -75,7 +78,7 @@ const probes = [_][]const u8{
     "1_a",        "1e5e3",      "1.5.2",     ".tran.op",  "a=-1",     "e-9",               "x1e-9",
     "1e-9e-5",    "5%",         "a!=b",      "a<=b",      "\\",       "/ /",               "///",
     "1e+",        "1.",         "1e-9.5",    ".a_b",      ".s2p",     "..",                "-",
-    "+1",         "1e",
+    "+1",         "1e",         "/ \"q\"",   "1e- \"q\"", "1. \"q\"", ". \"q\"",           "a/ /b",
 };
 
 /// A deck's plain pieces: the vector path lexes any row of them that
@@ -92,6 +95,24 @@ const odd = [_][]const u8{
     ".",   "_",  "e-9", "1e",  "1e-", "1.", "\"open", "\"a\\\"b\"", "==",     "!=",      "$",  "<",       "%",    "\\",           "^",  "1e5e3",
     "1a2", ".5", "..",  "***", "//",  "/",  "e+1",    "9e",         "1.5.2",  "1e-9e-5", "\"", "1_",      "1.e",  "1e.5",         "E-", "e+",
     "-9",  "+1", ".e",  "1%%", "%1",  "a%", "5%",     "1e5%",       ".dc_x1", ".s2p",    "**", "\"a b\"", "\"\"", "\"http://x\"", "?",  ":",
+};
+
+/// Lines the vector path lexes whole, wherever a block's edge cuts
+/// them: device lines, a model card's exponents, settings, a comment with
+/// bytes of every kind, arithmetic, directives, lists.
+const plain_lines = [_][]const u8{
+    "r1 (n1 n2) resistor r=1k\n",
+    "c1 (n2 0) capacitor c=1p\n",
+    "    p12 = 123.5e-3\n",
+    "vth0 = 0.4628731 k1 = 5.612345e-01 ua = -1.2345678e+09\n",
+    "M1 (d g s b) nch w=1.5um l=180nm m=2\n",
+    "X1 (a b vdd vss) inv_x4 { wn = 2um  wp = 4um }\n",
+    "// stage 12: 50% duty, \"quoted\", a\\b, x**2 == y\n",
+    ".param p1 = (w1 / l1) * 1.5e-6 + 900mV - x1.m1\n",
+    ".tran stop=10ns step=1ps\n",
+    "V1 (n1 0) vsource dc=1.8V  // supply\n",
+    "a = [1, 2.5, 3e3] , b = {c = 1E-9}\r\n",
+    "\tfz = 2.4GHz  Zl = 50 * (w0 + 9) - 7\n",
 };
 
 /// Bytes for the random decks: mostly from `tame`, `hard_pct` in a
@@ -217,6 +238,27 @@ test "a megabyte of statements" {
     var n: usize = 0;
     while (n + 600 < deck.len) n += soup(rand, deck[n..], 512, 90, 1).len;
     try same(gpa, deck[0..n]);
+}
+
+test "plain decks never leave the vector path" {
+    // Oracle: a count of allocations. `lex` allocates its token table
+    // once, and the scalar lexer it calls for the file's tail allocates
+    // once more; every refused block is one more call. So a deck of plain
+    // lines costs exactly 2 allocations. Each line is repeated to eight
+    // blocks and more behind 0 to 63 line feeds, so each of its bytes
+    // falls on a block's edge. The rows are compared too.
+    var buf: [1024]u8 = undefined;
+    for (plain_lines) |line| for (0..block) |shift| {
+        @memset(buf[0..shift], '\n');
+        var n: usize = shift;
+        while (n < 8 * block) : (n += line.len) @memcpy(buf[n..][0..line.len], line);
+        var counting: testing.FailingAllocator = .init(testing.allocator, .{});
+        var got = try simd.lex(counting.allocator(), buf[0..n]);
+        got.deinit(counting.allocator());
+        errdefer std.debug.print("line {f} behind {d} line feeds\n", .{ std.zig.fmtString(line), shift });
+        try testing.expectEqual(2, counting.allocations);
+        try same(testing.allocator, buf[0..n]);
+    };
 }
 
 test "an allocation failure anywhere is OutOfMemory, with nothing leaked" {
