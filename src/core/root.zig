@@ -8,7 +8,7 @@
 //!
 //! Contents:
 //! - `pub const gpa: std.mem.Allocator`
-//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `sss`, `form`, `testing`, `perf`
+//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `sss`, `form`, `testing`, `perf`, `expr`
 //! - deck (`deck.zig`): `Deck`, `Ic`, `AcOverride`, `NoiseGap`, `Topology`, `Temper`, `Variants`, `QueryBindings`,
 //!   `SaveOp`, `Mosra`, `MosraModel`, `Stim`, `Soa`, `SoaLimit`, `OpVar`
 //! - measures (`measure_card.zig`): `Measure`, `MeasureClause`, `GoalBound`,
@@ -17,6 +17,9 @@
 //! - results (`result.zig`): `Result`, `Step`, `Measured`, `Emir`, `EmirTerminal`, `Schema`, `QuerySchema`
 //! - names (`intern.zig`): `InternPool`, `Name`
 //! - ids (`ids.zig`): `DeviceType`, `GROUND`
+//! - contract (`design.zig`, `plan.zig`, `report.zig`, `diag.zig`): namespaces `design`, `plan`, `report`, `diag`;
+//!   `Design`, `Plan`, `Report`, `Diag`, `no_name`
+//! - variants (`variants.zig`): namespace `variants`
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -48,6 +51,18 @@ pub const form = @import("form.zig");
 pub const testing = @import("testing.zig");
 /// The performance levers under evaluation (`ESPICE_PERF`).
 pub const perf = @import("perf.zig");
+/// The one postfix expression tape and its evaluator.
+pub const expr = @import("expr.zig");
+/// `Design`: the flattened circuit the device module binds.
+pub const design = @import("design.zig");
+/// `Plan`: what the analysis runs.
+pub const plan = @import("plan.zig");
+/// `Report`: what the output writes.
+pub const report = @import("report.zig");
+/// Coded diagnostics: the row and the catalogue.
+pub const diag = @import("diag.zig");
+/// The one builder of `Variants` rows.
+pub const variants = @import("variants.zig");
 
 /// The process-wide general-purpose allocator. SmpAllocator does not build
 /// single-threaded (the wasm playground), so there it is the page allocator,
@@ -91,6 +106,14 @@ pub const QuerySchema = result.QuerySchema;
 
 pub const InternPool = intern.InternPool;
 pub const Name = intern.Name;
+/// The id no name has: an absent name in a row. `InternPool.intern` never
+/// hands it out (`intern.bytes_max` keeps every id below it).
+pub const no_name: Name = @fromBackingInt(std.math.maxInt(u32));
+
+pub const Design = design.Design;
+pub const Plan = plan.Plan;
+pub const Report = report.Report;
+pub const Diag = diag.Diag;
 
 pub const DeviceType = ids.DeviceType;
 pub const GROUND = ids.GROUND;
@@ -106,6 +129,13 @@ test {
     _ = sss;
     _ = form;
     _ = perf;
+    _ = expr;
+    _ = design;
+    _ = plan;
+    _ = report;
+    _ = diag;
+    _ = variants;
+    _ = @import("tests/contract.zig");
     _ = query;
     _ = @import("query/card_names.zig");
     _ = @import("query/periodic.zig");
