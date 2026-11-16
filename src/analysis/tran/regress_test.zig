@@ -322,3 +322,39 @@ test "regress: transient noise never steps past t_stop or dt_max" {
     std.debug.print("regress: trannoise dt_max = 1e-8: first step = {e}\n", .{first_step});
     try testing.expect(first_step <= 1e-8);
 }
+
+test "regress: Tangents.init unwinds every allocation failure" {
+    // Oracle: std.testing.checkAllAllocationFailures: every induced
+    // failure returns error.OutOfMemory with nothing leaked and no free of
+    // a slice other than the one allocated.
+    const testing = std.testing;
+    const S = struct {
+        fn run(gpa: std.mem.Allocator, ckt: *root.Circuit) !void {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            var x_op: [16]f64 = @splat(0);
+            const ctx: root.RunCtx = .{
+                .circuit = ckt,
+                .x_op = x_op[0..ckt.n],
+                .probes = &.{1},
+                .source_node = 0,
+                .source_branch = 0,
+                .allocator = arena.allocator(),
+                .scratch_allocator = gpa,
+            };
+            var tg = try @import("Tangents.zig").init(&ctx, .{ .t_stop = 1e-9, .dt_init = 1e-10, .tangents = &.{ 0, 0, 0 } }, 1, gpa);
+            tg.deinit(gpa);
+        }
+    };
+    var lib = try @import("device").Library.init(testing.allocator);
+    defer lib.deinit();
+    var b = try @import("builder").Builder.init(testing.allocator, &lib);
+    const node = try b.addNode();
+    try b.addDevice(@import("models").vsource, "", &.{ .dc = 1 }, &.{}, .{ node, root.GROUND });
+    try b.addDevice(@import("models").capacitor, "", &.{ .c = 1e-12 }, &.{}, .{ node, root.GROUND });
+    var prepared = try b.compile();
+    defer prepared.deinit();
+    var ckt = try root.Circuit.instantiate(&prepared, testing.allocator);
+    defer ckt.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{&ckt});
+}

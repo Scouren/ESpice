@@ -71,16 +71,21 @@ pub fn init(ctx: *const root.RunCtx, opts: Options, n_probes: u32, gpa: std.mem.
     tg.dead = try gpa.alloc(bool, k);
     @memset(tg.dead, ckt.gpu != null);
     tg.r0 = try gpa.alloc(f64, ckt.n);
-    tg.wf = try gpa.alloc(Waveform, k);
-    for (tg.wf, 0..) |*w, i| w.* = Waveform.init(gpa, n_probes, initialCapacity(opts)) catch |e| {
-        tg.wf = tg.wf[0..i];
+    const wf = try gpa.alloc(Waveform, k);
+    for (wf, 0..) |*w, i| w.* = Waveform.init(gpa, n_probes, initialCapacity(opts)) catch |e| {
+        // Only the first i hold rows; the slice goes back whole.
+        for (wf[0..i]) |*made| made.deinit();
+        gpa.free(wf);
         return e;
     };
-    tg.devices = try gpa.alloc(root.Circuit.SavedState, k + 1);
-    for (tg.devices, 0..) |*d, i| d.* = ckt.saveState(gpa) catch |e| {
-        tg.devices = tg.devices[0..i];
+    tg.wf = wf;
+    const devices = try gpa.alloc(root.Circuit.SavedState, k + 1);
+    for (devices, 0..) |*d, i| d.* = ckt.saveState(gpa) catch |e| {
+        for (devices[0..i]) |made| made.deinit(gpa);
+        gpa.free(devices);
         return e;
     };
+    tg.devices = devices;
     return tg;
 }
 
