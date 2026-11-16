@@ -7,7 +7,7 @@
 //! multi-tone box limits).
 //!
 //! Contents:
-//! - `pub const mhb_max_tones`, `pub const mhb_max_box: usize`
+//! - `pub const mhb_max_tones`, `pub const mhb_max_box: usize`, `pub const sp_legs_max`
 //! - `pub const Error = error{InvalidQueryOptions}`
 //! - `pub const DeckError = Error || error{ DcSweepSourceNotFound, UnmodelledNoise, UnreplayedOpVar }`
 //! - `pub fn validate(query: requests.Query, n: u32) Error!void`
@@ -27,6 +27,10 @@ pub const mhb_max_tones = 8;
 
 /// The largest box a multi-tone HB spectrum enumerates, Π(2H_i + 1).
 pub const mhb_max_box: usize = 1 << 22;
+
+/// The most legs (modes) a balanced `.sp` takes: the fixed scratch of its
+/// mode basis (analysis/ac/sp_basis.zig `legs_max`).
+pub const sp_legs_max = 16;
 
 /// Every way `validate` refuses a query. Nothing is allocated or changed.
 pub const Error = error{
@@ -386,6 +390,14 @@ fn checkKind(query: requests.Query, n: u32) Error!void {
             for (o.ports) |p| {
                 try port(p, n, o.net);
                 modes += @intFromBool(p.balanced != null);
+            }
+            // Only a query with a balanced port goes through the mode basis.
+            if (modes > @max(o.ports.len, 1) and modes > sp_legs_max) return error.InvalidQueryOptions;
+            // `.net` is `.lin` without group delay or noise, on at most two
+            // ideal ports (`Sp.net`).
+            if (o.net) {
+                const l = o.lin orelse return error.InvalidQueryOptions;
+                if (l.group_delay or l.noise or o.ports.len > 2) return error.InvalidQueryOptions;
             }
             _ = try elements(&.{ o.sweep.count(), modes, modes, 2 });
         },
@@ -775,4 +787,40 @@ test "a node with no DC path refuses .qpss, as it refuses .hb" {
     deck.topology = .{};
     try validateDeck(.{ .hb = .{ .f0 = 1e3 } }, 2, &deck);
     try validateDeck(.{ .qpss = .{ .f1 = 1e3, .f2 = 1.1e3 } }, 2, &deck);
+}
+
+test ".net is held to its documented form: .lin set, no group delay, no noise, at most two ports" {
+    // Oracle: `Sp.net`'s contract (query/small_signal.zig: "`lin` is set,
+    // without group delay or noise") and the leaf's two-port scratch
+    // (analysis/ac/sp_network.zig `netRow`). Red at b788538d: the
+    // group-delay form passed, and the leaf then read x[4294967295]
+    // (study-analysis-ac, confirmed by run).
+    const grid: requests.FreqSweep = .{ .f_start = 1e5, .f_stop = 1e5 };
+    const open = requests.Port.no_branch;
+    const three = [_]requests.Port{ .{ .node = 1, .branch = open }, .{ .node = 2, .branch = open }, .{ .node = 3, .branch = open } };
+    try validate(.{ .sp = .{ .sweep = grid, .ports = three[0..1], .net = true, .lin = .{} } }, 4);
+    try validate(.{ .sp = .{ .sweep = grid, .ports = three[0..2], .net = true, .lin = .{} } }, 4);
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .sp = .{ .sweep = grid, .ports = three[0..1], .net = true, .lin = .{ .group_delay = true } } }, 4));
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .sp = .{ .sweep = grid, .ports = three[0..1], .net = true, .lin = .{ .noise = true } } }, 4));
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .sp = .{ .sweep = grid, .ports = three[0..1], .net = true } }, 4));
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .sp = .{ .sweep = grid, .ports = &three, .net = true, .lin = .{} } }, 4));
+    // Without `.net`, `.lin` keeps its group delay and its noise.
+    const wired = [_]requests.Port{.{ .node = 1, .branch = 2 }};
+    try validate(.{ .sp = .{ .sweep = grid, .ports = &wired, .lin = .{ .group_delay = true, .noise = true } } }, 4);
+}
+
+test "a balanced .sp is refused past sp_legs_max legs" {
+    // Oracle: by counting. A balanced port publishes two modes, so one
+    // balanced port and 15 single-ended ones are 17 legs, one past the mode
+    // basis's 16 (analysis/ac/sp_basis.zig `legs_max`); with 14 single-ended
+    // ones it is 16 legs and is admitted. Single-ended ports alone use no
+    // mode basis, so 17 of them are admitted. Red at b788538d: the 17-leg
+    // query passed here and failed in the leaf with no card line
+    // (study-analysis-ac, confirmed by deck run).
+    const grid: requests.FreqSweep = .{ .f_start = 1e5, .f_stop = 1e5 };
+    var ports: [17]requests.Port = @splat(.{ .node = 1, .branch = 2 });
+    try validate(.{ .sp = .{ .sweep = grid, .ports = &ports } }, 4);
+    ports[0].balanced = .{ .node = 2, .neg = 0, .branch = 3 };
+    try validate(.{ .sp = .{ .sweep = grid, .ports = ports[0..15] } }, 4);
+    try std.testing.expectError(error.InvalidQueryOptions, validate(.{ .sp = .{ .sweep = grid, .ports = ports[0..16] } }, 4));
 }
