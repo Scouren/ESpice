@@ -311,7 +311,9 @@ threads: analysis.Threads,
 /// The solver workspaces sweep points hand on (`ExecutionConfig.ws_pool`).
 ws_pool: analysis.WsPool,
 /// Each transient appended with `PointOptions.tangent_step`: the step of
-/// each live parameter its tangent rows took (`point_tangents`).
+/// each live parameter its tangent rows took (`point_tangents`). The map
+/// and each table are in `gpa` (`points.keepSteps`), freed when the point
+/// is released.
 tangent_steps: std.AutoHashMapUnmanaged(QueryId, []const f64) = .empty,
 /// Bit v of `point_rows`: `append_points` made variant row v for a point
 /// (its own row or a tangent row), so nothing else reads it. Of
@@ -463,12 +465,11 @@ pub fn init(gpa: Allocator, io: std.Io, given: Options) !*Problem {
     // `tangent_step` on the deck's own transients: tangent rows at the
     // nominal live values, which `print_tangents` reads.
     const steps = try scratch.alloc([]const f64, jobs.len);
-    if (point.tangent_step > 0) try points.tangentDeck(self, jobs, point.tangent_step, steps);
+    if (point.tangent_step > 0) try points.tangentDeck(self, scratch, jobs, point.tangent_step, steps);
     const ids = try scratch.alloc(QueryId, jobs.len);
     _ = try self.append_queries(jobs, ids);
-    if (point.tangent_step > 0) for (jobs, ids, steps) |job, id, s| if (job == .tran) {
-        try self.tangent_steps.put(arena, id, s);
-    };
+    errdefer points.freeTangentSteps(self);
+    if (point.tangent_step > 0) for (jobs, ids, steps) |job, id, s| if (job == .tran) try points.keepSteps(self, id, s);
 
     // One session per variant run with its own topology.
     self.runs = try arena.alloc(Run, self.prepared.runs.len);
@@ -494,6 +495,7 @@ pub fn deinit(self: *Problem) void {
     const gpa = self.gpa;
     for (self.runs) |*run| run.session.deinit();
     self.released.deinit(gpa);
+    points.freeTangentSteps(self);
     self.point_rows.deinit(gpa);
     self.freed_rows.deinit(gpa);
     self.session.deinit();

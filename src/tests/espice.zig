@@ -4043,3 +4043,29 @@ test "Options.point.emir forces the CPU backend, as a deck emirfile does" {
     // An explicit GPU cannot serve it: refused before anything is built.
     try t.expectError(error.EmirNeedsCpu, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = body ++ ".end\n", .origin = "d5.sp" } }, .backend = .{ .backend = .auto, .gpu_explicit = true }, .point = .{ .emir = true } }));
 }
+
+test "release_points: released points leave the Problem arena the size it was, with and without tangent_step" {
+    // Oracle: a metamorphic relation. Tangent rows are released with their
+    // point, so 35 released batches add as many arena bytes with
+    // `tangent_step` as without. Red at b788538d: 0 bytes without, 52682
+    // with (confirmed by run, CD-2).
+    var grown: [2]usize = undefined;
+    for (&grown, [_]f64{ 0, 1e-6 }) |*out, step| {
+        const p = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = abort_deck, .origin = "batches.sp" } }, .live_params = &.{"rv"} });
+        defer p.deinit();
+        var rows: [50]f64 = undefined;
+        for (&rows, 0..) |*r, k| r.* = 1e3 * (1 + 0.01 * @as(f64, @floatFromInt(k)));
+        var values: [rows.len]f64 = undefined;
+        var why: [rows.len]api.Problem.Reason = undefined;
+        var early: usize = 0;
+        for (0..40) |b| {
+            const first = try p.append_points(&rows, rows.len, .{ .measures_only = true, .early_stop = true, .tangent_step = step });
+            try p.run_all();
+            try p.point_measures(first, &.{"tpd"}, &values, &why);
+            try p.release_points(first, rows.len);
+            if (b == 4) early = p.arena.queryCapacity();
+        }
+        out.* = p.arena.queryCapacity() - early;
+    }
+    try t.expectEqual(grown[0], grown[1]);
+}
