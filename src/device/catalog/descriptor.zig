@@ -13,13 +13,13 @@
 //! Contents:
 //! - `pub const Polarity = enum(u8)`
 //! - `pub const pins_all: u8`
-//! - `pub const Write = struct`, `pub const File = struct`
+//! - `pub const Write = struct`, `pub const File = struct`, `pub const List = struct`
 //! - `pub const PrepareError = error{ OutOfMemory, PrepareRefused }`
 //! - `pub const Prepare = struct`, `pub const PrepareFn`
 //! - `pub const Select = struct`
 //! - `pub const Getter`
 //! - `pub const HostIds = struct`
-//! - `pub const Descriptor = struct` (`pins`, `resolve`)
+//! - `pub const Descriptor = struct` (`pins`, `resolve`, `spanOf`)
 //! - `pub fn describe(comptime name: []const u8, comptime D: type, comptime row: Select, comptime getter: Getter) Descriptor`
 //! - `pub fn selectError(comptime models: type, comptime rows: []const Select) ?[]const u8`
 //! - `pub fn Catalog(comptime models: type, comptime rows: []const Select, comptime getter: fn (comptime []const u8) Getter) type`
@@ -47,6 +47,11 @@ pub const Write = struct { param: ParamId, value: f64 };
 /// the card spells it, and the bytes the driver read.
 pub const File = struct { param: ParamId, path: []const u8, bytes: []const u8 };
 
+/// One list value for one parameter: the leading elements of an array
+/// parameter, or a host setting's list (the points of a wave, a matrix row
+/// by row).
+pub const List = struct { param: ParamId, values: []const f64 };
+
 /// Every way a `prepare` step fails.
 pub const PrepareError = error{
     OutOfMemory,
@@ -65,6 +70,9 @@ pub const Prepare = struct {
     settings: []const Write,
     /// The card's data files.
     files: []const File,
+    /// The host-setting lists (ordinals past the last field): the model
+    /// row's first, then the instance's, each in the order written.
+    lists: []const List = &.{},
     /// How many nodes the card connects.
     pins: u8,
     /// The step appends the parameters it computed; the binder applies them
@@ -163,6 +171,18 @@ pub const Descriptor = struct {
         const id = d.table.find(key) orelse return null;
         assert(@backingInt(id) < d.table.params.len);
         return id;
+    }
+
+    /// Returns how many values a list write to ordinal `id` may carry: an
+    /// array parameter's length (the key of an array names its first
+    /// element), 1 for a scalar, null for a host setting, whose `prepare`
+    /// step judges the list. Asserts that `id` is an ordinal `resolve`
+    /// returns.
+    pub fn spanOf(d: *const Descriptor, id: ParamId) ?u16 {
+        assert(id != .none);
+        assert(@backingInt(id) < d.table.params.len + d.host_keys.len);
+        if (@backingInt(id) >= d.table.params.len) return null;
+        return d.table.at(id).span;
     }
 };
 

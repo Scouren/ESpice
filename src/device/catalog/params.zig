@@ -52,7 +52,10 @@ pub const Flags = packed struct(u8) {
     /// A field VerA or the host owns (`isReserved`): it has a row, so the
     /// host can write it by ordinal, and no `Key`, so no card names it.
     reserved: bool = false,
-    _: u7 = 0,
+    /// The row starts an array whose elements are all `f64` fields at
+    /// consecutive 8-byte offsets: a list write to it is one copy.
+    dense: bool = false,
+    _: u6 = 0,
 };
 
 /// One scalar field of a `Model` or an `Instance`.
@@ -68,6 +71,11 @@ pub const Param = struct {
     /// `Model.given_params`), or `no_given`. u16: bit numbers are below
     /// the field count.
     given: u16,
+    /// How many consecutive rows, this one first, are the elements of one
+    /// array parameter: VerA emits `d[0]`, `d[1]` as the fields `dZ5b0Z5d`,
+    /// `dZ5b1Z5d`, in index order. 1 for a scalar and for every element but
+    /// the first. u16: an array is shorter than the table.
+    span: u16 = 1,
     kind: Kind,
     on: Owner,
     flags: Flags,
@@ -145,6 +153,9 @@ pub const WriteError = error{
     /// The value does not fit the field's type.
     ParameterOutOfRange,
 };
+
+/// One element of an array parameter, read off its field name.
+const Element = struct { base: []const u8, index: usize };
 
 /// Returns the `Kind` of scalar type `T`, or null for any other type (a
 /// bitset, a nested struct, `void`, a slice): such a field is no parameter.
@@ -262,11 +273,13 @@ fn build(comptime Model: type, comptime Instance: type) Table {
         var n_keys: usize = 0;
         for (structs, owners) |T, on| {
             const info = @typeInfo(T).@"struct";
-            for (info.field_names, info.field_types) |name, FT| {
+            for (info.field_names, info.field_types, 0..) |name, FT, at| {
                 if (kindOf(FT) == null) continue;
                 n_params += 1;
                 if (isReserved(on, name)) continue;
                 n_keys += if (vaSpelling(name) == null) 1 else 2;
+                // One more key for the array this field starts.
+                n_keys += @intFromBool(arrayLen(info.field_names, at) != 0);
             }
         }
         assert(n_params < @backingInt(ParamId.none));
@@ -277,23 +290,30 @@ fn build(comptime Model: type, comptime Instance: type) Table {
         for (structs, owners) |T, on| {
             const info = @typeInfo(T).@"struct";
             const defaults: T = .{};
-            for (info.field_names, info.field_types) |name, FT| {
+            for (info.field_names, info.field_types, 0..) |name, FT, at| {
                 const kind = kindOf(FT) orelse continue;
                 const reserved = isReserved(on, name);
+                const len = arrayLen(info.field_names, at);
                 params[pi] = .{
                     .field = name,
                     .default = asF64(@field(defaults, name)),
                     .offset = @offsetOf(T, name),
                     .given = if (on == .model) givenBit(Model, name) else no_given,
+                    .span = @max(1, len),
                     .kind = kind,
                     .on = on,
-                    .flags = .{ .reserved = reserved },
+                    .flags = .{ .reserved = reserved, .dense = len != 0 and isDense(T, info.field_names[at..][0..len]) },
                 };
                 if (!reserved) {
                     keys[ki] = .{ .name = lowered(name), .param = @fromBackingInt(pi) };
                     ki += 1;
                     if (vaSpelling(name)) |va| {
                         keys[ki] = .{ .name = lowered(va), .param = @fromBackingInt(pi) };
+                        ki += 1;
+                    }
+                    if (len != 0) {
+                        // The array's own name is the key of its first element.
+                        keys[ki] = .{ .name = lowered(element(name).?.base), .param = @fromBackingInt(pi) };
                         ki += 1;
                     }
                 }
@@ -316,6 +336,50 @@ fn build(comptime Model: type, comptime Instance: type) Table {
             .instance_size = @sizeOf(Instance),
         };
     }
+}
+
+/// The array and index a field is an element of, or null: VerA emits
+/// element `d[2]` of an array parameter as the field `dZ5b2Z5d`.
+fn element(comptime field: []const u8) ?Element {
+    assert(field.len > 0);
+    const va = vaSpelling(field) orelse return null;
+    if (va.len < 4 or va[va.len - 1] != ']') return null;
+    const open = std.mem.lastIndexOfScalar(u8, va, '[') orelse return null;
+    if (open == 0) return null;
+    const index = std.fmt.parseInt(usize, va[open + 1 .. va.len - 1], 10) catch return null;
+    assert(open + 2 < va.len);
+    return .{ .base = va[0..open], .index = index };
+}
+
+/// How many consecutive fields, `names[at]` first, are the elements of one
+/// array in index order; 0 when `names[at]` is no element, or continues the
+/// array the field before it belongs to.
+fn arrayLen(comptime names: []const []const u8, comptime at: usize) u16 {
+    assert(at < names.len);
+    const first = element(names[at]) orelse return 0;
+    if (at > 0) if (element(names[at - 1])) |before| {
+        if (std.mem.eql(u8, before.base, first.base) and before.index + 1 == first.index) return 0;
+    };
+    var n: usize = 1;
+    // One field a turn: at most `names.len` turns.
+    while (at + n < names.len) : (n += 1) {
+        const next = element(names[at + n]) orelse break;
+        if (!std.mem.eql(u8, next.base, first.base) or next.index != first.index + n) break;
+    }
+    assert(n >= 1 and at + n <= names.len);
+    return @intCast(n);
+}
+
+/// Whether the fields `names` of `T` are `f64`s at consecutive 8-byte
+/// offsets, so a slice of values copies onto them.
+fn isDense(comptime T: type, comptime names: []const []const u8) bool {
+    assert(names.len > 0);
+    assert(@typeInfo(T) == .@"struct");
+    for (names, 0..) |name, i| {
+        if (@FieldType(T, name) != f64) return false;
+        if (@offsetOf(T, name) != @offsetOf(T, names[0]) + 8 * i) return false;
+    }
+    return true;
 }
 
 fn keyLess(_: void, a: Key, b: Key) bool {
