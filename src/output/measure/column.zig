@@ -16,6 +16,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const core = @import("core");
+const expr = core.expr;
 
 /// Which number a complex sample gives a card (ngspice get_value). A real
 /// column ignores it.
@@ -137,8 +138,9 @@ pub fn columnIndex(names: []const []const u8, name: []const u8) ?usize {
 }
 
 /// Folds measure postfix; `leaves.leaf(op, v)` values each `num`, `measure`,
-/// `soa_count` and `vector` op, `v` counting the vector ops before it. An
-/// operator with a NaN operand gives NaN (`core.MeasureOp`). Returns NaN on
+/// `soa_count` and `vector` op, `v` counting the vector ops before it.
+/// Every operator is `core.expr`'s, applied to operands none of which is
+/// NaN; with a NaN operand it gives NaN (`core.MeasureOp`). Returns NaN on
 /// a stack overflow or underflow, or a malformed tail.
 // comptime interface: the leaves vary (a PARAM card's earlier results, a
 // `par()` sample's columns); two cases, and a runtime pointer per op would
@@ -154,39 +156,16 @@ pub fn fold(ops: []const core.MeasureOp, leaves: anytype) f64 {
             vectors += @intFromBool(op == .vector);
             n += 1;
         },
-        .neg, .not => {
-            if (n == 0) return nan;
-            const x = &stack[n - 1];
-            if (!std.math.isNan(x.*)) x.* = if (op == .neg) -x.* else truth(x.* == 0);
-        },
-        .add, .sub, .mul, .div, .pow, .lt, .gt, .le, .ge, .eq, .ne, .@"and", .@"or" => {
-            if (n < 2) return nan;
-            n -= 1;
-            const b = stack[n];
-            const x = &stack[n - 1];
-            x.* = if (std.math.isNan(x.*) or std.math.isNan(b)) nan else switch (op) {
-                .add => x.* + b,
-                .sub => x.* - b,
-                .mul => x.* * b,
-                .div => x.* / b,
-                .pow => std.math.pow(f64, x.*, b),
-                .lt => truth(x.* < b),
-                .gt => truth(x.* > b),
-                .le => truth(x.* <= b),
-                .ge => truth(x.* >= b),
-                .eq => truth(x.* == b),
-                .ne => truth(x.* != b),
-                .@"and" => truth(x.* != 0 and b != 0),
-                .@"or" => truth(x.* != 0 or b != 0),
-                .num, .measure, .vector, .soa_count, .neg, .not, .ternary => unreachable,
-            };
-        },
-        .ternary => {
-            if (n < 3) return nan;
-            n -= 2;
-            const c = stack[n - 1];
-            const picked = if (c != 0) stack[n] else stack[n + 1];
-            stack[n - 1] = if (std.math.isNan(c) or std.math.isNan(stack[n]) or std.math.isNan(stack[n + 1])) nan else picked;
+        inline else => |_, tag| {
+            const code = comptime codeOf(tag);
+            const k: usize = comptime expr.pops(.{ .code = code });
+            if (n < k) return nan;
+            const args = stack[n - k .. n];
+            n -= k - 1;
+            var any_nan = false;
+            for (args) |x| any_nan = any_nan or std.math.isNan(x);
+            // A NaN operand: a unary operator leaves it as it is, the others give the plain NaN.
+            if (!any_nan) args[0] = expr.applyScalar(code, args) else if (k > 1) args[0] = nan;
         },
     };
     assert(n <= stack.len);
@@ -196,9 +175,17 @@ pub fn fold(ops: []const core.MeasureOp, leaves: anytype) f64 {
 
 // ---- private ----
 
-/// A comparison's or logic op's value, as numparam gives it: 1 or 0.
-fn truth(b: bool) f64 {
-    return @floatFromInt(@intFromBool(b));
+/// The `core.expr` code that applies a measure operator: the code of the
+/// same name, or the one `core.expr` spells otherwise.
+fn codeOf(comptime tag: std.meta.Tag(core.MeasureOp)) expr.Code {
+    return switch (tag) {
+        .pow => .pow_real,
+        .@"and" => .land,
+        .@"or" => .lor,
+        .ternary => .select,
+        .num, .measure, .vector, .soa_count => unreachable, // leaves
+        inline else => |t| @field(expr.Code, @tagName(t)),
+    };
 }
 
 test "a complex column reads the part its vectype names" {
