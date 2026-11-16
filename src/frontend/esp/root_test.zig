@@ -113,10 +113,6 @@ test "included files are read once each, beside the file that names them" {
         .top,               .top,               .top,               .top,
         @fromBackingInt(1), @fromBackingInt(1), @fromBackingInt(4),
     }, deck.includes.items(.from));
-    // Every file's bytes are followed by `root.pad` zero bytes of padding.
-    for (deck.files.items(.bytes)) |bytes| {
-        for (bytes.ptr[bytes.len..][0..root.pad]) |byte| try testing.expectEqual(0, byte);
-    }
     // Each file's statements are its own range.
     const first = deck.files.items(.first);
     const end = deck.files.items(.end);
@@ -310,4 +306,19 @@ test "an allocation failure anywhere is OutOfMemory, with nothing leaked" {
         \\
     ;
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{src});
+}
+
+test "a deck given as bytes is read in place, not copied" {
+    // Oracle: by hand: the deck's file row is the caller's slice, the same
+    // pointer and length. Regression: the bytes were copied into a buffer
+    // with 64 bytes of padding that no lexer reads (the vector lexer's
+    // block loop stays inside the slice).
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const src: []const u8 = ".op\n";
+    const deck = try root.parse(arena.allocator(), testing.io, .{ .path = "deck.esp", .bytes = src });
+    try testing.expectEqual(src.ptr, deck.files.items(.bytes)[0].ptr);
+    try testing.expectEqual(src.len, deck.files.items(.bytes)[0].len);
+    try testing.expect(!@hasDecl(root, "pad"));
+    try testing.expectEqual(1, deck.stmts.len);
 }
