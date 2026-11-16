@@ -1,10 +1,11 @@
 //! The parameter binder: card `name=value` pairs in, a device's Model or
 //! Instance fields written out. eval.zig compiles it into every device
 //! object behind `DeviceVtable.bind_model`/`bind_instance`, so built-in and
-//! runtime-loaded devices bind a card identically. A model's alternate
-//! spellings (ngspice's IOPR keys) are its own .va's §3.4.7 `aliasparam`
-//! fields, so each binds on that model only. Cites ngspice's inpgval.c
-//! (integer rounding) and LRM §9.19 `$param_given`.
+//! runtime-loaded devices bind a card identically. VerA's reserved fields
+//! (a name ending `__`, such as `temperature__`) are no card keys. A
+//! model's alternate spellings (ngspice's IOPR keys) are its own .va's
+//! §3.4.7 `aliasparam` fields, so each binds on that model only. Cites
+//! ngspice's inpgval.c (integer rounding) and LRM §9.19 `$param_given`.
 //!
 //! Contents:
 //! - `pub const Param = struct`
@@ -66,6 +67,16 @@ pub const BindStatus = enum(u8) {
 /// `firstPairs` slot of a key no pair names.
 const absent = std.math.maxInt(u32);
 
+/// The five §9.15 `$simparam` fields. The host writes them by key on a
+/// runtime-loaded module (frontend `net_dyn.zig`), after the card, so they
+/// stay keys and a card's value for one never survives.
+const host_keys = [_][]const u8{ "nom_temp__", "reltol__", "abstol__", "vntol__", "gmin__" };
+
+comptime {
+    // Each exception sits in the namespace it is an exception to.
+    for (host_keys) |key| assert(std.mem.endsWith(u8, key, "__"));
+}
+
 /// The binder before `Keys`: every field scans every pair. Kept as the
 /// oracle the differential test checks `apply` and `markKnown` against.
 const linear = struct {
@@ -76,7 +87,7 @@ const linear = struct {
     fn bindAll(target: anytype, params: []const Param) Error!void {
         const info = @typeInfo(@TypeOf(target.*)).@"struct";
         inline for (info.field_names, info.field_types) |field_name, field_type| {
-            if (comptime isScalar(field_type)) {
+            if (comptime bindable(field_name, field_type)) {
                 if (try firstNumber(params, comptime lowered(field_name))) |num| {
                     @field(target.*, field_name) = try castField(field_type, num);
                     markGiven(target, field_name);
@@ -95,7 +106,7 @@ const linear = struct {
     fn markKnown(comptime T: type, params: []const Param, known: []bool) void {
         const info = @typeInfo(T).@"struct";
         inline for (info.field_names, info.field_types) |field_name, field_type| {
-            if (comptime isScalar(field_type)) {
+            if (comptime bindable(field_name, field_type)) {
                 markKey(params, comptime lowered(field_name), known);
                 inline for (comptime aliasesOf(field_name)) |alias| markKey(params, alias, known);
             }
@@ -118,7 +129,9 @@ const linear = struct {
     }
 };
 
-/// Binds `params` onto every scalar field of `target.*`. A field takes the
+/// Binds `params` onto every scalar field of `target.*` a card may name
+/// (VerA's reserved fields, such as `temperature__`, are not keys: a pair
+/// naming one is ignored like any unknown key). A field takes the
 /// first pair whose key is its lowercased name; only when there is none
 /// does its VA spelling apply (`aliasesOf`, a VerA escape). Keys matching
 /// no field are ignored. On error, fields
@@ -129,8 +142,8 @@ pub fn apply(target: anytype, params: []const Param) BindStatus {
 }
 
 /// Sets `known[i]` for every `params[i]` whose key `apply` would bind on a
-/// `T`: a scalar field's lowercased name or one of its `aliasesOf`. Entries
-/// already set stay set. Asserts that `known` is parallel to `params`.
+/// `T`: a scalar field's lowercased name or one of its `aliasesOf`, never a
+/// reserved field's. Entries already set stay set. Asserts that `known` is parallel to `params`.
 pub fn markKnown(comptime T: type, params: []const Param, known: []bool) void {
     assert(known.len == params.len);
     const keys = Keys(T).table;
@@ -191,7 +204,7 @@ fn applyKv(target: anytype, params: []const Param) Error!void {
     const first = firstPairs(keys, params);
     const info = @typeInfo(T).@"struct";
     inline for (info.field_names, info.field_types) |field_name, field_type| {
-        if (comptime isScalar(field_type)) {
+        if (comptime bindable(field_name, field_type)) {
             if (try number(params, first[comptime slot(keys, lowered(field_name))])) |num| {
                 @field(target.*, field_name) = try castField(field_type, num);
                 markGiven(target, field_name);
@@ -207,8 +220,8 @@ fn applyKv(target: anytype, params: []const Param) Error!void {
     }
 }
 
-/// The keys `apply` binds on a `T`, sorted and unique: every scalar field's
-/// lowercased name and its `aliasesOf`. A key's index is its `firstPairs`
+/// The keys `apply` binds on a `T`, sorted and unique: every `bindable`
+/// field's lowercased name and its `aliasesOf`. A key's index is its `firstPairs`
 /// slot.
 fn Keys(comptime T: type) type {
     return struct {
@@ -217,12 +230,12 @@ fn Keys(comptime T: type) type {
             const info = @typeInfo(T).@"struct";
             var n: usize = 0;
             for (info.field_names, info.field_types) |name, ty| {
-                if (isScalar(ty)) n += 1 + aliasesOf(name).len;
+                if (bindable(name, ty)) n += 1 + aliasesOf(name).len;
             }
             var all: [n][]const u8 = undefined;
             var i: usize = 0;
             for (info.field_names, info.field_types) |name, ty| {
-                if (!isScalar(ty)) continue;
+                if (!bindable(name, ty)) continue;
                 all[i] = lowered(name);
                 i += 1;
                 for (aliasesOf(name)) |alias| {
@@ -301,6 +314,20 @@ fn isScalar(comptime T: type) bool {
         .float, .int, .bool => true,
         else => false, // else: every other type is a non-scalar field
     };
+}
+
+/// Whether a card may name field `field` of type `T`: a scalar outside
+/// VerA's own namespace. A name ending `__` (`temperature__`,
+/// `port_connected__`), a retention flag ending `__retained` and the setup
+/// latch `su_ok` are VerA's and the host's; `host_keys` are the exception.
+fn bindable(comptime field: []const u8, comptime T: type) bool {
+    assert(field.len > 0);
+    if (!isScalar(T)) return false;
+    for (host_keys) |key| {
+        if (std.mem.eql(u8, field, key)) return true;
+    }
+    return !(std.mem.endsWith(u8, field, "__") or std.mem.endsWith(u8, field, "__retained") or
+        std.mem.eql(u8, field, "su_ok"));
 }
 
 /// The keys `field` accepts besides its own name: the VA name behind a
@@ -538,4 +565,52 @@ test "a type without scalar fields binds nothing" {
     var known: [1]bool = .{false};
     markKnown(M, &params, &known);
     try std.testing.expect(!known[0]);
+}
+
+test "VerA's reserved fields are no card keys: apply binds none and markKnown knows none" {
+    // Regression (D1), confirmed on the binary: `r1 a 0 1k tc1=1e-3
+    // temperature__=400.15` ran the resistor at 127 degC (-0.909 mA for
+    // -1 mA); ngspice 44.2 stops with "unknown parameter (temperature__)".
+    // Oracle: VerA's naming rule applied by hand to this struct: five
+    // reserved fields, and two a card may name (`a__b` only holds `__`).
+    const M = struct {
+        r: f64 = 1000,
+        temperature__: f64 = 300.15,
+        port_connected__: u64 = std.math.maxInt(u64),
+        source_scale__: f64 = 1,
+        flowZ28aZ2ckZ29__retained: f64 = 0,
+        su_ok: bool = false,
+        a__b: f64 = 0,
+    };
+    var m: M = .{};
+    const card = [_]Param{
+        .{ .key = "temperature__", .value = 400.15 }, .{ .key = "port_connected__", .value = 3 },
+        .{ .key = "source_scale__", .value = 0.5 },   .{ .key = "flowz28az2ckz29__retained", .value = 1 },
+        .{ .key = "su_ok", .value = 1 },              .{ .key = "r", .value = 2000 },
+        .{ .key = "a__b", .value = 7 },
+    };
+    try apply(&m, &card).unwrap();
+    try std.testing.expectEqual(M{ .r = 2000, .a__b = 7 }, m);
+    var known: [card.len]bool = @splat(false);
+    markKnown(M, &card, &known);
+    try std.testing.expectEqualSlices(bool, &.{ false, false, false, false, false, true, true }, &known);
+    // A reserved key that carries no number is ignored like any unknown key.
+    try apply(&m, &.{.{ .key = "temperature__", .value = null }}).unwrap();
+}
+
+test "KNOWN GAP D1-simparam: a card can still name the five $simparam host fields" {
+    // The host writes these five by key on a runtime-loaded module
+    // (src/frontend/Circuit/net_dyn.zig:77-81), after the card, so a card's
+    // value for one never survives; but the card is not refused. The gap
+    // closes when the host writes them by offset (the catalog binder): then
+    // expect five `false` here and drop KNOWN GAP from the name.
+    const M = struct { nom_temp__: f64 = 27, reltol__: f64 = 1e-3, abstol__: f64 = 1e-12, vntol__: f64 = 1e-6, gmin__: f64 = 1e-12 };
+    const card = [_]Param{
+        .{ .key = "nom_temp__", .value = null }, .{ .key = "reltol__", .value = null },
+        .{ .key = "abstol__", .value = null },   .{ .key = "vntol__", .value = null },
+        .{ .key = "gmin__", .value = null },
+    };
+    var known: [card.len]bool = @splat(false);
+    markKnown(M, &card, &known);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true, true, true }, &known);
 }

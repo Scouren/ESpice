@@ -20,6 +20,12 @@ const renamed = std.StaticStringMap([]const u8).initComptime(.{
     .{ "mextram_t", "bjt505t" },       .{ "mvsg", "mvsg_cmc_5.0.0" },
 });
 
+/// The five §9.15 `$simparam` host fields a card can still name (bind.zig's
+/// KNOWN GAP D1-simparam).
+const simparam_fields = std.StaticStringMap(void).initComptime(.{
+    .{"nom_temp__"}, .{"reltol__"}, .{"abstol__"}, .{"vntol__"}, .{"gmin__"},
+});
+
 // ---- private ----
 
 /// The card keys .va source `text` declares as §3.4.7 aliases, lowercased
@@ -98,6 +104,12 @@ fn binds(comptime D: type, key: []const u8) bool {
     return hit[0];
 }
 
+/// VerA 0.23.0's own namespace: a field it or the host writes ends `__` or
+/// `__retained`, or is the setup latch `su_ok` (VerA codegen/model.zig).
+fn veraOwned(comptime name: []const u8) bool {
+    return std.mem.endsWith(u8, name, "__") or std.mem.endsWith(u8, name, "__retained") or std.mem.eql(u8, name, "su_ok");
+}
+
 test "catalog reflects the generated model set" {
     try std.testing.expect(catalog.has("resistor"));
     try std.testing.expect(!catalog.has("does_not_exist"));
@@ -133,6 +145,39 @@ test "every alias a models/*.va file declares binds on the catalog models built 
         if (owners == 0) try wrong.print(a, "{s}: no catalog model; ", .{e.name});
     }
     try std.testing.expect(files > 0);
+    try std.testing.expectEqualStrings("", wrong.items);
+}
+
+test "no catalog model binds a card key in VerA's own namespace" {
+    // Regression (D1) and the generator for its class: `r1 a 0 1k tc1=1e-3
+    // temperature__=400.15` ran the resistor at 127 degC, -0.909 mA for
+    // -1 mA, where ngspice 44.2 stops with "unknown parameter
+    // (temperature__)". Oracle: VerA's naming rule (`veraOwned`), applied to
+    // every field of every catalog model's generated Model and Instance,
+    // against the binder a card goes through. The five `$simparam` fields
+    // are bind.zig's KNOWN GAP D1-simparam.
+    @setEvalBranchQuota(20_000_000);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var wrong: std.ArrayList(u8) = .empty;
+    var checked: usize = 0;
+    inline for (catalog.catalog) |e| {
+        if (comptime !@hasDecl(e.type, "Model")) continue;
+        inline for (.{ "Model", "Instance" }) |half| {
+            if (comptime @hasDecl(e.type, half)) {
+                inline for (@typeInfo(@field(e.type, half)).@"struct".field_names) |name| {
+                    if (comptime veraOwned(name) and !simparam_fields.has(name)) {
+                        checked += 1;
+                        const key = try std.ascii.allocLowerString(a, name);
+                        if (binds(e.type, key)) try wrong.print(a, "{s}.{s}; ", .{ e.name, name });
+                    }
+                }
+            }
+        }
+    }
+    // A capture with zero names means the capture broke.
+    try std.testing.expect(checked > 0);
     try std.testing.expectEqualStrings("", wrong.items);
 }
 
