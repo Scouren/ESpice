@@ -27,7 +27,6 @@ const core = @import("core");
 const requests = core.query;
 const Deck = core.Deck;
 const Circuit = @import("device").Circuit;
-const ParamRef = @import("device").abi.ParamRef;
 const execution = @import("executor.zig");
 const progress = @import("worker.zig");
 const types = @import("types.zig");
