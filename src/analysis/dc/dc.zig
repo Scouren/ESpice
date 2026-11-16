@@ -370,4 +370,5 @@ test {
     _ = Sweep;
     _ = @import("segments.zig");
     _ = op;
+    _ = @import("dcmatch.zig");
 }

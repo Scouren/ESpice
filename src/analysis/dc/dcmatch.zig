@@ -80,7 +80,8 @@ pub const Groups = struct {
         /// A group names a parameter past `refs`, or `vars` is no
         /// well-formed group table (offsets that start at 0, never
         /// decrease and end at `params.len`, one sigma per parameter, one
-        /// label per group when labelled).
+        /// label per group when labelled), or an unlabelled group has no
+        /// member to be named after (`label`).
         InvalidVariation,
     };
 
@@ -95,7 +96,11 @@ pub const Groups = struct {
         if (vars.starts[n_groups] != vars.params.len) return error.InvalidVariation;
         if (vars.sigmas.len != vars.params.len) return error.InvalidVariation;
         if (vars.labels.len != 0 and vars.labels.len != n_groups) return error.InvalidVariation;
-        for (vars.starts[0..n_groups], vars.starts[1..]) |lo, hi| if (lo > hi) return error.InvalidVariation;
+        for (vars.starts[0..n_groups], vars.starts[1..]) |lo, hi| {
+            if (lo > hi) return error.InvalidVariation;
+            // `label` names an unlabelled group after its first member.
+            if (lo == hi and vars.labels.len == 0) return error.InvalidVariation;
+        }
 
         const list = try a.alloc(Member, vars.params.len);
         errdefer a.free(list);
@@ -138,6 +143,7 @@ pub const Groups = struct {
     /// the string and frees it with `a`.
     pub fn label(self: Groups, a: Allocator, ckt: *const root.Circuit, refs: []const root.ParamRef, g: usize) Allocator.Error![]const u8 {
         if (self.labels.len != 0) return a.dupe(u8, self.labels[g]);
+        assert(self.members(g).len != 0); // `init` refuses an empty unlabelled group
         const r = refs[self.members(g)[0].param];
         return a.print("{s}#{d}.{s}", .{ ckt.typeName(r.type), r.index, r.param_name });
     }
@@ -337,4 +343,18 @@ fn publish(ctx: *const root.RunCtx, output_node: u32, output_neg: u32, vars: Var
 
 fn moreVariance(_: void, x: Contribution, y: Contribution) bool {
     return y.variance_contrib < x.variance_contrib;
+}
+
+test "Groups: an unlabelled group without a member is refused" {
+    // Oracle: the trust boundary `init` states (a bad table is an error,
+    // never an out-of-bounds slice): `label` names an unlabelled group
+    // after its first member, so a group with none has no name.
+    const t = std.testing;
+    const no_refs: []const root.ParamRef = &.{};
+    try t.expectError(error.InvalidVariation, Groups.init(t.allocator, no_refs, .{ .starts = &.{ 0, 0 }, .params = &.{}, .sigmas = &.{} }));
+    // A labelled group may be empty: it moves nothing and keeps its label.
+    const g = try Groups.init(t.allocator, no_refs, .{ .labels = &.{"none"}, .starts = &.{ 0, 0 }, .params = &.{}, .sigmas = &.{} });
+    defer g.deinit(t.allocator);
+    try t.expectEqual(@as(usize, 1), g.count());
+    try t.expectEqual(@as(usize, 0), g.members(0).len);
 }
