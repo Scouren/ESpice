@@ -9,7 +9,6 @@
 //! Contents:
 //! - `pub const Error = Writer.Error || error{ NoSuchVector, OutOfInterval }`
 //! - `pub fn evaluate(out: ?*Writer, m: core.Measure, w: Wave) Error!f64`
-//! - `pub fn evaluateAll(measures: []const core.Measure, analysis: Kind, result: core.Result, out: []f64) void`
 //! - `pub fn evaluateOutcomes(measures: []const core.Measure, analysis: Kind, result: core.Result, out: []f64, missing: ?[]bool) void`
 //! - `pub fn sample(c: Clause, result: core.Result, at: []const f64, out: []f64) error{NoSuchVector}!void`
 //! - `pub fn targets(m: core.Measure, analysis: Kind, result: core.Result) bool`
@@ -147,16 +146,10 @@ pub fn evaluate(out: ?*Writer, m: core.Measure, w: Wave) Error!f64 {
 /// Writes every card in `measures` that targets `analysis`, evaluated over
 /// `result`, into `out` (parallel to `measures`): each card once, in deck
 /// order, reading the cards before it, as `print` does. A card that does
-/// not target the result, or whose event never happens, reads NaN. Asserts
-/// that `out.len == measures.len`.
-pub fn evaluateAll(measures: []const core.Measure, analysis: Kind, result: core.Result, out: []f64) void {
-    evaluateOutcomes(measures, analysis, result, out, null);
-}
-
-/// `evaluateAll`, also setting `missing[i]` (when given, parallel to
-/// `measures`) for a card that names a vector `result` lacks, ngspice's
-/// "no such vector", and clearing it for every other card. Asserts both
-/// lengths.
+/// not target the result, or whose event never happens, reads NaN. Sets
+/// `missing[i]` (when given, parallel to `measures`) for a card that names
+/// a vector `result` lacks, ngspice's "no such vector", and clears it for
+/// every other card. Asserts both lengths.
 pub fn evaluateOutcomes(measures: []const core.Measure, analysis: Kind, result: core.Result, out: []f64, missing: ?[]bool) void {
     assert(out.len == measures.len);
     if (missing) |ms| assert(ms.len == measures.len);
@@ -328,7 +321,7 @@ test "AT= naming an earlier result reads that result, _CONT too" {
         .{ .analysis = .tran, .name = "c", .func = .find, .cont = true, .first = .{ .vec = "v(b)", .refs = at_t50 } },
     };
     var values: [cards.len]f64 = undefined;
-    evaluateAll(&cards, .tran, ramp, &values);
+    evaluateOutcomes(&cards, .tran, ramp, &values, null);
     try std.testing.expectEqualSlices(f64, &.{ 2.5, 1.5, 1.5 }, &values);
 }
 
@@ -350,7 +343,7 @@ test "FFT figures of merit over a synthetic spectrum" {
         .{ .analysis = .fft, .name = "sfdr", .func = .sfdr, .first = clause },
     };
     var values: [cards.len]f64 = undefined;
-    evaluateAll(&cards, .fft, spectrum, &values);
+    evaluateOutcomes(&cards, .fft, spectrum, &values, null);
     try std.testing.expectApproxEqRel(@sqrt(0.02), values[0], 1e-12);
     try std.testing.expectApproxEqRel(10 * std.math.log10(2500.0), values[1], 1e-12);
     try std.testing.expectApproxEqRel(20, values[2], 1e-12);
@@ -365,7 +358,7 @@ test "par() waveforms resolve their vectors, past the cached eight too" {
         .{ .analysis = .tran, .name = "missing", .func = .max, .first = .{ .ops = &.{.{ .vector = "v(z)" }} } },
     };
     var values: [cards.len]f64 = undefined;
-    evaluateAll(&cards, .tran, ramp, &values);
+    evaluateOutcomes(&cards, .tran, ramp, &values, null);
     try std.testing.expectEqual(4, values[0]);
     try std.testing.expectEqual(36, values[1]);
     try std.testing.expect(std.math.isNan(values[2]));
@@ -411,7 +404,7 @@ test "a par() waveform reads time as the scale, and compares sample by sample" {
         .{ .analysis = .tran, .name = "low", .func = .min, .first = .{ .ops = &.{ .{ .vector = "v(a)" }, .{ .num = 2 }, .gt } } },
     };
     var values: [cards.len]f64 = undefined;
-    evaluateAll(&cards, .tran, ramp, &values);
+    evaluateOutcomes(&cards, .tran, ramp, &values, null);
     try std.testing.expectEqualSlices(f64, &.{ 4, 1, 0 }, &values);
 }
 

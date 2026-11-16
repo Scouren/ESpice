@@ -73,19 +73,19 @@ fn writeEmir(out: *std.Io.Writer, deck: []const u8, lib: *const frontend.Library
     try out.writeAll("{\n  \"format\": \"espice-emir/1\",\n  \"deck\": ");
     try std.json.Stringify.encodeJsonString(deck, .{}, out);
     try out.print(",\n  \"analysis\": \"{t}\",\n  \"variant\": ", .{@as(requests.Kind, job)});
-    try output.writeVariantJson(out, d.variants, points.variantOf(job), points.tempOf(job));
+    try output.measure.json.writeVariant(out, d.variants, points.variantOf(job), points.tempOf(job));
     try out.writeAll(",\n  \"temp\": ");
-    if (points.tempOf(job) orelse d.deck_temp) |temp| try output.writeJsonNumber(out, temp) else try out.writeAll("null");
+    if (points.tempOf(job) orelse d.deck_temp) |temp| try output.measure.json.writeNumber(out, temp) else try out.writeAll("null");
     // A static point has no window.
     if (job == .tran) {
         try out.writeAll(",\n  \"window\": [");
-        try output.writeJsonNumber(out, e.from);
+        try output.measure.json.writeNumber(out, e.from);
         try out.writeAll(", ");
-        try output.writeJsonNumber(out, e.to);
+        try output.measure.json.writeNumber(out, e.to);
         try out.writeAll("]");
     } else try out.writeAll(",\n  \"window\": null");
     try out.writeAll(",\n  \"em_recovery\": ");
-    try output.writeJsonNumber(out, d.em_recovery);
+    try output.measure.json.writeNumber(out, d.em_recovery);
     // `Wave.emAvg`'s value from the same halves and span; one sample's |i|.
     const span = e.to - e.from;
     inline for (.{ false, true }) |sources| {
@@ -115,7 +115,7 @@ fn writeEmir(out: *std.Io.Writer, deck: []const u8, lib: *const frontend.Library
             const em_avg = if (span == 0) @abs(term.avg) else (@max(term.pos, term.neg) - d.em_recovery * @min(term.pos, term.neg)) / span;
             for ([_][]const u8{ "avg", "em_avg", "rms", "peak" }, [_]f64{ term.avg, em_avg, term.rms, term.peak }) |key, v| {
                 try out.print(", \"{s}\": ", .{key});
-                try output.writeJsonNumber(out, v);
+                try output.measure.json.writeNumber(out, v);
             }
             try out.writeAll("}");
         }

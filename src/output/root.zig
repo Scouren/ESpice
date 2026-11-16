@@ -7,13 +7,10 @@
 //! Contents:
 //! - `pub const Session`, `pub const Selection`, `pub const Format`, `pub const Result`, `pub const Plot`
 //! - `pub const validateQuery`, `pub const parseFormat`, `pub const write`
-//! - `pub const printMeasures`, `pub const printFailedMeasures`, `pub const MeasurePoint`,
-//!   `pub const printMeasureStatistics`, `pub const MeasureJson`, `pub const writeMeasureStatistics`,
-//!   `pub const Sss`, `pub const printSss`, `pub const writeSss`, `pub const writeVariantJson`,
-//!   `pub const writeJsonNumber`, `pub const measureValues`, `pub const measureOutcomes`,
-//!   `pub const sampleMeasure`
+//! - `pub const measure`
 
-const measure = @import("measure");
+/// `.meas` evaluation, listings and JSON: `measure.listing`, `measure.card`, `measure.json`.
+pub const measure = @import("measure");
 pub const Session = @import("session.zig").Session;
 /// Validates, encodes and atomically replaces one file with one plot.
 pub const write = @import("write.zig").write;
@@ -26,34 +23,6 @@ pub const Plot = plots.Plot;
 pub const validateQuery = plots.validateQuery;
 /// The `Format` a user-facing format name or alias names; null for an unknown one.
 pub const parseFormat = plots.parseFormat;
-/// `.meas` results in ngspice's print format.
-pub const printMeasures = measure.print;
-/// A failed sweep point's `.meas` heading and `name = NaN` lines.
-pub const printFailedMeasures = measure.printFailed;
-/// The sweep point a `.meas` block names in its heading.
-pub const MeasurePoint = measure.Point;
-/// `.meas` statistics over Monte Carlo trials.
-pub const printMeasureStatistics = measure.printStatistics;
-/// Where `printMeasures` also writes its results as JSON (#235).
-pub const MeasureJson = measure.Json;
-/// `printMeasureStatistics` as JSON objects.
-pub const writeMeasureStatistics = measure.writeStatistics;
-/// A SIGMA_SCALE run's counts and fit (#239), printed or as JSON.
-pub const Sss = measure.Sss;
-/// `Sss` in the listing's format.
-pub const printSss = measure.printSss;
-/// `Sss` as a JSON object.
-pub const writeSss = measure.writeSss;
-/// A result's JSON `variant` object: what row of `core.Variants` made it.
-pub const writeVariantJson = measure.writeVariant;
-/// An f64 as the shortest JSON number that reads back as it; `null` when not finite.
-pub const writeJsonNumber = measure.writeNumber;
-/// Every `.meas` card's value over one result; see `measure.evaluateAll`.
-pub const measureValues = measure.evaluateAll;
-/// `measureValues`, also flagging cards that name a missing vector.
-pub const measureOutcomes = measure.evaluateOutcomes;
-/// A measure clause's transient waveform at given times (HSPICE `.stim`).
-pub const sampleMeasure = measure.sample;
 
 test {
     _ = plots;

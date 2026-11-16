@@ -340,7 +340,7 @@ test "a _CONT FIND or DERIV at a fixed AT= has one event and prints one line" {
         .{ .analysis = .tran, .name = "d", .func = .deriv, .cont = true, .first = .{ .vec = "v(b)", .at = 1.5 } },
     };
     var values: [cards.len]f64 = undefined;
-    card.evaluateAll(&cards, .tran, ramp, &values);
+    card.evaluateOutcomes(&cards, .tran, ramp, &values, null);
     try std.testing.expectEqualSlices(f64, &.{ 1.5, -1 }, &values);
     var buf: [256]u8 = undefined;
     var out: Writer = .fixed(&buf);
@@ -369,7 +369,7 @@ test "every function over a result with no samples reads NaN or zero, never pani
     var sink: Writer.Discarding = .init(&buf);
     for ([_]core.Result{ empty, streamed }) |result| {
         var values: [funcs.len]f64 = undefined;
-        card.evaluateAll(&cards, .tran, result, &values);
+        card.evaluateOutcomes(&cards, .tran, result, &values, null);
         for (cards, values) |c, v| switch (c.func) {
             // ngspice measure_minMaxAvg reports 0 over an empty window, and
             // a check over no samples counts no violation.
@@ -531,7 +531,7 @@ test "a clause reads an earlier PARAM card, wherever its card sits in the listin
         const n = 3 + fillers;
         cards[n - 1] = wd;
         var values: [300]f64 = undefined;
-        card.evaluateAll(cards[0..n], .tran, tri, values[0..n]);
+        card.evaluateOutcomes(cards[0..n], .tran, tri, values[0..n], null);
         try std.testing.expectEqual(4.5, values[n - 1]);
         var out: Writer.Allocating = .init(std.testing.allocator);
         defer out.deinit();

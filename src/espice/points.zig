@@ -274,7 +274,7 @@ pub fn pointMeasures(self: *const Problem, first: QueryId, names: []const []cons
             var why: Reason = .measure_not_found;
             if (source) |q| {
                 // Cards of one analysis share its evaluation.
-                if (evaluated != q) output.measureOutcomes(measures, kind, try block(session, q, 0), values, missing);
+                if (evaluated != q) output.measure.card.evaluateOutcomes(measures, kind, try block(session, q, 0), values, missing);
                 evaluated = q;
                 dst.* = values[card];
                 if (!missing[card]) why = .measure_unresolved;
@@ -345,9 +345,9 @@ pub fn pointTangents(self: *const Problem, first: QueryId, count: usize, names: 
         if ((try session.info(q)).status != .complete) continue;
         const steps = self.tangent_steps.get(q).?;
         assert(steps.len == p);
-        output.measureValues(measures, .tran, try block(session, q, 0), v0);
+        output.measure.card.evaluateOutcomes(measures, .tran, try block(session, q, 0), v0, null);
         for (steps, 0..) |h, k| {
-            output.measureValues(measures, .tran, try block(session, q, k + 1), values);
+            output.measure.card.evaluateOutcomes(measures, .tran, try block(session, q, k + 1), values, null);
             for (cards, 0..) |card, c| out[(i * names.len + c) * p + k] = (values[card] - v0[card]) / h;
         }
     }

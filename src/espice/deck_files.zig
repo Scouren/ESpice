@@ -84,7 +84,7 @@ pub fn writeStim(gpa: Allocator, io: std.Io, session: *const Session, title: []c
     const n = times.items.len;
     const values = try gpa.alloc(f64, n * stim.signals.len);
     defer gpa.free(values);
-    for (stim.signals, 0..) |m, k| output.sampleMeasure(m.first, res, times.items, values[k * n ..][0..n]) catch {
+    for (stim.signals, 0..) |m, k| output.measure.card.sample(m.first, res, times.items, values[k * n ..][0..n]) catch {
         std.log.warn(".stim: no such vector for {s}", .{m.name});
         return;
     };

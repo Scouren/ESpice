@@ -436,7 +436,7 @@ fn expectStreamed(cards: []const core.Measure, early: bool) !usize {
     const full: core.Result = .{ .plotname = "t", .varnames = names, .is_complex = false, .npoints = rows, .data = &data };
     const want = try gpa.alloc(f64, cards.len);
     defer gpa.free(want);
-    card.evaluateAll(cards, .tran, full, want);
+    card.evaluateOutcomes(cards, .tran, full, want, null);
     var want_text: Writer.Allocating = .init(gpa);
     defer want_text.deinit();
     try @import("listing.zig").print(&want_text.writer, &want_text.writer, cards, .tran, full, null, null);
@@ -460,7 +460,7 @@ fn expectStreamed(cards: []const core.Measure, early: bool) !usize {
     const streamed: core.Result = .{ .plotname = "t", .varnames = recorded.items, .is_complex = false, .npoints = n, .data = rec.items, .measured = found };
     const got = try gpa.alloc(f64, cards.len);
     defer gpa.free(got);
-    card.evaluateAll(cards, .tran, streamed, got);
+    card.evaluateOutcomes(cards, .tran, streamed, got, null);
     var got_text: Writer.Allocating = .init(gpa);
     defer got_text.deinit();
     try @import("listing.zig").print(&got_text.writer, &got_text.writer, cards, .tran, streamed, null, null);

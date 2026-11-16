@@ -119,7 +119,7 @@ pub fn evaluateRows(self: *Problem, rows: core.Variants, template: []const Query
                 res.data = res.data[p * res.npoints * res.varnames.len ..][0 .. res.npoints * res.varnames.len];
             }
         }
-        output.measureValues(deck.measures, info.kind, res, card_values);
+        output.measure.card.evaluateOutcomes(deck.measures, info.kind, res, card_values, null);
         for (deck.measures, card_values, values[p * cards ..][0..cards]) |measure, x, *v| {
             if (measure.analysis == info.kind) v.* = x;
         }
