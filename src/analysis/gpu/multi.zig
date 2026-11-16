@@ -90,10 +90,14 @@ fn SliceOf(comptime M: type, comptime Ctxs: type, comptime Opts: type, comptime 
             assert(s.ctxs.len == s.out.len);
             const t0 = now();
             defer devices.record(s.ordinal, s.ctxs.len, now() -| t0);
+            // A pooled thread runs other tasks after this one, so its ordinal
+            // goes back to what it was (`devices.ordinal`'s contract).
+            const prev = devices.ordinal;
             devices.ordinal = s.ordinal;
             devices.tape = s.share;
             devices.tape_builds = s.builds;
             defer {
+                devices.ordinal = prev;
                 devices.tape = null;
                 devices.tape_builds = false;
             }

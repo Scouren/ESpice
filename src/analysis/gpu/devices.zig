@@ -419,3 +419,57 @@ test "TapeShare hands one published copy to every taker and none after fail" {
     failed.publish(tab, &.{1});
     try std.testing.expect(try failed.take(gpa) == null);
 }
+
+test "multi.runLanes: a pooled thread gets its device ordinal back" {
+    // Oracle: `ordinal`'s contract as its declaration states it (0 unless a
+    // batch leader handed this thread a slice or `place` chose a device),
+    // read on the pooled thread by a task that runs after the slice's task.
+    const worker = @import("../worker.zig");
+    const Ctx = struct { circuit: struct { knobs: struct { gpu_stats: enum { off, on } = .off } = .{} } = .{} };
+    const M = struct {
+        pub fn runGpuLanes(_: []const Ctx, _: void, _: []u64) void {}
+    };
+    const Probe = struct {
+        fn read(raw: *anyopaque) void {
+            const seen: *c_int = @ptrCast(@alignCast(raw));
+            seen.* = ordinal;
+        }
+    };
+    // The device table as it was, put back at the end.
+    const saved_devs = registry.devs;
+    const saved_len = registry.len;
+    const saved_state = registry.state.load(.acquire);
+    var saved_rates: [devices_max]u64 = undefined;
+    for (&saved_rates, &registry.rates) |*s, *r| s.* = r.load(.monotonic);
+    defer {
+        for (saved_rates, &registry.rates) |s, *r| r.store(s, .monotonic);
+        registry.devs = saved_devs;
+        registry.len = saved_len;
+        registry.state.store(saved_state, .release);
+    }
+    // Two stand-in devices, ordinals 0 and 3, equal capacity and no measured
+    // rate: `split` cuts 128 rows into two slices of 64. No driver is touched.
+    registry.devs[0] = .{ .ordinal = 0, .cap = 1 };
+    registry.devs[1] = .{ .ordinal = 3, .cap = 1 };
+    registry.len = 2;
+    for (&registry.rates) |*r| r.store(0, .monotonic);
+    registry.state.store(.read, .release);
+
+    var threads: worker.Threads = .init(std.testing.allocator, std.testing.io);
+    defer threads.deinit();
+    var before: c_int = -1;
+    var after: c_int = -1;
+    threads.join(try threads.spawn(.{ .run = Probe.read, .ctx = &before }));
+    const ctx_rows: [128]Ctx = @splat(.{});
+    var out_rows: [128]u64 = @splat(0);
+    const ctxs: []const Ctx = &ctx_rows;
+    const out: []u64 = &out_rows;
+    @import("multi.zig").runLanes(M, std.testing.allocator, &threads, ctxs, {}, out);
+    threads.join(try threads.spawn(.{ .run = Probe.read, .ctx = &after }));
+    // One pooled thread ran the first probe, slice 1 and the second probe.
+    try std.testing.expectEqual(@as(usize, 1), threads.all.items.len);
+    // The leader's ordinal is restored (it was before this change too).
+    try std.testing.expectEqual(@as(c_int, 0), ordinal);
+    try std.testing.expectEqual(@as(c_int, 0), before);
+    try std.testing.expectEqual(@as(c_int, 0), after);
+}
