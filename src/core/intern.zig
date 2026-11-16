@@ -2,10 +2,11 @@
 //! in first-seen order. Layout: every name's bytes back to back in one
 //! buffer, a u32 start offset per name (plus one closing offset), and an
 //! open-addressing table in two columns: one byte of a name's hash per
-//! slot, and the id that slot holds. A probe walks the byte column from the
-//! hash's home slot and reads an id, then a name's bytes, only where the
-//! byte matches; growth hashes the names again in id order, one pass over
-//! the buffer from front to back.
+//! slot, and the id that slot holds. A probe tests the byte of the hash's
+//! home slot, then compares the `window_bytes` tag bytes from there in one
+//! vector; it reads an id, then a name's bytes, only where a byte matches.
+//! Growth hashes the names again in id order, one pass over the buffer from
+//! front to back.
 //! Cites: none (a plain intern table). The hash is `std.hash.Wyhash`; the
 //! word reads that compare a name of up to 16 bytes are its small-key reads.
 //!
@@ -157,8 +158,44 @@ pub const InternPool = struct {
 
     /// The id of `s` when the table holds it; `k` is `keyOf(s)`. Otherwise
     /// null, and `at` is the empty slot `s` belongs in (0 when the table has
-    /// no slots).
+    /// no slots). The vector form of `seekScalar`, which is its oracle and
+    /// its tail: one byte for the home slot, where three finds in four
+    /// end, then one compare of a window of tag bytes for the rest, so a
+    /// new name finds its empty slot without a branch per slot walked.
     inline fn seek(p: *const InternPool, s: []const u8, k: Key, at: *usize) ?Name {
+        const tags = p.tags;
+        assert(tags.len == p.ids.len);
+        if (tags.len < window_bytes) return p.seekScalar(s, k, at);
+        const tag = tagOf(k.hash);
+        const first = home(k.hash, tags.len);
+        if (tags[first] == tag and p.holds(p.ids[first], s, k)) return p.ids[first];
+        if (first <= tags.len - window_bytes) {
+            const Window = @Vector(window_bytes, u8);
+            const Mask = @Int(.unsigned, window_bytes);
+            const window: Window = tags[first..][0..window_bytes].*;
+            // Bit i is slot `first + i`.
+            const empties: Mask = @bitCast(window == @as(Window, @splat(0)));
+            if (empties != 0) {
+                // Only a slot before the first empty one can hold the name.
+                var matches = @as(Mask, @bitCast(window == @as(Window, @splat(tag)))) & ((empties & (0 -% empties)) -% 1);
+                while (matches != 0) : (matches &= matches - 1) {
+                    const i = first + @ctz(matches);
+                    if (p.holds(p.ids[i], s, k)) return p.ids[i];
+                }
+                at.* = first + @ctz(empties);
+                assert(tags[at.*] == 0);
+                return null;
+            }
+        }
+        // A window that would run off the table's end, or one with no
+        // empty slot in it.
+        return p.seekScalar(s, k, at);
+    }
+
+    /// `seek` one slot at a time: the reference form, the one that wraps
+    /// at the table's end, and the whole probe of a table shorter than a
+    /// window.
+    fn seekScalar(p: *const InternPool, s: []const u8, k: Key, at: *usize) ?Name {
         const tags = p.tags;
         assert(tags.len == p.ids.len);
         const tag = tagOf(k.hash);
@@ -261,8 +298,15 @@ const Key = struct { hash: u32, words: [2]u64 };
 /// Longest name that compares as two words.
 const image_bytes_max = 16;
 /// Names `internMany` hashes before it probes the first of them: enough
-/// probes between a slot's prefetch and its use for the slot to arrive.
+/// probes between a slot's prefetch and its use for the slot to arrive. A
+/// count of names, not of lanes: 8, 16, 32 and 64 measure alike on every
+/// target level.
 const round_names = 16;
+/// Tag bytes `seek` compares in one vector: the 16-byte vector every target
+/// has. A wider one finds nothing more, since at half load the first empty
+/// slot lies within a few bytes of home, so the target's own width is not
+/// used: 16 and 32 measure alike where both exist.
+const window_bytes = 16;
 /// Fewest slots of a table that has any.
 const slots_min = 8;
 /// Most slots of a table, so a hash times a length fits 64 bits. Two slots
@@ -278,6 +322,9 @@ comptime {
     assert(round_names >= 1);
     // A table holds a name at half load from its first size on.
     assert(slots_min >= 2);
+    // A window's bits are counted in a `Mask`; one byte load must stay cheap.
+    assert(std.math.isPowerOfTwo(window_bytes));
+    assert(window_bytes <= 64);
 }
 
 // ---- private ----
@@ -542,6 +589,35 @@ test "a probe that runs off the end of the table goes on from slot 0" {
     for ([_]usize{ 15, 0, 1 }, 0..) |slot, id| try std.testing.expectEqual(id, p.ids[slot].index());
     for (last[0..3], 0..) |s, id| try std.testing.expectEqual(id, p.find(s).?.index());
     try std.testing.expectEqual(null, p.find(last[3]));
+}
+
+test "the window probe gives what the scalar probe gives, slot for slot" {
+    // Oracle: `seekScalar`, the one-slot-at-a-time form. For tables of
+    // 8 to 2,000 slots, each filled to half, every name in the table and
+    // as many that are not are sought both ways: the same id, or the same
+    // empty slot. The sizes put home slots on both sides of the last
+    // window before the table's end and inside tables shorter than one.
+    const gpa = std.testing.allocator;
+    for ([_]u32{ 4, 7, 8, 9, 12, 16, 17, 24, 31, 33, 100, 1000 }) |count| {
+        var p: InternPool = .{};
+        defer p.deinit(gpa);
+        try p.reserve(gpa, count);
+        for (0..count) |i| {
+            var buf: [16]u8 = undefined;
+            _ = try p.intern(gpa, try std.fmt.bufPrint(&buf, "in{d}", .{i}));
+        }
+        try std.testing.expectEqual(@as(usize, 2 * count), p.tags.len);
+        for (0..2 * count) |i| {
+            var buf: [16]u8 = undefined;
+            const s = try std.fmt.bufPrint(&buf, "{s}{d}", .{ if (i < count) "in" else "out", i });
+            var at: usize = std.math.maxInt(usize);
+            var at_scalar: usize = std.math.maxInt(usize);
+            const found = p.seek(s, keyOf(s), &at);
+            try std.testing.expectEqual(p.seekScalar(s, keyOf(s), &at_scalar), found);
+            try std.testing.expectEqual(at_scalar, at);
+            try std.testing.expectEqual(i < count, found != null);
+        }
+    }
 }
 
 test "internMany hands out the ids of one intern per name" {
