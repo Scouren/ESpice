@@ -1,6 +1,7 @@
 //! A circuit's device parameters by ordinal (`collectParams` numbering):
 //! the collected ref table, writes that re-derive only the batches they
-//! reach, Model rows unshared on demand, and reads that unshare nothing.
+//! reach, Model rows unshared on demand, reads that unshare nothing, and
+//! the AC values a frequency-domain linearization swaps in.
 //! `Circuit` exposes each function here as a method.
 //! In: a circuit and parameter ordinals. Out: refs, values, writes.
 //! Cites no outside source.
@@ -12,12 +13,14 @@
 //! - `pub fn isolatedParams(self: *Circuit, gpa: Allocator, ords: []const u32) ![]ParamRef`
 //! - `pub fn paramAt(self: *Circuit, ord: u32) !ParamValue`
 //! - `pub fn typeName(self: *const Circuit, t: DeviceType) []const u8`
+//! - `pub fn linearizeAc(self: *Circuit, x_op: []const f64) !void`
 
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const abi = @import("device").abi;
 const Circuit = @import("Circuit.zig").Circuit;
+const AcParam = @import("Circuit.zig").AcParam;
 const ParamRef = abi.ParamRef;
 
 /// One parameter's value and its device type.
@@ -156,7 +159,48 @@ pub fn typeName(self: *const Circuit, t: abi.DeviceType) []const u8 {
     return "";
 }
 
+/// `linearize` for a frequency-domain analysis (ngspice CKTacLoad rather
+/// than CKTload): swaps in each `AcParam` value, stamps, and restores the
+/// DC values. Leaves the memo invalid, because the planes then hold the
+/// AC linearization that a later DC eval must not reuse. Fails with
+/// `error.TopologyChanged` when an AC value re-wires a device, or as a
+/// batch's `param_layout` hook does before any value is swapped; the DC
+/// values are back in place either way.
+pub fn linearizeAc(self: *Circuit, x_op: []const f64) !void {
+    if (self.ac_params.len == 0) return self.linearize(x_op);
+    // Every address first: a hook that fails leaves no value swapped.
+    for (self.ac_params) |*p| p.slot = try acSlot(self, p.at);
+    for (self.ac_params) |*p| {
+        p.saved = p.slot.*;
+        p.slot.* = p.ac_value;
+    }
+    defer {
+        for (self.ac_params) |*p| p.slot.* = p.saved;
+        // The DC values were installed by this circuit, so they cannot re-wire it.
+        self.recompute() catch {};
+        self.lin.valid = false;
+    }
+    try self.recompute();
+    self.lin.valid = false;
+    self.eval(x_op, 0);
+}
+
 // ---- private ----
+
+/// Returns the address of an AC parameter's DC value as the rows stand
+/// now. Fails as the batch's `param_layout` hook does.
+fn acSlot(self: *const Circuit, at: AcParam.At) !*f64 {
+    switch (at) {
+        .ref => |r| return r.ptr,
+        .layout => |l| {
+            assert(l.batch < self.batches.len);
+            const b = self.batches[l.batch];
+            const layout = try b.hooks.param_layout.?(b.ctx).unwrap();
+            assert(l.ord < layout.count * layout.fields.len);
+            return layout.ptr(l.ord);
+        },
+    }
+}
 
 /// The batch whose ordinals hold `ord`: the last start at or below it.
 fn batchOf(starts: []const u32, ord: u32) usize {

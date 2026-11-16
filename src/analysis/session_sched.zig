@@ -112,13 +112,19 @@ pub fn makeExecutor(self: *Session, i: usize) !void {
 /// left to run alone.
 /// ponytail: looks `lane_window` rows into `urgent` and the queue, not
 /// all of them; a sweep's rows are adjacent in row order.
-pub fn gather(self: *Session, i: usize) void {
+/// `workers` is how many quanta the caller's pool runs at once. An
+/// AC-family batch on the CPU has no kernel across its lanes: its members
+/// run one after another on the leader's worker (`runFreqLanes`), so it
+/// forms only when there is one worker, where nothing is lost.
+pub fn gather(self: *Session, i: usize, workers: u16) void {
+    assert(workers >= 1);
     const lane_width = execution.lane_width;
     const config = self.config;
     if (config.gpu_lanes and self.gpuLaned(i)) return self.gatherWide(i);
     if (!execution.lanesOn(config) or config.backend != .cpu or config.device_threads != 1 or config.timing_in_depth) return;
     const ji = self.jobAt(i);
     if (!batchable(ji) or self.rows.items(.executor)[i] != null) return;
+    if (workers > 1 and execution.freqLaneKind(ji)) return;
     var peers: [lane_width - 1]usize = undefined;
     var n: usize = 0;
     // A finished batch's dependents wait in `urgent`, newest last.
@@ -137,13 +143,18 @@ pub fn gather(self: *Session, i: usize) void {
 
 /// Row `j` may join leader `i` (whose query is `ji`) in a lane batch: a
 /// ready, never-started row other than `i` on its template, with a
-/// prerequisite exactly when `i` has one, and `sameLaneJob` options.
+/// prerequisite exactly when `i` has one, `sameLaneJob` options and, for an
+/// operating point, the same start (`executor.opStartOf`).
 pub fn peerOf(self: *const Session, i: usize, ji: requests.Query, j: usize) bool {
     const rows = self.rows.slice();
+    const jj = self.jobAt(j);
     return j != i and self.ready(j) and !rows.items(.running)[j] and rows.items(.executor)[j] == null and
         rows.items(.template)[j] == rows.items(.template)[i] and
         (rows.items(.dependency)[j] == none) == (rows.items(.dependency)[i] == none) and
-        sameLaneJob(ji, self.jobAt(j));
+        sameLaneJob(ji, jj) and
+        // One batch, one start: `op_lanes.solveLanes` takes one `Options`
+        // for every lane.
+        (ji != .op or execution.opStartOf(self.deck, ji) == execution.opStartOf(self.deck, jj));
 }
 
 /// Makes row `i` the leader of `peers` (rows): builds every executor
@@ -245,7 +256,8 @@ pub fn shareWithHost(self: *Session, peers: *std.ArrayList(usize)) void {
 }
 
 /// Settles the peers of batch leader `i`, which has stopped: each takes
-/// the outcome its lane left, or the leader's cancel.
+/// the outcome its lane left, or the leader's cancel, or, for a lane the
+/// batch never reached, the leader's failure.
 pub fn settlePeers(self: *Session, i: usize) void {
     const leader = self.rows.items(.executor)[i].?;
     const cancelled = self.rows.items(.status)[i] == .cancelled;
@@ -254,13 +266,19 @@ pub fn settlePeers(self: *Session, i: usize) void {
         assert(self.rows.items(.running)[j]);
         self.rows.items(.running)[j] = false;
         const first = self.rows.items(.status)[j] == .pending;
+        // A lane its batch never reached still holds the outcome every
+        // lane starts with (`error.QueryCancelled`, executor_lanes.zig), or
+        // none. Nobody cancelled it unless its leader was cancelled, so it
+        // ends as its leader did.
+        const own: ?Failure = if (p.peer_failure) |e| (if (e == error.QueryCancelled) null else e) else null;
+        const failure: ?Failure = own orelse self.rows.items(.failure)[i];
         if (p.published != null) {
             self.rows.items(.status)[j] = .complete;
-        } else if (cancelled or p.peer_failure == null) {
+        } else if (cancelled or failure == null) {
             self.rows.items(.status)[j] = .cancelled;
         } else {
             self.rows.items(.status)[j] = .failed;
-            self.rows.items(.failure)[j] = p.peer_failure;
+            self.rows.items(.failure)[j] = failure;
         }
         if (first) self.readerDone(j);
         self.releaseIfRead(j);

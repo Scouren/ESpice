@@ -20,6 +20,7 @@
 //!   `executeGpuBatch`, `runGpuWave`, `runGpuOps`, `executeGpuFreqBatch`,
 //!   `precompute`, `frequencyPlan`, `gpuMembers`)
 //! - `pub const LanePlan`, `lanePlan`, `borrow_min_weight`, `borrow_min_nnz`
+//! - `pub const OpStart = enum(u8)`, `pub fn opStartOf(deck: *const Deck, job: requests.Query) OpStart`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -78,6 +79,16 @@ pub const batchWidth = exec_config.batchWidth;
 pub const freqLaneKind = exec_config.freqLaneKind;
 /// The sweeps with a GPU (point, frequency) provider.
 pub const gpuFreqLaneKind = exec_config.gpuFreqLaneKind;
+
+/// Where an operating point's Newton starts (`opStartOf`).
+pub const OpStart = enum(u8) {
+    /// From `Deck.op_guess`.
+    guess,
+    /// From `Deck.warm_op`, at tolerances a thousand times tighter.
+    warm,
+    /// From zero, then the cold ladder.
+    cold,
+};
 
 /// One query: its own Circuit instance, work and result arenas, and worker.
 /// Heap-pinned because the worker and the progress callback hold its address.
@@ -179,15 +190,6 @@ pub const Executor = struct {
         return self;
     }
 
-    /// Whether this query runs at another temperature than the nominal
-    /// point, whose operating point then sits too far away for a warm start
-    /// to land where the cold ladder does (variants/step_temp_source.sp).
-    fn movesTemp(self: *const Executor) bool {
-        if (queryTemp(self.job) != null) return true;
-        const v = queryVariant(self.job) orelse return false;
-        return self.deck.variants.tempAt(v) != null;
-    }
-
     /// The circuit copy, variant and AC overrides `create` deferred, built
     /// on the worker thread before the analysis runs.
     pub fn materialize(self: *Executor) !void {
@@ -245,21 +247,60 @@ pub const Executor = struct {
         }
     }
 
+    /// Resolves each `Deck.ac_overrides` row to the Model parameter it
+    /// replaces and gives that instance a Model row of its own
+    /// (`Hooks.isolate_rows`), so the AC value reaches it alone while every
+    /// other instance keeps sharing its row. A batch without the row hooks
+    /// is collected, which unshares that batch only.
+    /// `error.InvalidAcOverride` when a row names no Model parameter of an
+    /// instance of its type.
     fn bindAcOverrides(self: *Executor) !void {
-        if (self.deck.ac_overrides.len == 0) return;
-        const params = try self.circuit.collectParams();
-        const mapped = try self.work.allocator().alloc(types.AcParam, self.deck.ac_overrides.len);
-        for (self.deck.ac_overrides, mapped) |override, *target| {
-            for (params) |param| {
-                if (param.index == override.index and !param.is_instance and
-                    param.type == override.type and
-                    std.mem.eql(u8, param.param_name, override.param_name))
-                {
-                    target.* = .{ .ptr = param, .ac_value = override.value };
-                    break;
-                }
-            } else return error.InvalidAcOverride;
+        const overrides = self.deck.ac_overrides;
+        if (overrides.len == 0) return;
+        const a = self.work.allocator();
+        const mapped = try a.alloc(types.AcParam, overrides.len);
+        var bound: usize = 0;
+        var ids: std.ArrayList(u32) = .empty;
+        var refs: std.ArrayList(types.ParamRef) = .empty;
+        for (self.circuit.batches, self.circuit.batch_types, 0..) |b, t, k| {
+            ids.clearRetainingCapacity();
+            for (overrides) |o| if (o.type == t) try ids.append(a, o.index);
+            if (ids.items.len == 0) continue;
+            const layout_fn = b.hooks.param_layout;
+            const isolate = b.hooks.isolate_rows;
+            if (layout_fn == null or isolate == null) {
+                refs.clearRetainingCapacity();
+                try b.hooks.collect_params(b.ctx, a, &refs).unwrap();
+                for (overrides, mapped) |o, *target| if (o.type == t) {
+                    target.* = for (refs.items) |r| {
+                        if (r.index == o.index and !r.is_instance and std.mem.eql(u8, r.param_name, o.param_name)) break .{ .at = .{ .ref = r }, .ac_value = o.value };
+                    } else return error.InvalidAcOverride;
+                    bound += 1;
+                };
+                continue;
+            }
+            // `isolate_rows` takes the instances ascending and distinct.
+            std.mem.sort(u32, ids.items, {}, std.sort.asc(u32));
+            var unique: usize = 0;
+            for (ids.items) |id| if (unique == 0 or ids.items[unique - 1] != id) {
+                ids.items[unique] = id;
+                unique += 1;
+            };
+            if (ids.items[unique - 1] >= (try layout_fn.?(b.ctx).unwrap()).count) return error.InvalidAcOverride;
+            try isolate.?(b.ctx, ids.items[0..unique]).unwrap();
+            // Read after the rows moved; the fields are the type's.
+            const l = try layout_fn.?(b.ctx).unwrap();
+            for (overrides, mapped) |o, *target| if (o.type == t) {
+                const field: u32 = for (l.fields, 0..) |f, fi| {
+                    if (!f.is_instance and std.mem.eql(u8, f.name, o.param_name)) break @intCast(fi);
+                } else return error.InvalidAcOverride;
+                target.* = .{ .at = .{ .layout = .{ .batch = @intCast(k), .ord = field * l.count + o.index } }, .ac_value = o.value };
+                bound += 1;
+            };
         }
+        if (bound != overrides.len) return error.InvalidAcOverride;
+        assert(mapped.len == overrides.len);
+        assert(bound == mapped.len);
         self.circuit.ac_params = mapped;
     }
 
@@ -470,22 +511,27 @@ pub const Executor = struct {
         self.x = try self.work.allocator().alloc(f64, self.circuit.n);
         @memset(self.x.?, 0);
         var options = self.job.op;
-        if (self.deck.op_guess.len != 0) {
-            assert(self.deck.op_guess.len == self.circuit.n);
-            @memcpy(self.x.?, self.deck.op_guess);
-            options.warm_start = true;
-        } else if ((options.warm_start or options.tol.warm_op) and self.deck.warm_op.len != 0 and !self.movesTemp()) {
-            assert(self.deck.warm_op.len == self.circuit.n);
-            @memcpy(self.x.?, self.deck.warm_op);
-            options.warm_start = true;
-            // From another point's solution Newton stops within reltol of
-            // this one's, on the far side from where the cold ladder stops:
-            // converge a thousand times tighter (one or two more quadratic
-            // iterations) so the answer is the point's own, not the path's.
-            options.tol.reltol *= 1e-3;
-            options.tol.vntol *= 1e-3;
-            options.tol.abstol *= 1e-3;
-        } else options.warm_start = false;
+        switch (opStartOf(self.deck, self.job)) {
+            .guess => {
+                assert(self.deck.op_guess.len == self.circuit.n);
+                @memcpy(self.x.?, self.deck.op_guess);
+                options.warm_start = true;
+            },
+            .warm => {
+                assert(self.deck.warm_op.len == self.circuit.n);
+                @memcpy(self.x.?, self.deck.warm_op);
+                options.warm_start = true;
+                // From another point's solution Newton stops within reltol
+                // of this one's, on the far side from where the cold ladder
+                // stops: converge a thousand times tighter (one or two more
+                // quadratic iterations) so the answer is the point's own,
+                // not the path's.
+                options.tol.reltol *= 1e-3;
+                options.tol.vntol *= 1e-3;
+                options.tol.abstol *= 1e-3;
+            },
+            .cold => options.warm_start = false,
+        }
         return options;
     }
 
@@ -646,6 +692,25 @@ pub fn lanePlan(weight: u64, nnz: u32) LanePlan {
     const eval = weight >= borrow_min_weight;
     const want: u32 = if (eval or nnz >= borrow_min_nnz) ThreadPool.per_query else 1;
     return .{ .want = want, .eval = eval };
+}
+
+/// The start `Executor.opStart` gives `.op` query `job` on `deck`: the
+/// deck's guess when it has one; else the template's warm point when the
+/// query asks for a warm start, the deck holds one, and the query runs at
+/// the nominal temperature (at another one, its own or its variant's, the
+/// operating point sits too far away for a warm start to land where the
+/// cold ladder does: variants/step_temp_source.sp); else cold. A lane batch
+/// solves every lane from one start (`op_lanes.solveLanes` takes one
+/// `Options`), so `Session.peerOf` groups only rows whose starts agree.
+/// Asserts that `job` is an `.op`.
+pub fn opStartOf(deck: *const Deck, job: requests.Query) OpStart {
+    assert(job == .op);
+    if (deck.op_guess.len != 0) return .guess;
+    const options = job.op;
+    const moves_temp = queryTemp(job) != null or (if (queryVariant(job)) |v| deck.variants.tempAt(v) != null else false);
+    const warm = (options.warm_start or options.tol.warm_op) and deck.warm_op.len != 0 and !moves_temp;
+    assert(!warm or deck.warm_op.len != 0);
+    return if (warm) .warm else .cold;
 }
 
 // ---- private ----

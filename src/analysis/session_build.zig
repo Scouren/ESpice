@@ -254,15 +254,22 @@ pub fn final(self: *const Session, i: usize) bool {
 
 /// Ends pending query `id`, and its pending prerequisite, with `err`
 /// before anything runs: a point `Problem.append_points` could not set.
-/// The prerequisite must be the query's own (no other row reads it).
+/// The prerequisite must be the query's own (no other row reads it). Each
+/// refused row stops counting as a reader of its source (`readerDone`).
 pub fn refuse(self: *Session, id: QueryId, err: PointError) !void {
     const i = try self.index(id);
     const dep = self.rows.items(.dependency)[i];
     for ([_]QueryId{ id, dep }) |row| if (row != none) {
         const r = @backingInt(row);
         assert(self.rows.items(.executor)[r] == null);
+        const pending = self.rows.items(.status)[r] == .pending;
         self.rows.items(.status)[r] = .failed;
         self.rows.items(.failure)[r] = err;
+        // A refused row never stops a first quantum, so it stops reading
+        // its source here. A split `.mc` or `.temp` row was never counted
+        // as a reader (`addRow`).
+        const counted = self.rows.items(.dependency)[r] == none or self.rows.items(.lanes)[r] == 0 or self.kindAt(r) == .dc;
+        if (pending and counted) self.readerDone(r);
     };
 }
 

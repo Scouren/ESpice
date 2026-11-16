@@ -15,7 +15,7 @@
 //! - `pub const Knobs = knobs.Knobs`
 //! - `pub const kcl_cert = @import("certify.zig")`
 //! - `pub const GROUND: u32`
-//! - `pub const AcParam = struct { ptr, ac_value, saved }`
+//! - `pub const AcParam = struct { at, ac_value, saved, slot }` (`At`)
 //! - `pub const EvalHook = struct` (`assemble`, `vals`, `diagAt`)
 //! - `pub const Display = struct { names, staged, out }`
 //! - `pub const Circuit = struct` (fields, the plane methods below, and the
@@ -80,10 +80,22 @@ pub const GROUND: u32 = 0;
 /// (resdefs.h:48-49, stamped by resload.c:60-62): it moves .ac/.sp/.noise/.pz
 /// and leaves .op/.dc/.tran alone.
 pub const AcParam = struct {
-    ptr: abi.ParamRef,
+    /// Where the DC value lives.
+    at: At,
     ac_value: f64,
     /// The DC value, saved across one AC linearization.
     saved: f64 = 0,
+    /// The DC value's address during one `linearizeAc`; stale outside it.
+    slot: *f64 = undefined,
+
+    /// A parameter's home: its ordinal in batch `batch`'s
+    /// `Hooks.param_layout`, resolved again at every `linearizeAc` because
+    /// Model rows may move in between, or a ref into a batch without that
+    /// hook, whose rows never move once collected.
+    pub const At = union(enum) {
+        layout: struct { batch: u32, ord: u32 },
+        ref: abi.ParamRef,
+    };
 };
 
 /// Newton hook for a plain DC solve: assemble is one eval, the matrix is G.
@@ -322,6 +334,7 @@ pub const Circuit = struct {
     pub const isolatedParams = circuit_params.isolatedParams;
     pub const paramAt = circuit_params.paramAt;
     pub const typeName = circuit_params.typeName;
+    pub const linearizeAc = circuit_params.linearizeAc;
 
     /// Sizes the certificate's scratch (`certify.reserve`). Only `newton`
     /// calls it, on entry, and only under `-Dcertify`.
@@ -556,29 +569,6 @@ pub const Circuit = struct {
         if (self.lin.valid and self.lin.x_ptr == x_op.ptr and self.lin.len == x_op.len) return;
         self.eval(x_op, 0);
         self.lin = .{ .x_ptr = x_op.ptr, .len = @intCast(x_op.len), .valid = true };
-    }
-
-    /// `linearize` for a frequency-domain analysis (ngspice CKTacLoad rather
-    /// than CKTload): swaps in each `AcParam` value, stamps, and restores the
-    /// DC values. Leaves the memo invalid, because the planes then hold the
-    /// AC linearization that a later DC eval must not reuse. Fails with
-    /// `error.TopologyChanged` when an AC value re-wires a device; the DC
-    /// values are back in place either way.
-    pub fn linearizeAc(self: *Circuit, x_op: []const f64) !void {
-        if (self.ac_params.len == 0) return self.linearize(x_op);
-        for (self.ac_params) |*p| {
-            p.saved = p.ptr.get();
-            p.ptr.set(p.ac_value);
-        }
-        defer {
-            for (self.ac_params) |*p| p.ptr.set(p.saved);
-            // The DC values were installed by this circuit, so they cannot re-wire it.
-            self.recompute() catch {};
-            self.lin.valid = false;
-        }
-        try self.recompute();
-        self.lin.valid = false;
-        self.eval(x_op, 0);
     }
 
     /// Writes the frequency-dependent term of every `ac_dyn_slots` entry e at
