@@ -8,7 +8,7 @@
 //!
 //! Contents:
 //! - `pub const Error = Writer.Error || error{ NoSuchVector, OutOfInterval }`
-//! - `pub fn evaluate(out: *Writer, m: core.Measure, w: Wave) Error!f64`
+//! - `pub fn evaluate(out: ?*Writer, m: core.Measure, w: Wave) Error!f64`
 //! - `pub fn evaluateAll(measures: []const core.Measure, analysis: Kind, result: core.Result, out: []f64) void`
 //! - `pub fn evaluateOutcomes(measures: []const core.Measure, analysis: Kind, result: core.Result, out: []f64, missing: ?[]bool) void`
 //! - `pub fn sample(c: Clause, result: core.Result, at: []const f64, out: []f64) error{NoSuchVector}!void`
@@ -28,7 +28,7 @@ const columns = @import("column.zig");
 const checks = @import("checks.zig");
 const Wave = @import("Wave.zig");
 const sci = @import("sci.zig").sci;
-const quiet = @import("sci.zig").quiet;
+const Extra = @import("json.zig").Extra;
 const Clause = core.MeasureClause;
 const Kind = core.query.Kind;
 
@@ -59,10 +59,10 @@ const Results = struct {
 /// v(a) = t and v(b) = 4 - t on t = 0..4, sampled every 1 (test fixture).
 const ramp: core.Result = .{ .plotname = "t", .varnames = &.{ "time", "v(a)", "v(b)" }, .is_complex = false, .npoints = 5, .data = &.{ 0, 0, 4, 1, 1, 3, 2, 2, 2, 3, 3, 1, 4, 4, 0 } };
 
-/// Writes card `m`'s listing line to `out` and returns its value, the one
-/// a PARAM card reads. A failed card writes nothing but a check's
-/// violation lines.
-pub fn evaluate(out: *Writer, m: core.Measure, w: Wave) Error!f64 {
+/// Returns card `m`'s value, the one a PARAM card reads, and writes its
+/// listing line to `out` when there is one; without one nothing is
+/// formatted. A failed card writes nothing but a check's violation lines.
+pub fn evaluate(out: ?*Writer, m: core.Measure, w: Wave) Error!f64 {
     if (m.cont) return evaluateCont(out, m, w);
     const a = try resolve(m.first, w.values);
     var b = try resolve(m.second, w.values);
@@ -71,100 +71,75 @@ pub fn evaluate(out: *Writer, m: core.Measure, w: Wave) Error!f64 {
             const trig = try defined(if (a.at == core.measure_no_at) try w.when(a) else a.at);
             if (b.td_trig) b.td = trig;
             const targ = try defined(if (b.at == core.measure_no_at) try w.when(b) else b.at);
-            try out.print("{s:<20}=  {f} targ=  {f} trig=  {f}\n", .{ m.name, sci(targ - trig, 6), sci(targ, 6), sci(trig, 6) });
-            try w.record(m.name, targ - trig, .{});
-            return targ - trig;
+            return line(out, w, m.name, targ - trig, .{}, "  {f} targ=  {f} trig=  {f}", .{ sci(targ - trig, 6), sci(targ, 6), sci(trig, 6) });
         },
         .find, .deriv => {
             // A bare FIND: the value of a one-row plot.
-            if (a.at == core.measure_no_at and b.vec.len == 0) {
+            const v = if (a.at == core.measure_no_at and b.vec.len == 0) blk: {
                 if (w.len() != 1) return error.OutOfInterval;
-                const v = try defined((try w.waveform(a.vec, a.ops, a.vectype)).get(0));
-                try out.print("{s:<20}=  {f}\n", .{ m.name, sci(v, 6) });
-                try w.record(m.name, v, .{});
-                return v;
-            }
-            const at = if (a.at == core.measure_no_at) try defined(try w.when(b)) else a.at;
-            const v = try defined(if (m.func == .find) try w.valueAt(a, at) else try w.slopeAt(a, at));
-            try out.print("{s:<20}=  {f}\n", .{ m.name, sci(v, 6) });
-            try w.record(m.name, v, .{});
-            return v;
+                break :blk try defined((try w.waveform(a.vec, a.ops, a.vectype)).get(0));
+            } else blk: {
+                const at = if (a.at == core.measure_no_at) try defined(try w.when(b)) else a.at;
+                break :blk try defined(if (m.func == .find) try w.valueAt(a, at) else try w.slopeAt(a, at));
+            };
+            return line(out, w, m.name, v, .{}, "  {f}", .{sci(v, 6)});
         },
         .when => {
             const v = try defined(try w.when(a));
-            try out.print("{s:<20}=   {f}\n", .{ m.name, sci(v, 5) });
-            try w.record(m.name, v, .{});
-            return v;
+            return line(out, w, m.name, v, .{}, "   {f}", .{sci(v, 5)});
         },
         .rms, .integ => {
             const r = try w.rmsInteg(a, m.func == .rms);
-            try out.print("{s:<20}=   {f} from=  {f} to=  {f}\n", .{ m.name, sci(try defined(r.value), 5), sci(r.from, 5), sci(r.to, 5) });
-            try w.record(m.name, r.value, .{ .from = r.from, .to = r.to });
-            return r.value;
+            const v = try defined(r.value);
+            return line(out, w, m.name, v, .{ .from = r.from, .to = r.to }, "   {f} from=  {f} to=  {f}", .{ sci(v, 5), sci(r.from, 5), sci(r.to, 5) });
         },
         .jitter => {
             const j = try w.jitter(a);
             // Fewer than three events recover no period.
             if (j.edges < 3) return error.OutOfInterval;
-            try out.print("{s:<20}=  {f} pp=  {f} period=  {f} edges=  {d}\n", .{ m.name, sci(j.rms, 6), sci(j.pp, 6), sci(j.period, 6), j.edges });
-            try w.record(m.name, j.rms, .{});
-            return j.rms;
+            return line(out, w, m.name, j.rms, .{}, "  {f} pp=  {f} period=  {f} edges=  {d}", .{ sci(j.rms, 6), sci(j.pp, 6), sci(j.period, 6), j.edges });
         },
         .em_avg => {
             const r = try w.emAvg(a);
-            try out.print("{s:<20}=  {f} from=  {f} to=  {f}\n", .{ m.name, sci(try defined(r.value), 6), sci(r.from, 6), sci(r.to, 6) });
-            try w.record(m.name, r.value, .{ .from = r.from, .to = r.to });
-            return r.value;
+            const v = try defined(r.value);
+            return line(out, w, m.name, v, .{ .from = r.from, .to = r.to }, "  {f} from=  {f} to=  {f}", .{ sci(v, 6), sci(r.from, 6), sci(r.to, 6) });
         },
         .avg => {
             const r = try w.extremum(a, .avg);
+            const v = try defined(r.value);
             const from = if (a.at == core.measure_no_at) a.from else a.at;
-            try out.print("{s:<20}=  {f} from=  {f} to=  {f}\n", .{ m.name, sci(try defined(r.value), 6), sci(from, 6), sci(r.at, 6) });
-            try w.record(m.name, r.value, .{ .from = from, .to = r.at });
-            return r.value;
+            return line(out, w, m.name, v, .{ .from = from, .to = r.at }, "  {f} from=  {f} to=  {f}", .{ sci(v, 6), sci(from, 6), sci(r.at, 6) });
         },
         .min, .max => {
             const r = try w.extremum(a, if (m.func == .min) .min else .max);
-            try out.print("{s:<20}=  {f} at=  {f}\n", .{ m.name, sci(try defined(r.value), 6), sci(r.at, 6) });
-            try w.record(m.name, r.value, .{ .at = r.at });
-            return r.value;
+            const v = try defined(r.value);
+            return line(out, w, m.name, v, .{ .at = r.at }, "  {f} at=  {f}", .{ sci(v, 6), sci(r.at, 6) });
         },
         .min_at, .max_at => {
             const r = try w.extremum(a, if (m.func == .min_at) .min else .max);
-            try out.print("{s:<20}=  {f} with=  {f}\n", .{ m.name, sci(try defined(r.at), 6), sci(r.value, 6) });
-            try w.record(m.name, r.at, .{});
-            return r.at;
+            const at = try defined(r.at);
+            return line(out, w, m.name, at, .{}, "  {f} with=  {f}", .{ sci(at, 6), sci(r.value, 6) });
         },
         .pp => {
             const lo = try defined((try w.extremum(a, .min)).value);
             const hi = try defined((try w.extremum(a, .max)).value);
-            try out.print("{s:<20}=  {f} from=  {f} to=  {f}\n", .{ m.name, sci(hi - lo, 6), sci(a.from, 6), sci(a.to, 6) });
-            try w.record(m.name, hi - lo, .{ .from = a.from, .to = a.to });
-            return hi - lo;
+            return line(out, w, m.name, hi - lo, .{ .from = a.from, .to = a.to }, "  {f} from=  {f} to=  {f}", .{ sci(hi - lo, 6), sci(a.from, 6), sci(a.to, 6) });
         },
         .param => {
             const v = try defined(paramValue(m.expr, w.values, w.result.soa_count));
-            try out.print("{s:<20}=  {f}\n", .{ m.name, sci(v, 5) });
-            try w.record(m.name, v, .{});
-            return v;
+            return line(out, w, m.name, v, .{}, "  {f}", .{sci(v, 5)});
         },
         .err, .err1, .err2, .err3 => {
             const v = try defined(try w.relError(a, m.func));
-            try out.print("{s:<20}=  {f}\n", .{ m.name, sci(v, 6) });
-            try w.record(m.name, v, .{});
-            return v;
+            return line(out, w, m.name, v, .{}, "  {f}", .{sci(v, 6)});
         },
         .thd, .snr, .sndr, .enob, .sfdr => {
             const v = try defined(try w.fftFigure(a, m.func));
-            try out.print("{s:<20}=  {f}\n", .{ m.name, sci(v, 6) });
-            try w.record(m.name, v, .{});
-            return v;
+            return line(out, w, m.name, v, .{}, "  {f}", .{sci(v, 6)});
         },
         .check_slew, .check_forbid, .check_require, .check_level, .dout => {
             const n = try checks.violations(w, out, m.name, a, b, m.func, m.check);
-            try out.print("{s:<20}=  {d}\n", .{ m.name, n });
-            try w.record(m.name, @floatFromInt(n), .{});
-            return @floatFromInt(n);
+            return line(out, w, m.name, @floatFromInt(n), .{}, "  {d}", .{n});
         },
     }
 }
@@ -187,12 +162,10 @@ pub fn evaluateOutcomes(measures: []const core.Measure, analysis: Kind, result: 
     if (missing) |ms| assert(ms.len == measures.len);
     @memset(out, nan);
     if (missing) |ms| @memset(ms, false);
-    var discard_buf: [64]u8 = undefined;
-    var discard = quiet(&discard_buf);
     var done: Wave.Done = undefined;
     for (measures, out, 0..) |m, *v, i| {
         if (!targets(m, analysis, result)) continue;
-        v.* = evaluate(&discard.writer, m, cardWave(result, analysis, out, i, &done)) catch |e| blk: {
+        v.* = evaluate(null, m, cardWave(result, analysis, out, i, &done)) catch |e| blk: {
             if (e == error.NoSuchVector) if (missing) |ms| {
                 ms[i] = true;
             };
@@ -280,13 +253,22 @@ pub fn paramValue(ops: []const core.MeasureOp, values: []const f64, soa: f64) f6
 
 // ---- private ----
 
+/// One card's listing line: `name`, padded, `=`, then `fmt` over `args`,
+/// written to `out` when there is one and recorded as a JSON result when
+/// `w.json` is set. Returns `value`.
+fn line(out: ?*Writer, w: Wave, name: []const u8, value: f64, extra: Extra, comptime fmt: []const u8, args: anytype) Error!f64 {
+    if (out) |o| try o.print("{s:<20}=" ++ fmt ++ "\n", .{name} ++ args);
+    try w.record(name, value, extra);
+    return value;
+}
+
 fn defined(x: f64) error{OutOfInterval}!f64 {
     return if (std.math.isNan(x)) error.OutOfInterval else x;
 }
 
 /// A `_CONT` card: the event it names and every later one, printed as
 /// `name[k]`. Returns the first; `OutOfInterval` when there is none.
-fn evaluateCont(out: *Writer, card: core.Measure, w: Wave) Error!f64 {
+fn evaluateCont(out: ?*Writer, card: core.Measure, w: Wave) Error!f64 {
     assert(card.cont);
     var m = card;
     m.first = try resolve(card.first, w.values);
@@ -431,4 +413,23 @@ test "a par() waveform reads time as the scale, and compares sample by sample" {
     var values: [cards.len]f64 = undefined;
     evaluateAll(&cards, .tran, ramp, &values);
     try std.testing.expectEqualSlices(f64, &.{ 4, 1, 0 }, &values);
+}
+
+test "a card's value is the same with and without a writer, and without one nothing is written" {
+    // Oracle: metamorphic. Writing the listing line must not change the
+    // value a PARAM card reads; every function is measured both ways over
+    // the ramp, and where one fails both fail alike.
+    const funcs = comptime std.enums.values(core.MeasureFunc);
+    for (funcs) |f| {
+        const m: core.Measure = .{ .analysis = .tran, .name = "m", .func = f, .first = .{ .vec = "v(a)", .vec2 = "v(b)", .val = 2.5, .at = 2.5, .to = 3 }, .second = .{ .vec = "v(b)", .val = 1.5 }, .expr = &.{.{ .num = 7 }} };
+        const w: Wave = .{ .result = ramp, .analysis = .tran };
+        var buf: [256]u8 = undefined;
+        var out: Writer = .fixed(&buf);
+        const written = evaluate(&out, m, w);
+        const silent = evaluate(null, m, w);
+        if (written) |v| {
+            try std.testing.expectEqual(@as(u64, @bitCast(v)), @as(u64, @bitCast(try silent)));
+            try std.testing.expect(out.buffered().len != 0);
+        } else |e| try std.testing.expectError(e, silent);
+    }
 }

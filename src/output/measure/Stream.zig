@@ -43,7 +43,6 @@ const columns = @import("column.zig");
 const card = @import("card.zig");
 const rule = @import("rule.zig");
 const device = @import("device_scans.zig");
-const sci = @import("sci.zig");
 const Wave = @import("Wave.zig");
 const Scan = @import("Scan.zig");
 const Clause = core.MeasureClause;
@@ -414,10 +413,8 @@ fn value(s: Stream, m: core.Measure, c: *Card) f64 {
     var found: [2]core.Measured.Found = @splat(.{ .v = @splat(nan) });
     for (c.scans[0..c.n], found[0..c.n]) |*sc, *f| f.* = sc.found();
     var done: Wave.Done = .{ .found = &found };
-    var discard_buf: [64]u8 = undefined;
-    var discard = sci.quiet(&discard_buf);
     const empty: core.Result = .{ .plotname = "", .varnames = &.{}, .is_complex = false, .npoints = 0, .data = &.{} };
-    return card.evaluate(&discard.writer, m, .{ .result = empty, .analysis = .tran, .values = s.values, .done = &done }) catch nan;
+    return card.evaluate(null, m, .{ .result = empty, .analysis = .tran, .values = s.values, .done = &done }) catch nan;
 }
 
 /// Feeds `cards` a recording a row at a time through a `Stream`, keeping

@@ -1,6 +1,6 @@
 //! Violation counting for the HSPICE check forms: a waveform, its reference
-//! edges and a `core.Check` in, one listing line per violation and their
-//! count out. Transitions are read between the logic thresholds: a rise
+//! edges and a `core.Check` in, their count out and, given a writer, one
+//! listing line per violation. Transitions are read between the logic thresholds: a rise
 //! leaves `lo` and reaches `hi` without falling back, and happens at the
 //! midpoint of those two crossings.
 //! Cites: HSPICE [CR .CHECK SLEW, SETUP/HOLD/EDGE, IRDROP/LEVEL; .DOUT;
@@ -8,7 +8,7 @@
 //!
 //! Contents:
 //! - `pub const Error = Writer.Error || Wave.Error`
-//! - `pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Clause, func: core.MeasureFunc, k: core.Check) Error!u32`
+//! - `pub fn violations(w: Wave, out: ?*Writer, name: []const u8, c: Clause, ref: Clause, func: core.MeasureFunc, k: core.Check) Error!u32`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -87,12 +87,12 @@ const Edges = struct {
     }
 };
 
-/// Writes one line per violation of check `k` on `c`'s waveform (`ref`'s
-/// is the reference edge) to `out` and returns their count. Asserts that
-/// `func` is a check function or DOUT.
+/// Returns the count of violations of check `k` on `c`'s waveform (`ref`'s
+/// is the reference edge) and writes one line per violation to `out` when
+/// there is one. Asserts that `func` is a check function or DOUT.
 // ponytail: SETUP/HOLD/EDGE rescan the node per reference edge,
 // O(edges x samples); merge the two edge streams if decks get long.
-pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Clause, func: core.MeasureFunc, k: core.Check) Error!u32 {
+pub fn violations(w: Wave, out: ?*Writer, name: []const u8, c: Clause, ref: Clause, func: core.MeasureFunc, k: core.Check) Error!u32 {
     const x = w.scale();
     const y = try w.waveform(c.vec, c.ops, c.vectype);
     const node: Edges = .{ .x = x, .y = y, .n = w.len(), .lo = k.lo, .hi = k.hi };
@@ -104,7 +104,7 @@ pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Claus
                 const d = e.end - e.start;
                 if (d >= k.min and d <= k.max) continue;
                 n += 1;
-                try out.print("  {s} violation: {s} at {f} took {f}\n", .{ name, if (e.rise) "rise" else "fall", sci(e.at(), 6), sci(d, 6) });
+                if (out) |o| try o.print("  {s} violation: {s} at {f} took {f}\n", .{ name, if (e.rise) "rise" else "fall", sci(e.at(), 6), sci(d, 6) });
             };
         },
         .check_forbid, .check_require => {
@@ -114,11 +114,11 @@ pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Claus
                 var it = node;
                 while (it.next()) |e| if (e.is(k.edge) and e.at() >= r.at() + k.min and e.at() <= r.at() + k.max) {
                     hits += 1;
-                    if (func == .check_forbid) try out.print("  {s} violation: {s} at {f}, reference edge at {f}\n", .{ name, if (e.rise) "rise" else "fall", sci(e.at(), 6), sci(r.at(), 6) });
+                    if (func == .check_forbid) if (out) |o| try o.print("  {s} violation: {s} at {f}, reference edge at {f}\n", .{ name, if (e.rise) "rise" else "fall", sci(e.at(), 6), sci(r.at(), 6) });
                 };
                 if (func == .check_forbid) n += hits else if (hits == 0) {
                     n += 1;
-                    try out.print("  {s} violation: no edge after reference edge at {f}\n", .{ name, sci(r.at(), 6) });
+                    if (out) |o| try o.print("  {s} violation: no edge after reference edge at {f}\n", .{ name, sci(r.at(), 6) });
                 }
             };
         },
@@ -131,7 +131,7 @@ pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Claus
             const zero = v <= k.lo;
             if (if (e[1] == 1) one else zero) continue;
             n += 1;
-            try out.print("  {s} violation: expected {d} at {f}, got {f}\n", .{ name, @as(u8, @intFromFloat(e[1])), sci(e[0], 6), sci(v, 6) });
+            if (out) |o| try o.print("  {s} violation: expected {d} at {f}, got {f}\n", .{ name, @as(u8, @intFromFloat(e[1])), sci(e[0], 6), sci(v, 6) });
         },
         else => unreachable, // else: `violations` is called with the check functions only
     }
@@ -144,7 +144,7 @@ pub fn violations(w: Wave, out: *Writer, name: []const u8, c: Clause, ref: Claus
 /// past `dur` (every one when `dur` is 0). An excursion is clipped to the
 /// window: it starts no earlier than `c.from` and ends no later than a
 /// nonzero `c.to`.
-fn levelViolations(w: Wave, out: *Writer, name: []const u8, c: Clause, k: core.Check, x: columns.Column, y: columns.Waveform) Error!u32 {
+fn levelViolations(w: Wave, out: ?*Writer, name: []const u8, c: Clause, k: core.Check, x: columns.Column, y: columns.Waveform) Error!u32 {
     var n: u32 = 0;
     var entered: ?f64 = null;
     for (0..w.len()) |i| {
@@ -165,14 +165,14 @@ fn levelViolations(w: Wave, out: *Writer, name: []const u8, c: Clause, k: core.C
             const left = if (c.to != 0) @min(end, c.to) else end;
             if (left - entered.? > k.dur or k.dur == 0) {
                 n += 1;
-                try out.print("  {s} violation: from {f} to {f}\n", .{ name, sci(entered.?, 6), sci(left, 6) });
+                if (out) |o| try o.print("  {s} violation: from {f} to {f}\n", .{ name, sci(entered.?, 6), sci(left, 6) });
             }
             entered = null;
         }
     }
     if (entered) |t| if (x.get(w.len() - 1) - t > k.dur or k.dur == 0) {
         n += 1;
-        try out.print("  {s} violation: from {f} to the end\n", .{ name, sci(t, 6) });
+        if (out) |o| try o.print("  {s} violation: from {f} to the end\n", .{ name, sci(t, 6) });
     };
     return n;
 }
