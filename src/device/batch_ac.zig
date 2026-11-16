@@ -30,12 +30,6 @@ pub fn SmallSignal(comptime D: type) type {
     return struct {
         const Batch = DeviceBatch(D);
         const n_u: usize = contract.nU(D);
-        const has_state = @hasDecl(D, "State");
-        const has_q = @hasDecl(D, "q");
-        const has_limit = @hasDecl(D, "limit");
-        // Only timer-only models: their breakpoints are pure in (model, t).
-        const has_bp = @hasDecl(D, "nextBreakpoint") and traits.skipsTimerState(D);
-        const has_src_brk = traits.hasSpiceBreaks(D);
         const Ac = traits.AcTerms(D);
 
         const noise_order = if (@hasDecl(D, "noise_gens")) traits.noiseOrder(D) else {};

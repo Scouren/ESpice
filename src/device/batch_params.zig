@@ -5,20 +5,14 @@
 //! tnom`'s `nom_temp__` for the fields that are not parameters.
 //!
 //! Contents:
-//! - `pub fn Params(comptime D: type) type`, with `unshareModels`,
-//!   `growModels`, `collectParams`, `collectParamsLocal`, `paramLayout`,
-//!   `writeParams`, `fieldOf`, `writeParamsLocal`, `isolateRows`,
-//!   `isolateRowsLocal`, `appendParams`, `paramField`; `RowWrite`'s
-//!   `before` and `same`
+//! - `pub fn Params(comptime D: type) type`, with `collectParams`,
+//!   `paramLayout`, `writeParams`, `isolateRows`; `RowWrite`'s `before`
+//!   and `same`
 
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
-const contract = @import("contract");
 const abi = @import("device_abi");
-const layout = @import("layout.zig");
-const stamp = @import("stamp.zig");
-const traits = @import("traits.zig");
 const DeviceBatch = @import("batch.zig").DeviceBatch;
 const staging_gpa = @import("proto_store.zig").staging_gpa;
 const ParamRef = abi.ParamRef;
@@ -27,18 +21,10 @@ const ParamRef = abi.ParamRef;
 pub fn Params(comptime D: type) type {
     return struct {
         const Batch = DeviceBatch(D);
-        const n_u: usize = contract.nU(D);
-        const has_state = @hasDecl(D, "State");
-        const has_q = @hasDecl(D, "q");
-        const has_limit = @hasDecl(D, "limit");
-        // Only timer-only models: their breakpoints are pure in (model, t).
-        const has_bp = @hasDecl(D, "nextBreakpoint") and traits.skipsTimerState(D);
-        const has_src_brk = traits.hasSpiceBreaks(D);
-        const Ac = traits.AcTerms(D);
 
         /// Gives every instance its own Model row, so a write through one
         /// instance's `ParamRef` reaches that instance alone.
-        pub fn unshareModels(self: *Batch) error{OutOfMemory}!void {
+        fn unshareModels(self: *Batch) error{OutOfMemory}!void {
             if (self.ownsRows()) return;
             const own = try staging_gpa.alloc(D.Model, self.count);
             for (own, self.model_of, 0..) |*m, row, id| {
@@ -52,7 +38,7 @@ pub fn Params(comptime D: type) type {
         }
 
         /// Appends `extra` rows to `models` (`staging_gpa`, as `unshareModels`).
-        pub fn growModels(self: *Batch, extra: usize) error{OutOfMemory}!void {
+        fn growModels(self: *Batch, extra: usize) error{OutOfMemory}!void {
             const len = self.models.len;
             if (self.unshared) {
                 self.models = try staging_gpa.realloc(self.models, len + extra);
@@ -70,7 +56,7 @@ pub fn Params(comptime D: type) type {
             return abi.DeviceResult(void).fromLocal(collectParamsLocal(ctx, gpa, list));
         }
 
-        pub fn collectParamsLocal(ctx: *anyopaque, gpa: Allocator, list: *std.ArrayList(ParamRef)) error{OutOfMemory}!void {
+        fn collectParamsLocal(ctx: *anyopaque, gpa: Allocator, list: *std.ArrayList(ParamRef)) error{OutOfMemory}!void {
             // `paramField` runs per field; txl's history has ~10k fields.
             @setEvalBranchQuota(100_000 + 100 * (@typeInfo(D.Instance).@"struct".field_names.len + @typeInfo(D.Model).@"struct".field_names.len));
             const self = Batch.of(ctx);
@@ -136,7 +122,7 @@ pub fn Params(comptime D: type) type {
             }
         };
 
-        pub fn fieldOf(row: anytype, offset: u32) *f64 {
+        fn fieldOf(row: anytype, offset: u32) *f64 {
             return @ptrCast(@alignCast(@as([*]u8, @ptrCast(row)) + offset));
         }
 
@@ -144,7 +130,7 @@ pub fn Params(comptime D: type) type {
         /// every instance reading it receives the same writes (a `.step`
         /// of a model parameter); otherwise each written instance gets a
         /// copy of the row, and the others keep it.
-        pub fn writeParamsLocal(ctx: *anyopaque, refs: []const u32, values: []const f64, lo: u32, hi: u32) error{OutOfMemory}!void {
+        fn writeParamsLocal(ctx: *anyopaque, refs: []const u32, values: []const f64, lo: u32, hi: u32) error{OutOfMemory}!void {
             if (comptime param_table.fields.len == 0) return;
             const self = Batch.of(ctx);
             const fields = &param_table.fields;
@@ -229,7 +215,7 @@ pub fn Params(comptime D: type) type {
 
         /// `Hooks.isolate_rows`: every reader in `ids` of a row with other
         /// readers moves to a copy, until the row has one reader left.
-        pub fn isolateRowsLocal(ctx: *anyopaque, ids: []const u32) error{OutOfMemory}!void {
+        fn isolateRowsLocal(ctx: *anyopaque, ids: []const u32) error{OutOfMemory}!void {
             if (comptime param_table.fields.len == 0) return;
             const self = Batch.of(ctx);
             if (self.ownsRows()) return;
@@ -260,7 +246,7 @@ pub fn Params(comptime D: type) type {
             assert(next == self.models.len);
         }
 
-        pub fn appendParams(comptime T: type, items: anytype, comptime is_instance: bool, gpa: Allocator, list: *std.ArrayList(ParamRef)) error{OutOfMemory}!void {
+        fn appendParams(comptime T: type, items: anytype, comptime is_instance: bool, gpa: Allocator, list: *std.ArrayList(ParamRef)) error{OutOfMemory}!void {
             comptime var field_idx: usize = 0;
             inline for (@typeInfo(T).@"struct".field_names) |field_name| {
                 if (comptime paramField(T, field_name)) {
@@ -281,7 +267,7 @@ pub fn Params(comptime D: type) type {
 
         /// Whether field `field_name` of T is a sweepable parameter: an f64 with a
         /// finite default that is not a VerA-internal or runtime-state field.
-        pub fn paramField(comptime T: type, comptime field_name: []const u8) bool {
+        fn paramField(comptime T: type, comptime field_name: []const u8) bool {
             if (@FieldType(T, field_name) != f64) return false;
             // A trailing `__` is VerA's own namespace (no escaped Verilog-A
             // name ends in `_`), e.g. `nom_temp__` from `.options tnom`,
