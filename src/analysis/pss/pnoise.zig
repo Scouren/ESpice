@@ -13,6 +13,7 @@
 //! - `pub const Options = @import("core").query.Pnoise`
 //! - `pub const NoiseSource = root.NoiseSource`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn publish(ctx: *const root.RunCtx, orb: pac.Orbit, srcs: []const NoiseSource, band: Options, column: []const u8, plotname: []const u8) !root.Result`
 //! - `pub inline fn sourcePsd(white: f64, flicker: f64, ef: f64, f_sideband: f64) f64`
 //! - `pub fn samplesFor(requested: usize, n_sb: usize) usize`
 //! - `pub fn orbitSweep(ckt: *root.Circuit, orb: pac.Orbit, noise_sources: []const NoiseSource, freqs: []f64, density: []f64, options: Options, allocator: std.mem.Allocator) !void`
@@ -37,25 +38,38 @@ pub const NoiseSource = root.NoiseSource;
 /// name rather than failing.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     try ctx.circuit.refuseDigital("pnoise");
-    const x_op = ctx.x_op;
-
     const scratch = ctx.scratch_allocator;
-    const srcs = try ctx.circuit.collectNoiseSources(x_op, scratch);
+    const srcs = try ctx.circuit.collectNoiseSources(ctx.x_op, scratch);
     defer scratch.free(srcs);
-
-    const n_points = opts.sweep.count();
-    const freqs_buf = try scratch.alloc(f64, n_points);
-    defer scratch.free(freqs_buf);
-    const density_buf = try scratch.alloc(f64, n_points);
-    defer scratch.free(density_buf);
-
-    const pss_converged = try sweep(ctx.circuit, x_op, srcs, freqs_buf, density_buf, opts, scratch);
+    const orb = try pac.orbit(ctx.circuit, ctx.x_op, .{
+        .tol = opts.tol,
+        .period = 1.0 / opts.f_fundamental,
+        .n_samples = @intCast(samplesFor(opts.pss_n_samples, 2 * @as(usize, opts.n_sidebands) + 1)),
+        .max_shooting_iter = opts.pss_shoot_max_iter,
+        .shooting_tol = opts.pss_shoot_tol,
+        .max_newton_iter = opts.pss_newton_max_iter,
+        .newton_tol = opts.pss_newton_tol,
+    }, scratch);
+    defer scratch.free(orb.wave);
     if (opts.strobe) |t| {
-        var res = try result(ctx.allocator, freqs_buf, density_buf, "ptdnoise_density", "");
-        res.plotname = try ctx.allocator.print("Periodic Time-Dependent Noise Analysis (time={e}){s}", .{ t, if (pss_converged) "" else " (PSS not converged)" });
-        return res;
+        const plot = try ctx.allocator.print("Periodic Time-Dependent Noise Analysis (time={e}){s}", .{ t, if (orb.converged) "" else " (PSS not converged)" });
+        return publish(ctx, orb, srcs, opts, "ptdnoise_density", plot);
     }
-    return result(ctx.allocator, freqs_buf, density_buf, "pnoise_density", if (pss_converged) "Periodic Noise Analysis" else "Periodic Noise Analysis (PSS not converged)");
+    return publish(ctx, orb, srcs, opts, "pnoise_density", if (orb.converged) "Periodic Noise Analysis" else "Periodic Noise Analysis (PSS not converged)");
+}
+
+/// The noise sweep about `orb` and its rows (`result`): the back half
+/// `.pnoise` shares with `.hbnoise`. `srcs` are the sources at the operating
+/// point, `band` what `orbitSweep` reads, `column` and `plotname` what
+/// `result` takes.
+pub fn publish(ctx: *const root.RunCtx, orb: pac.Orbit, srcs: []const NoiseSource, band: Options, column: []const u8, plotname: []const u8) !root.Result {
+    const scratch = ctx.scratch_allocator;
+    const freqs = try scratch.alloc(f64, band.sweep.count());
+    defer scratch.free(freqs);
+    const density = try scratch.alloc(f64, freqs.len);
+    defer scratch.free(density);
+    try orbitSweep(ctx.circuit, orb, srcs, freqs, density, band, scratch);
+    return result(ctx.allocator, freqs, density, column, plotname);
 }
 
 /// S(f) = white + flicker/|f|^ef at one sideband, from one time sample's
@@ -139,13 +153,7 @@ pub fn orbitSweep(
     const drive = try allocator.alloc(f64, 2 * n);
     defer allocator.free(drive);
     root.outputDrive(drive, options.out_node, options.out_neg);
-    const pac_opts: pac.Options = .{
-        .f_lo = options.f_fundamental,
-        .out_node = options.out_node,
-        .n_harmonics = options.n_sidebands,
-        .sweep = options.sweep,
-    };
-    try pac.sweep(true, ckt, lin, drive, 0, freqs, transfer, pac_opts, allocator);
+    try pac.sweep(true, ckt, lin, drive, 0, freqs, transfer, pacOptions(options, options.sweep), allocator);
 
     for (freqs, density, 0..) |f_out, *total, fi| {
         const h = transfer[fi * nn ..][0..nn];
@@ -223,33 +231,9 @@ pub fn result(a: std.mem.Allocator, freqs: []const f64, density: []const f64, co
 }
 // ---- private ----
 
-/// Periodic noise density at `options.out_node` (minus `out_neg`), in
-/// V^2/Hz, about the shooting PSS from `x_dc`: `pac.orbit` then
-/// `orbitSweep`. The caller owns freqs and density, both sweep-count long.
-/// Returns false when the shooting stopped short; the density is then about
-/// its last period.
-fn sweep(
-    ckt: *root.Circuit,
-    x_dc: []const f64,
-    noise_sources: []const NoiseSource,
-    freqs: []f64,
-    density: []f64,
-    options: Options,
-    allocator: std.mem.Allocator,
-) !bool {
-    const n_sb = 2 * @as(usize, options.n_sidebands) + 1;
-    const orb = try pac.orbit(ckt, x_dc, .{
-        .tol = options.tol,
-        .period = 1.0 / options.f_fundamental,
-        .n_samples = @intCast(samplesFor(options.pss_n_samples, n_sb)),
-        .max_shooting_iter = options.pss_shoot_max_iter,
-        .shooting_tol = options.pss_shoot_tol,
-        .max_newton_iter = options.pss_newton_max_iter,
-        .newton_tol = options.pss_newton_tol,
-    }, allocator);
-    defer allocator.free(orb.wave);
-    try orbitSweep(ckt, orb, noise_sources, freqs, density, options, allocator);
-    return orb.converged;
+/// `pac.sweep`'s options for these noise options over `sweep`.
+fn pacOptions(options: Options, sweep: @FieldType(Options, "sweep")) pac.Options {
+    return .{ .f_lo = options.f_fundamental, .out_node = options.out_node, .n_harmonics = options.n_sidebands, .sweep = sweep };
 }
 
 /// Periodic time-dependent noise (HSPICE `.ptdnoise`): the density, over
@@ -301,13 +285,8 @@ fn strobed(
     while (sw.next()) |f| : (fi += 1) {
         freqs[fi] = f;
         for (shifted, 0..) |*s, p| s.* = f + (@as(f64, @floatFromInt(p)) - @as(f64, @floatFromInt(m_max))) * f0;
-        const pac_opts: pac.Options = .{
-            .f_lo = f0,
-            .out_node = options.out_node,
-            .n_harmonics = options.n_sidebands,
-            .sweep = .{ .f_start = shifted[0], .f_stop = shifted[n_sb - 1], .points = @intCast(n_sb), .kind = .poi, .list = shifted },
-        };
-        try pac.sweep(true, ckt, lin, drive, 0, out_freqs, transfer, pac_opts, allocator);
+        const points: @FieldType(Options, "sweep") = .{ .f_start = shifted[0], .f_stop = shifted[n_sb - 1], .points = @intCast(n_sb), .kind = .poi, .list = shifted };
+        try pac.sweep(true, ckt, lin, drive, 0, out_freqs, transfer, pacOptions(options, points), allocator);
         var total: f64 = 0;
         var lead: usize = 0;
         while (lead < n_srcs) {

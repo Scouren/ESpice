@@ -100,22 +100,16 @@ pub const Noise = struct {
         const scratch = ctx.scratch_allocator;
         const srcs = try ctx.circuit.collectNoiseSources(ctx.x_op, scratch);
         defer scratch.free(srcs);
-        const n_points: usize = opts.sweep.count();
-        const freqs = try scratch.alloc(f64, n_points);
-        defer scratch.free(freqs);
-        const density = try scratch.alloc(f64, n_points);
-        defer scratch.free(density);
         const orb = try orbit(ctx.circuit, ctx.x_op, opts, scratch);
         defer scratch.free(orb.wave);
-        try pnoise.orbitSweep(ctx.circuit, orb, srcs, freqs, density, .{
+        return pnoise.publish(ctx, orb, srcs, .{
             .tol = opts.tol,
             .out_node = opts.out_node,
             .out_neg = opts.out_neg,
             .sweep = opts.sweep,
             .f_fundamental = opts.f0,
             .n_sidebands = opts.n_sidebands,
-        }, scratch);
-        return pnoise.result(ctx.allocator, freqs, density, "hbnoise_density", "Harmonic Balance Noise Analysis");
+        }, "hbnoise_density", "Harmonic Balance Noise Analysis");
     }
 };
 
