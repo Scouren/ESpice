@@ -14,6 +14,7 @@
 //! - `pub const vtable`
 //! - `pub const byName`
 //! - `pub const has`
+//! - `pub const Builtins`, `pub const Device`, `pub const select`
 
 const cat = @import("catalog.zig");
 
@@ -25,6 +26,8 @@ pub const Circuit = @import("Circuit.zig");
 pub const hdl_gpu = @import("hdl_gpu.zig");
 /// The per-Problem table of device types under dense ids.
 pub const Library = @import("Library.zig");
+/// The hand-written selection rows and the legacy `.model` type words.
+pub const select = @import("select.zig");
 /// A dense device-type id into a `Library`.
 pub const DeviceType = abi.DeviceType;
 /// Every decl of `models`, in declaration order.
@@ -33,6 +36,10 @@ pub const catalog = cat.catalog;
 pub const modelName = cat.modelName;
 /// Returns a built-in model's vtable from its linked object.
 pub const vtable = cat.vtable;
+/// The catalog over the built-in models: descriptors and lookups.
+pub const Builtins = cat.Builtins;
+/// One tag per built-in model, in `models` order.
+pub const Device = cat.Device;
 /// Returns the device type registered under a name.
 pub const byName = cat.byName;
 /// Returns whether a model is registered under a name.

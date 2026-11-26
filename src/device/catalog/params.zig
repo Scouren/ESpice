@@ -102,7 +102,9 @@ comptime {
 pub const Table = struct {
     params: []const Param,
     keys: []const Key,
-    /// `@sizeOf(Model)` and `@sizeOf(Instance)`: the blob sizes.
+    /// `@sizeOf(Model)` and `@sizeOf(Instance)` as this compilation sees
+    /// them. A linked object's blob is its vtable's size, which can be one
+    /// alignment step away: VerA's Debug-only tail field (`su_ok`).
     model_size: u32,
     instance_size: u32,
 
@@ -156,6 +158,9 @@ pub const WriteError = error{
     /// The value does not fit the field's type.
     ParameterOutOfRange,
 };
+
+/// A key with its first eight bytes as a big-endian integer.
+const Ranked = struct { head: u64, key: Key };
 
 /// One element of an array parameter, read off its field name.
 const Element = struct { base: []const u8, index: usize };
@@ -316,6 +321,7 @@ fn build(comptime Model: type, comptime Instance: type) Table {
         var keys: [n_keys]Key = undefined;
         var pi: usize = 0;
         var ki: usize = 0;
+        const given_at = givenAt(Model);
         for (structs, owners) |T, on| {
             const info = @typeInfo(T).@"struct";
             const defaults: T = .{};
@@ -327,7 +333,7 @@ fn build(comptime Model: type, comptime Instance: type) Table {
                     .field = name,
                     .default = asF64(@field(defaults, name)),
                     .offset = @offsetOf(T, name),
-                    .given = if (on == .model) givenBit(Model, name) else no_given,
+                    .given = if (on == .model) given_at[@offsetOf(T, name)] else no_given,
                     .span = @max(1, len),
                     .kind = kind,
                     .on = on,
@@ -351,7 +357,13 @@ fn build(comptime Model: type, comptime Instance: type) Table {
         }
         assert(pi == n_params);
         assert(ki == n_keys);
-        std.mem.sortUnstable(Key, &keys, {}, keyLess);
+        // Sorted through each key's first eight bytes as one integer: the
+        // same order as the bytes, at one comparison a pair instead of a
+        // loop (the comptime interpreter pays for every step).
+        var ranked: [n_keys]Ranked = undefined;
+        for (&ranked, keys) |*r, key| r.* = .{ .head = head(key.name), .key = key };
+        std.mem.sortUnstable(Ranked, &ranked, {}, rankedLess);
+        for (&keys, ranked) |*key, r| key.* = r.key;
         for (keys[0..n_keys -| 1], keys[@min(1, n_keys)..]) |a, b| {
             if (std.mem.eql(u8, a.name, b.name))
                 @compileError("catalog: two fields of " ++ @typeName(Model) ++ " answer the card key '" ++ a.name ++ "'");
@@ -371,6 +383,8 @@ fn build(comptime Model: type, comptime Instance: type) Table {
 /// element `d[2]` of an array parameter as the field `dZ5b2Z5d`.
 fn element(comptime field: []const u8) ?Element {
     assert(field.len > 0);
+    // `]` is `Z5d`: every other field is out in one comparison.
+    if (!std.mem.endsWith(u8, field, "Z5d")) return null;
     const va = vaSpelling(field) orelse return null;
     if (va.len < 4 or va[va.len - 1] != ']') return null;
     const open = std.mem.lastIndexOfScalar(u8, va, '[') orelse return null;
@@ -411,10 +425,19 @@ fn isDense(comptime T: type, comptime names: []const []const u8) bool {
     return true;
 }
 
-fn keyLess(_: void, a: Key, b: Key) bool {
-    assert(a.name.len > 0);
-    assert(b.name.len > 0);
-    return std.mem.lessThan(u8, a.name, b.name);
+/// The first eight bytes of `name` as one big-endian integer, zero-padded:
+/// integers compare as the byte strings do.
+fn head(comptime name: []const u8) u64 {
+    assert(name.len > 0);
+    var out: u64 = 0;
+    for (0..8) |i| out = (out << 8) | (if (i < name.len) name[i] else 0);
+    assert(out != 0);
+    return out;
+}
+
+fn rankedLess(_: void, a: Ranked, b: Ranked) bool {
+    if (a.head != b.head) return a.head < b.head;
+    return std.mem.lessThan(u8, a.key.name, b.key.name);
 }
 
 /// A scalar default as an f64.
@@ -427,15 +450,23 @@ fn asF64(comptime v: anytype) f64 {
     };
 }
 
-/// `name`'s index in `Model.given_params`, or `no_given`.
-fn givenBit(comptime Model: type, comptime name: []const u8) u16 {
-    assert(name.len > 0);
-    if (!@hasDecl(Model, "given_params")) return no_given;
+/// The `$param_given` bit of each `Model` field, indexed by the field's
+/// byte offset, `no_given` elsewhere: one native offset lookup a given name
+/// instead of a search through `given_params` for every field (bsimcmg has
+/// 514 given names and 1,927 fields).
+fn givenAt(comptime Model: type) [@sizeOf(Model) + 1]u16 {
+    var at: [@sizeOf(Model) + 1]u16 = @splat(no_given);
+    if (!@hasDecl(Model, "given_params")) return at;
     assert(Model.given_params.len < no_given);
-    for (Model.given_params, 0..) |n, k| {
-        if (std.mem.eql(u8, n, name)) return @intCast(k);
+    for (Model.given_params, 0..) |name, k| {
+        // VerA lists fields only; a name with no field has no bit to mark.
+        if (!@hasField(Model, name)) continue;
+        const offset = @offsetOf(Model, name);
+        assert(offset < at.len);
+        // The first of two equal names wins, as a search from the front does.
+        if (at[offset] == no_given) at[offset] = k;
     }
-    return no_given;
+    return at;
 }
 
 /// `s` lowercased: card keys are lowercase, generated fields keep their
@@ -462,6 +493,8 @@ fn vaSpelling(comptime field: []const u8) ?[]const u8 {
         const stem = field[0 .. field.len - 1];
         if (std.zig.primitives.isPrimitive(stem) or std.zig.Token.getKeyword(stem) != null) return stem;
     }
+    // An escape needs a `Z`: every other name is its own spelling.
+    if (std.mem.indexOfScalar(u8, field, 'Z') == null) return null;
     var out: [field.len]u8 = undefined;
     var n: usize = 0;
     var i: usize = 0;

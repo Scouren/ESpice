@@ -315,6 +315,13 @@ pub fn build(b: *Build) void {
         }), &.{}, true),
         t.run(M.make(b.path("src/device/tests/math_agree.zig"), &.{ contract, .{ .name = "gompute", .module = gompute.module("gompute") } }), &.{}, false),
         t.run(error_tests_mod, &.{}, false),
+        // The device catalog: its leaf tests (std and core only), and its
+        // selection table against the frontend's legacy one (spice.zig).
+        t.run(M.make(b.path("src/device/catalog/tests.zig"), &.{.{ .name = "core", .module = g.core }}), &.{}, false),
+        t.run(M.make(b.path("src/device/tests/select_agree.zig"), &.{
+            .{ .name = "device", .module = g.tests.device },
+            .{ .name = "spice", .module = M.make(b.path("src/frontend/Circuit/spice.zig"), &.{.{ .name = "device", .module = g.tests.device }}) },
+        }), &.{}, true),
         t.run(M.make(b.path("models/ltra_ac.zig"), &.{}), &.{}, false),
     }) |r| test_step.dependOn(&r.step);
 

@@ -189,6 +189,21 @@ test "bindModel: the defaults, then the card's writes, each marked given" {
     );
 }
 
+test "bindModel takes the blob size from the linked object's vtable" {
+    // Oracle: the typed Model at the front of a blob 8 bytes longer than
+    // this compilation's @sizeOf, as a Debug device object with VerA's
+    // tail field `su_ok` has it (bsimsoi_va: 18,176 bytes against 18,168).
+    const M = fakes.resistor.Model;
+    var vt = vtOf(.resistor).*;
+    vt.model_size = @sizeOf(M) + 8;
+    var model: [@sizeOf(M) + 8]u8 align(16) = undefined;
+    var fail: binder.Fail = .{};
+    try B.bindModel(Cat.get(.resistor), &vt, &.{id(0)}, &.{2000}, &model, null, &fail);
+    const m: *const M = @ptrCast(&model);
+    try testing.expectEqual(@as(f64, 2000), m.r);
+    try testing.expectEqual(@as(f64, 27), m.tnom);
+}
+
 test "bindInstance: the model row's copy, the card, the host fields, then derive" {
     // Oracle: the typed structs, and fakes.resistor.derive applied by hand
     // to the bound card: tc1r given so tc1 = tc1r = 0.5; tc2r given so

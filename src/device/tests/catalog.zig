@@ -4,8 +4,10 @@
 //! generated Model and Instance types for every alias a models/*.va file
 //! declares (each model's file owns its key set; the binder has no table).
 const std = @import("std");
-const bind = @import("device_abi").bind;
+const abi = @import("device_abi");
+const bind = abi.bind;
 const catalog = @import("../catalog.zig");
+const params = @import("../catalog/params.zig");
 const loader = @import("../loader.zig");
 const Library = @import("../Library.zig");
 
@@ -106,8 +108,17 @@ fn binds(comptime D: type, key: []const u8) bool {
 
 /// VerA 0.23.0's own namespace: a field it or the host writes ends `__` or
 /// `__retained`, or is the setup latch `su_ok` (VerA codegen/model.zig).
-fn veraOwned(comptime name: []const u8) bool {
+fn veraOwned(name: []const u8) bool {
     return std.mem.endsWith(u8, name, "__") or std.mem.endsWith(u8, name, "__retained") or std.mem.eql(u8, name, "su_ok");
+}
+
+/// The first of the frontend's polarity fields a `Model` declares, or null
+/// (src/frontend/Circuit/net_devices.zig:67-77 at b788538d, typed by hand).
+fn polarityField(comptime Model: type) ?[]const u8 {
+    inline for (.{ "typeZ", "typeZ5f", "dev_type", "mtype", "TYPE", "jtype", "ztype", "type_nfet", "ty" }) |field| {
+        if (@hasField(Model, field)) return field;
+    }
+    return null;
 }
 
 test "catalog reflects the generated model set" {
@@ -230,4 +241,240 @@ test "parallel model preparation propagates errors" {
         &.{ "first.sv", "second.vhd" },
         no_paths,
     ));
+}
+
+test "the built-in catalog has one descriptor per model, in the order Library registers them" {
+    // Oracle: `Library`'s own name list by dense id, `catalog.catalog`, and
+    // each model's linked vtable.
+    var lib = try Library.init(std.testing.allocator);
+    defer lib.deinit();
+    try std.testing.expectEqual(@as(usize, Library.builtin_count), catalog.Builtins.count);
+    try std.testing.expectEqual(catalog.catalog.len, catalog.builtins.len);
+    inline for (catalog.catalog, 0..) |e, i| {
+        const d = &catalog.builtins[i];
+        errdefer std.debug.print("model {s}\n", .{e.name});
+        try std.testing.expectEqualStrings(e.name, d.name);
+        try std.testing.expectEqualStrings(lib.names.items[i], d.name);
+        try std.testing.expectEqual(i, @as(usize, @backingInt(catalog.Builtins.deviceType(@fromBackingInt(@intCast(i))))));
+        const vt: *const abi.DeviceVtable = @ptrCast(@alignCast(d.vtable()));
+        try std.testing.expectEqualStrings(e.name, vt.name);
+        // The object owns the blob sizes. This root can see a Model one
+        // alignment step shorter: VerA's Debug-only tail field (`su_ok`).
+        try std.testing.expect(vt.model_size >= d.table.model_size and vt.model_size - d.table.model_size <= @alignOf(e.type.Model));
+        try std.testing.expectEqual(vt.instance_size, @as(usize, d.table.instance_size));
+        try std.testing.expectEqual(vt.num_ports, @as(u32, d.num_ports));
+        try std.testing.expectEqual(vt.n_u, @as(u32, @intCast(d.unknowns.len)));
+    }
+}
+
+test "every built-in parameter table is sorted and unique, and holds no reserved key" {
+    // Oracle: the properties, checked on every row of every model: keys
+    // strictly ascending (so sorted, and no two fields answer one key after
+    // the lowercase rule), each key lowercase, each found again through
+    // `find`, each naming a field a card may write (VerA's naming rule,
+    // `veraOwned`, and `mfactor` alone on an Instance), each field inside
+    // its blob. A model that broke the case rule would not compile; this
+    // names the row if the built table is wrong.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var wrong: std.ArrayList(u8) = .empty;
+    var n_params: usize = 0;
+    var n_keys: usize = 0;
+    for (catalog.builtins) |*d| {
+        const t = d.table;
+        n_params += t.params.len;
+        n_keys += t.keys.len;
+        for (t.keys[0..t.keys.len -| 1], t.keys[@min(1, t.keys.len)..]) |x, y| {
+            if (!std.mem.lessThan(u8, x.name, y.name)) try wrong.print(a, "{s}: {s} then {s}; ", .{ d.name, x.name, y.name });
+        }
+        for (t.keys) |k| {
+            const p = t.at(k.param);
+            const found = t.find(k.name);
+            if (found == null or found.? != k.param) try wrong.print(a, "{s}: {s} not found; ", .{ d.name, k.name });
+            if (p.flags.reserved) try wrong.print(a, "{s}: key {s} names a reserved field; ", .{ d.name, k.name });
+            for (k.name) |c| if (std.ascii.isUpper(c)) {
+                try wrong.print(a, "{s}: key {s} is not lowercase; ", .{ d.name, k.name });
+                break;
+            };
+        }
+        for (t.params) |p| {
+            const owned = if (p.on == .instance) !std.mem.eql(u8, p.field, "mfactor") else veraOwned(p.field);
+            if (owned != p.flags.reserved) try wrong.print(a, "{s}: {s} reserved={}; ", .{ d.name, p.field, p.flags.reserved });
+            const size: usize = if (p.on == .model) t.model_size else t.instance_size;
+            if (p.offset >= size) try wrong.print(a, "{s}: {s} outside its blob; ", .{ d.name, p.field });
+        }
+    }
+    // A capture with zero names means the capture broke.
+    try std.testing.expect(n_params > 20_000);
+    try std.testing.expect(n_keys > 20_000);
+    try std.testing.expectEqualStrings("", wrong.items);
+}
+
+test "every card key of every built-in lands where the model's own object reads it" {
+    // Oracle: the object's own binder, compiled with the object's layout
+    // (`DeviceVtable.bind_model` and `bind_instance`): it writes a value by
+    // key into a blob of the object's size, and the catalog reads the blob
+    // back through the offset this compilation reflected. So a host and an
+    // object that disagree on a Model's size (bsimsoi_va: 18,168 bytes here,
+    // 18,176 in a Debug object) are shown to agree on every field a card
+    // can name. An array's own name is the catalog's key, not the object's.
+    const gpa = std.testing.allocator;
+    var wrong: std.ArrayList(u8) = .empty;
+    defer wrong.deinit(gpa);
+    var checked: usize = 0;
+    var array_names: usize = 0;
+    var element: [128]u8 = undefined;
+    for (catalog.builtins) |*d| {
+        const vt: *const abi.DeviceVtable = @ptrCast(@alignCast(d.vtable()));
+        const model = try gpa.alignedAlloc(u8, .@"16", vt.model_size);
+        defer gpa.free(model);
+        const instance = try gpa.alignedAlloc(u8, .@"16", vt.instance_size);
+        defer gpa.free(instance);
+        for (d.table.keys) |k| {
+            const first = std.fmt.bufPrint(&element, "{s}[0]", .{k.name}) catch continue;
+            if (d.table.find(first)) |id| if (id == k.param) {
+                array_names += 1;
+                continue;
+            };
+            const p = d.table.at(k.param);
+            vt.init_model(model.ptr);
+            vt.init_instance(instance.ptr);
+            const blob = if (p.on == .model) model else instance;
+            const before = params.read(blob, p);
+            // A value the field holds exactly and that is not its default.
+            const value: f64 = switch (p.kind) {
+                .bool => if (before != 0) 0 else 1,
+                .f64, .f32 => if (before == 0.5) 0.25 else 0.5,
+                else => if (before == 3) 2 else 3, // else: every integer kind holds 2 and 3
+            };
+            const pair = [_]bind.Param{.{ .key = k.name, .value = value }};
+            const status = if (p.on == .model) vt.bind_model(model.ptr, &pair) else vt.bind_instance(instance.ptr, &pair);
+            checked += 1;
+            if (status != .ok or params.read(blob, p) != value) try wrong.print(gpa, "{s}.{s}; ", .{ d.name, k.name });
+        }
+    }
+    try std.testing.expect(checked > 20_000);
+    try std.testing.expect(array_names > 50);
+    try std.testing.expectEqualStrings("", wrong.items);
+}
+
+test "the arrays of the built-ins: one run of consecutive fields each, and none two-dimensional" {
+    // Oracle: the sizes the models declare, read by hand: models/sparam_1.va
+    // has `den[0:3*K-1]` with K = 16 (48 elements), `num[0:2*N*N*K-1]` with
+    // N = 1 (32) and `d[0:N*N-1]` (1); models/vsource.va has
+    // `pwl_times[0:63]` and `pwl_values[0:63]`. Then, for every model: an
+    // element key `base[i]` sits i rows after the row its array's key
+    // `base` names, inside that row's span.
+    const sp = catalog.Builtins.get(.sparam_1).table;
+    try std.testing.expectEqual(@as(u16, 48), sp.at(sp.find("den").?).span);
+    try std.testing.expectEqual(@as(u16, 32), sp.at(sp.find("num").?).span);
+    try std.testing.expectEqual(@as(u16, 1), sp.at(sp.find("d").?).span);
+    try std.testing.expect(sp.at(sp.find("den").?).flags.dense);
+    const vs = catalog.Builtins.get(.vsource).table;
+    try std.testing.expectEqual(@as(u16, 64), vs.at(vs.find("pwl_times").?).span);
+    try std.testing.expectEqual(@as(u16, 64), vs.at(vs.find("pwl_values").?).span);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var wrong: std.ArrayList(u8) = .empty;
+    var elements: usize = 0;
+    for (catalog.builtins) |*d| {
+        const t = d.table;
+        for (t.keys) |k| {
+            if (std.mem.indexOf(u8, k.name, "][") != null) try wrong.print(a, "{s}: {s} is two-dimensional; ", .{ d.name, k.name });
+            if (k.name[k.name.len - 1] != ']') continue;
+            const open = std.mem.lastIndexOfScalar(u8, k.name, '[') orelse continue;
+            const index = std.fmt.parseInt(u16, k.name[open + 1 .. k.name.len - 1], 10) catch continue;
+            elements += 1;
+            const base = t.find(k.name[0..open]) orelse {
+                try wrong.print(a, "{s}: {s} has no array key; ", .{ d.name, k.name });
+                continue;
+            };
+            if (index >= t.at(base).span or @backingInt(k.param) != @backingInt(base) + index)
+                try wrong.print(a, "{s}: {s} is not row {d} of its array; ", .{ d.name, k.name, index });
+        }
+    }
+    try std.testing.expect(elements > 1_000);
+    try std.testing.expectEqualStrings("", wrong.items);
+}
+
+test "the selection rows hold the frontend's polarity, type and card m rules for every model" {
+    // Oracle: the frontend's lists at b788538d, typed here by hand:
+    // net_devices.zig:67-77 (`polarityField`), :89-92 (the 15 models whose
+    // card `type` drops the model) and :416-421 (what a card's `m` sets).
+    const drops = std.StaticStringMap(void).initComptime(.{
+        .{"mos1"},       .{"mos2"}, .{"mos3"},  .{"mos6"}, .{"mos9"}, .{"vdmos"}, .{"gummel_poon"}, .{"vbic13_4t"},
+        .{"hicumL2_va"}, .{"jfet"}, .{"jfet2"}, .{"mes"},  .{"mesa"}, .{"hfet1"}, .{"hfet2"},
+    });
+    const card_m = std.StaticStringMap([]const u8).initComptime(.{
+        .{ "vdmos", "mj" }, .{ "diode", "m" }, .{ "diode_t", "m" }, .{ "hfet1", "m" }, .{ "hfet2", "m" }, .{ "mesa", "m" },
+    });
+    var with_polarity: usize = 0;
+    var dropping: usize = 0;
+    inline for (catalog.catalog, 0..) |e, i| {
+        const d = &catalog.builtins[i];
+        errdefer std.debug.print("model {s}\n", .{e.name});
+        if (d.polarity != .none) {
+            with_polarity += 1;
+            try std.testing.expectEqualStrings(comptime polarityField(e.type.Model).?, d.table.at(d.polarity_param).field);
+        }
+        try std.testing.expectEqual(drops.has(e.name), d.type_drops_model);
+        dropping += @intFromBool(d.type_drops_model);
+        if (card_m.get(e.name)) |key| {
+            try std.testing.expectEqual(d.table.find(key).?, d.card_m);
+        } else try std.testing.expectEqual(@TypeOf(d.card_m).none, d.card_m);
+    }
+    try std.testing.expectEqual(@as(usize, 15), dropping);
+    try std.testing.expect(with_polarity > 30);
+}
+
+test "byFamily and byPrimitive: the language's names to their models" {
+    // Oracle: a golden list. Each pair is the family table of the language
+    // (src/frontend/lang/model.zig:47-63 at b788538d) resolved by hand
+    // through its legacy type: a module name, or a type word and LEVEL of
+    // spice.zig. `cpl`, `ltra`, `mosra`, `opt` and `urc` name no single
+    // model. The primitives are src/frontend/lang/instance.zig:42-57;
+    // `sparam` and `wline` pick a model by port count and have no row.
+    const families = [_][2][]const u8{
+        .{ "asmesd", "asmesd" },       .{ "asmesd_dio", "asmesd_dio" },   .{ "asmhemt", "asmhemt" },       .{ "b3soidd", "b3soidd" },
+        .{ "b3soifd", "b3soifd" },     .{ "bsim1", "bsim1" },             .{ "bsim2", "bsim2" },           .{ "bsim3", "bsim3" },
+        .{ "bsim4", "bsim4va" },       .{ "bsimbulk", "bsimbulk" },       .{ "bsimcmg", "bsimcmg" },       .{ "bsimimg", "bsimimg" },
+        .{ "bsimsoi", "bsimsoi_va" },  .{ "capacitor", "capacitor" },     .{ "cswitch", "cswitch" },       .{ "diode", "diode" },
+        .{ "diode_cmc", "diode_cmc" }, .{ "gummel_poon", "gummel_poon" }, .{ "hfet1", "hfet1" },           .{ "hfet2", "hfet2" },
+        .{ "hicuml0", "hicumL0" },     .{ "hicuml2", "hicumL2_va" },      .{ "hisim2", "hisim2_va" },      .{ "hisimhv", "hisimhv_va" },
+        .{ "hisimsoi", "hisimsoi" },   .{ "hisimsotb", "hisimsotb" },     .{ "inductor", "inductor" },     .{ "jfet", "jfet" },
+        .{ "jfet2", "jfet2" },         .{ "juncap200", "juncap200" },     .{ "l_utsoi", "l_utsoi" },       .{ "mesfet", "mes" },
+        .{ "mesa", "mesa" },           .{ "mextram", "mextram" },         .{ "mextram_t", "mextram_t" },   .{ "mos1", "mos1" },
+        .{ "mos2", "mos2" },           .{ "mos3", "mos3" },               .{ "mos6", "mos6" },             .{ "mos9", "mos9" },
+        .{ "mosvar", "mosvar" },       .{ "mvsg", "mvsg" },               .{ "psp103", "psp103" },         .{ "psp103_nqs", "psp103_nqs" },
+        .{ "psp103_t", "psp103t" },    .{ "psp104", "psp104" },           .{ "psp104_nqs", "psp104_nqs" }, .{ "psp104_t", "psp104t" },
+        .{ "r2_cmc", "r2_cmc" },       .{ "r3_cmc", "r3_cmc" },           .{ "resistor", "resistor" },     .{ "txl", "txl" },
+        .{ "vbic", "vbic13_4t" },      .{ "vdmos", "vdmos" },             .{ "vswitch", "vswitch" },
+    };
+    const primitives = [_][2][]const u8{
+        .{ "bsource", "bsource" },   .{ "capacitor", "capacitor" }, .{ "cccs", "cccs" },     .{ "ccvs", "ccvs" },
+        .{ "inductor", "inductor" }, .{ "isource", "isource" },     .{ "mutual", "kinduc" }, .{ "resistor", "resistor" },
+        .{ "tline", "tline" },       .{ "vccs", "vccs" },           .{ "vcvs", "vcvs" },     .{ "vsource", "vsource" },
+    };
+    var with_family: usize = 0;
+    var with_primitive: usize = 0;
+    for (catalog.builtins) |d| {
+        with_family += @intFromBool(d.family.len != 0);
+        with_primitive += @intFromBool(d.primitive.len != 0);
+    }
+    try std.testing.expectEqual(families.len, with_family);
+    try std.testing.expectEqual(primitives.len, with_primitive);
+    for (families) |pair| {
+        errdefer std.debug.print("family {s}\n", .{pair[0]});
+        try std.testing.expectEqualStrings(pair[1], catalog.Builtins.get(catalog.Builtins.byFamily(pair[0]).?).name);
+    }
+    for (primitives) |pair| {
+        errdefer std.debug.print("primitive {s}\n", .{pair[0]});
+        try std.testing.expectEqualStrings(pair[1], catalog.Builtins.get(catalog.Builtins.byPrimitive(pair[0]).?).name);
+    }
+    for ([_][]const u8{ "cpl", "ltra", "mosra", "opt", "urc", "nmos", "bsim4va", "" }) |name|
+        try std.testing.expectEqual(@as(?catalog.Device, null), catalog.Builtins.byFamily(name));
+    for ([_][]const u8{ "sparam", "wline", "diode", "" }) |name|
+        try std.testing.expectEqual(@as(?catalog.Device, null), catalog.Builtins.byPrimitive(name));
 }

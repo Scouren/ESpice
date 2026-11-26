@@ -23,7 +23,8 @@
 //! - `pub fn describe(comptime name: []const u8, comptime D: type, comptime row: Select, comptime getter: Getter) Descriptor`
 //! - `pub fn selectError(comptime models: type, comptime rows: []const Select) ?[]const u8`
 //! - `pub fn Catalog(comptime models: type, comptime rows: []const Select, comptime getter: fn (comptime []const u8) Getter) type`
-//!   (`Device`, `count`, `descriptors`, `get`, `deviceType`, `byFamily`, `byPrimitive`, `param`)
+//!   (`Device`, `count`, `descriptors`, `get`, `deviceType`, `byFamily`, `byPrimitive`, `byModule`,
+//!   `byLetter`, `byLevel`, `param`)
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -106,6 +107,22 @@ pub const Select = struct {
     /// (`tstonefile`, `n`), each lowercase. Sorted ascending.
     host_keys: []const []const u8 = &.{},
     prepare: ?PrepareFn = null,
+    /// The legacy card letter that builds this model with no LEVEL (`r`,
+    /// `v`, `d`), lowercase, or 0: the frontend's `letter_map`.
+    letter: u8 = 0,
+    /// The legacy letter whose `.model ... LEVEL=` table holds this model
+    /// (`m`, `q`, `d`, `j`, `z`), lowercase, or 0; and its levels there.
+    /// u16: the largest level in use is 1040.
+    level_letter: u8 = 0,
+    levels: []const u16 = &.{},
+    /// The `.model X <module>` names that select it: the Verilog-A module
+    /// names an OSDI deck uses (`psp103va`), each lowercase.
+    modules: []const []const u8 = &.{},
+    /// The card key a legacy `.model` card's `m` sets (the diode's grading
+    /// coefficient), or "": there `m` is the multiplier.
+    card_m: []const u8 = "",
+    /// Whether ngspice drops the model when its card gives `type`.
+    type_drops_model: bool = false,
 };
 
 /// A device type's vtable getter, type-erased: the linked object's
@@ -151,6 +168,16 @@ pub const Descriptor = struct {
     host: HostIds,
     host_keys: []const []const u8,
     prepare: ?PrepareFn,
+    /// The legacy selection facts, as `Select` has them; a runtime-loaded
+    /// module has none.
+    letter: u8 = 0,
+    level_letter: u8 = 0,
+    levels: []const u16 = &.{},
+    modules: []const []const u8 = &.{},
+    /// The parameter a legacy `.model` card's `m` sets, or `none`: the
+    /// multiplier.
+    card_m: ParamId = .none,
+    type_drops_model: bool = false,
     vtable: Getter,
 
     /// Returns the names of the pins a card connects, in port order.
@@ -221,6 +248,12 @@ pub fn describe(comptime name: []const u8, comptime D: type, comptime row: Selec
             },
             .host_keys = row.host_keys,
             .prepare = row.prepare,
+            .letter = row.letter,
+            .level_letter = row.level_letter,
+            .levels = row.levels,
+            .modules = row.modules,
+            .card_m = if (row.card_m.len == 0) .none else keyId(table, row.card_m).?,
+            .type_drops_model = row.type_drops_model,
             .vtable = getter,
         };
     }
@@ -237,7 +270,9 @@ pub fn selectError(comptime models: type, comptime rows: []const Select) ?[]cons
         assert(@typeInfo(models) == .@"struct");
         // A device type is a u16 (`core.DeviceType`).
         assert(rows.len < std.math.maxInt(u16));
-        @setEvalBranchQuota(1_000_000);
+        // Every row against every earlier one, name by name: 88 rows of up to
+        // 3 names and 2 levels stay far below this.
+        @setEvalBranchQuota(20_000_000);
         const decls = @typeInfo(models).@"struct".decl_names;
         for (rows, 0..) |r, i| {
             if (!@hasDecl(models, r.model)) return "select: no model named '" ++ r.model ++ "'";
@@ -260,6 +295,19 @@ pub fn selectError(comptime models: type, comptime rows: []const Select) ?[]cons
                 if (!std.mem.lessThan(u8, a, b)) return "select: model '" ++ r.model ++ "' has host_keys out of order at '" ++ b ++ "'";
             }
             if (r.host_keys.len != 0 and r.prepare == null) return "select: model '" ++ r.model ++ "' has host_keys and no prepare step";
+            if ((r.level_letter == 0) != (r.levels.len == 0))
+                return "select: model '" ++ r.model ++ "' needs a level_letter and levels together";
+            if (r.card_m.len != 0 and keyId(params.tableOf(D.Model, D.Instance), r.card_m) == null)
+                return "select: model '" ++ r.model ++ "' has no parameter '" ++ r.card_m ++ "'";
+            for (rows[0..i]) |earlier| {
+                if (r.letter != 0 and earlier.letter == r.letter) return "select: letter '" ++ .{r.letter} ++ "' selects two models";
+                for (r.modules) |module| for (earlier.modules) |other| {
+                    if (std.mem.eql(u8, module, other)) return "select: module '" ++ module ++ "' selects two models";
+                };
+                if (r.level_letter != 0 and earlier.level_letter == r.level_letter) for (r.levels) |level| for (earlier.levels) |other| {
+                    if (level == other) return std.fmt.comptimePrint("select: letter '{c}' LEVEL {d} selects two models", .{ r.level_letter, level });
+                };
+            }
         }
         for (decls) |name| {
             const found = for (rows) |r| {
@@ -315,21 +363,129 @@ pub fn Catalog(comptime models: type, comptime rows: []const Select, comptime ge
         /// Returns the model the `.model` family `name` selects, or null.
         pub fn byFamily(name: []const u8) ?Device {
             assert(count > 0);
-            for (descriptors, 0..) |d, i| {
-                assert(d.name.len > 0);
-                if (d.family.len != 0 and std.mem.eql(u8, d.family, name)) return @fromBackingInt(@intCast(i));
-            }
-            return null;
+            assert(family_map.keys().len <= count);
+            return family_map.get(name);
         }
 
         /// Returns the model the primitive master `name` selects, or null.
         pub fn byPrimitive(name: []const u8) ?Device {
             assert(count > 0);
+            assert(primitive_map.keys().len <= count);
+            return primitive_map.get(name);
+        }
+
+        /// Returns the model the legacy `.model X <module>` name selects
+        /// (lowercase), or null.
+        pub fn byModule(name: []const u8) ?Device {
+            assert(count > 0);
+            assert(module_map.keys().len >= 0);
+            return module_map.get(name);
+        }
+
+        /// Returns the model a legacy card letter builds with no LEVEL
+        /// (lowercase), or null: a letter with a LEVEL table only, or no
+        /// device's letter.
+        pub fn byLetter(letter: u8) ?Device {
+            const slot = letter_table[letter];
+            assert(slot == no_letter or slot < count);
+            assert(count < no_letter);
+            return if (slot == no_letter) null else @fromBackingInt(@intCast(slot));
+        }
+
+        /// Returns the model a legacy card of `letter` (lowercase) runs for
+        /// `.model ... LEVEL=level`, or null: no row holds that pair.
+        /// O(log levels).
+        pub fn byLevel(letter: u8, level: u16) ?Device {
+            assert(level_keys.len == level_devices.len);
+            const key = levelKey(letter, level);
+            const at = std.sort.binarySearch(u32, &level_keys, key, orderLevel) orelse return null;
+            assert(level_keys[at] == key);
+            return level_devices[at];
+        }
+
+        /// The comptime maps and tables behind the lookups: built once from
+        /// `descriptors`, so a lookup loops over no row.
+        const family_map = nameMap(.family);
+        const primitive_map = nameMap(.primitive);
+        const module_map = nameMap(.modules);
+        /// `letter_table` slot of a letter no model has. u16: a `Device`'s
+        /// integer is below it.
+        const no_letter: u16 = std.math.maxInt(u16);
+        const letter_table: [256]u16 = blk: {
+            var table: [256]u16 = @splat(no_letter);
             for (descriptors, 0..) |d, i| {
-                assert(d.name.len > 0);
-                if (d.primitive.len != 0 and std.mem.eql(u8, d.primitive, name)) return @fromBackingInt(@intCast(i));
+                if (d.letter != 0) table[d.letter] = i;
             }
-            return null;
+            break :blk table;
+        };
+        const level_count: usize = blk: {
+            var n: usize = 0;
+            for (descriptors) |d| n += d.levels.len;
+            break :blk n;
+        };
+        const LevelRow = struct { key: u32, device: Device };
+        const level_rows: [level_count]LevelRow = blk: {
+            var out: [level_count]LevelRow = undefined;
+            var n: usize = 0;
+            for (descriptors, 0..) |d, i| for (d.levels) |level| {
+                out[n] = .{ .key = levelKey(d.level_letter, level), .device = @fromBackingInt(@intCast(i)) };
+                n += 1;
+            };
+            // 39 pairs today; a sort of 1,000 would stay below this.
+            @setEvalBranchQuota(200_000);
+            std.mem.sortUnstable(LevelRow, &out, {}, levelLess);
+            break :blk out;
+        };
+        const level_keys: [level_count]u32 = blk: {
+            var out: [level_count]u32 = undefined;
+            for (&out, level_rows) |*o, row| o.* = row.key;
+            break :blk out;
+        };
+        const level_devices: [level_count]Device = blk: {
+            var out: [level_count]Device = undefined;
+            for (&out, level_rows) |*o, row| o.* = row.device;
+            break :blk out;
+        };
+
+        fn levelKey(letter: u8, level: u16) u32 {
+            return (@as(u32, letter) << 16) | level;
+        }
+
+        fn levelLess(_: void, a: LevelRow, b: LevelRow) bool {
+            return a.key < b.key;
+        }
+
+        fn orderLevel(key: u32, item: u32) std.math.Order {
+            return std.math.order(key, item);
+        }
+
+        /// The comptime map of every non-empty name in column `column` to
+        /// its model.
+        fn nameMap(comptime column: enum { family, primitive, modules }) std.StaticStringMap(Device) {
+            comptime {
+                var n: usize = 0;
+                for (descriptors) |d| n += switch (column) {
+                    .family => @intFromBool(d.family.len != 0),
+                    .primitive => @intFromBool(d.primitive.len != 0),
+                    .modules => d.modules.len,
+                };
+                var pairs: [n]struct { []const u8, Device } = undefined;
+                n = 0;
+                for (descriptors, 0..) |d, i| {
+                    const names: []const []const u8 = switch (column) {
+                        .family => if (d.family.len != 0) &.{d.family} else &.{},
+                        .primitive => if (d.primitive.len != 0) &.{d.primitive} else &.{},
+                        .modules => d.modules,
+                    };
+                    for (names) |name| {
+                        pairs[n] = .{ name, @fromBackingInt(@intCast(i)) };
+                        n += 1;
+                    }
+                }
+                assert(n == pairs.len);
+                const frozen = pairs;
+                return .initComptime(frozen);
+            }
         }
 
         /// Returns the ordinal card key `key` names on model `d`; a compile
