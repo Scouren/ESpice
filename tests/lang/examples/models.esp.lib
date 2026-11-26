@@ -1,0 +1,8 @@
+// Two corners of one diode, as .lib sections.
+.section typ {
+    .model dlib diode is=1e-14 n=1.0
+}
+
+.section slow {
+    .model dlib diode is=5e-15 n=1.1
+}

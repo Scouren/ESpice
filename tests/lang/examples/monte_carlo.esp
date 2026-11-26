@@ -1,0 +1,6 @@
+.title "Divider spread with Monte Carlo"
+// .mc: trials, each nonzero primary value drawn with relative sigma.
+V1 (in 0)   vsource  dc=1V
+R1 (in out) resistor r=1k
+R2 (out 0)  resistor r=1k
+.mc trials=200 sigma=0.01

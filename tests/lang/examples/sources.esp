@@ -1,0 +1,13 @@
+.title "Independent source waveforms"
+// Each source drives its own 1k load, so every node shows its waveform.
+VP (p 0) vsource wave=pulse(0, 1V, td=1ms, tr=0.1ms, tf=0.1ms, pw=2ms, per=5ms)
+VS (s 0) vsource wave=sin(0.5V, 0.5V, freq=1kHz)
+VW (w 0) vsource wave=pwl(points=[(0, 0), (1ms, 1V), (3ms, 1V), (4ms, 0)])
+VE (e 0) vsource wave=exp(0, 1V, td1=1ms, tau1=0.5ms, td2=3ms, tau2=0.5ms)
+IC (0 c) isource dc=1mA
+RP (p 0) resistor r=1k
+RS (s 0) resistor r=1k
+RW (w 0) resistor r=1k
+RE (e 0) resistor r=1k
+RC (c 0) resistor r=1k
+.tran stop=5ms step=10us

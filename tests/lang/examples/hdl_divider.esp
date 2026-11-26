@@ -1,0 +1,6 @@
+.title "Divider with a Verilog-A resistor"
+.hdl "vres.va"
+V1 (in 0)   vsource  dc=1V
+R1 (in out) resistor r=1k
+N1 (out 0)  vres     r=3k
+.op

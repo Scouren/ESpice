@@ -1,0 +1,10 @@
+.title "Half-wave rectifier"
+// A 50 Hz, 10 V peak sine through a diode into an RC load.
+V1 (in 0)   vsource   wave=sin(0, 10V, freq=50Hz)
+D1 (in out) dmod
+R1 (out 0)  resistor  r=1k
+C1 (out 0)  capacitor c=100uF
+.model dmod diode is=1e-14 n=1.05 rs=0.5 cjo=10p
+.tran stop=60ms step=0.1ms
+.meas tran vpeak = max(v(out))
+.meas tran vmin  = min(v(out), from=40ms, to=60ms)
