@@ -27,6 +27,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const SparseLu = @import("sparse_lu.zig").SparseLu;
+const lu_chunks = @import("kernels/lu_chunks.zig");
 
 /// A run of fewer consecutive supernode steps keeps the per-step
 /// `scatterAxpy`. ponytail: provisional; the brief's step-2
@@ -250,7 +251,8 @@ pub fn chainHeads(self: *const SparseLu, mark: []u32, sn: []u32) void {
     if (self.n == 0) return;
     @memset(mark, NONE);
     sn[0] = 0;
-    for (1..self.n) |s| sn[s] = if (joins(self, mark, @intCast(s - 1))) sn[s - 1] else @intCast(s);
+    const pat: lu_chunks.Pattern = .{ .lp = self.lp, .li = self.li.items, .up = self.up, .ui = self.ui.items, .void_col = self.void_col };
+    for (1..self.n) |s| sn[s] = if (lu_chunks.joins(pat, mark, @intCast(s - 1))) sn[s - 1] else @intCast(s);
 }
 
 /// Pairs of `self`'s factor, all and inside runs of at least `run_min`
@@ -276,23 +278,6 @@ pub fn share(self: *const SparseLu, sn: []const u32) Share {
 }
 
 // ---- private ----
-
-/// Whether steps s and s+1 form a supernode: L[:,s] = {s+1} ∪ L[:,s+1],
-/// neither void. `mark` holds no stamp s on entry. Rows are distinct, so
-/// equal counts plus inclusion is equality.
-fn joins(self: *const SparseLu, mark: []u32, s: u32) bool {
-    assert(s + 1 < self.n);
-    if (self.void_col[s] or self.void_col[s + 1]) return false;
-    const li = self.li.items;
-    const a = li[self.lp[s]..self.lp[s + 1]];
-    const b = li[self.lp[s + 1]..self.lp[s + 2]];
-    if (a.len != b.len + 1) return false;
-    for (b) |r| mark[r] = s;
-    for (a) |r| {
-        if (r != s + 1 and mark[r] != s) return false;
-    }
-    return true;
-}
 
 /// Length of the run at U position p0 (p0 < p1): consecutive positions
 /// holding consecutive steps of one chain.
