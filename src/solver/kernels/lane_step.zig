@@ -363,7 +363,7 @@ pub fn denseSolveNeg(n: usize, m: anytype, x: anytype) bool {
 pub fn stepBegin(s: anytype, sc: anytype, sim: anytype, lin: anytype) bool {
     s.event = step_idle;
     if (s.status != step_run) return false;
-    if (!(s.t < s.t_stop and !atStop(s.t, s.t_stop) and s.steps < s.max_steps)) {
+    if (!(s.t < s.t_stop and !almostEqualUlps(s.t, s.t_stop, 100) and s.steps < s.max_steps)) {
         s.status = step_done;
         return false;
     }
@@ -564,15 +564,6 @@ fn coeffs(method: u8, dt: f64, dt_prev: f64, xmu: f64) [3]f64 {
             break :blk .{ (1.0 + 2.0 * r) / ((1.0 + r) * dt), 1, r * r / ((1.0 + r) * dt) };
         },
     };
-}
-
-/// `tran.atStop`.
-fn atStop(t: f64, t_stop: f64) bool {
-    if (t == t_stop) return true;
-    if ((t < 0) != (t_stop < 0)) return false;
-    const a: i64 = @bitCast(t);
-    const b: i64 = @bitCast(t_stop);
-    return @abs(a - b) <= 100;
 }
 
 /// `tran.almostEqualUlps`.
