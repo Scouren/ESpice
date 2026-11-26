@@ -19,8 +19,7 @@
 //! No outside source beyond mhb.zig's and pnoise.zig's.
 //!
 //! Contents:
-//! - `pub fn ac(ctx: *const root.RunCtx, opts: Options) !root.Result`
-//! - `pub fn xf(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn transfer(comptime adjoint: bool, ctx: *const root.RunCtx, opts: Options) !root.Result`
 //! - `pub fn noise(ctx: *const root.RunCtx, opts: Options) !root.Result`
 
 const std = @import("std");
@@ -182,48 +181,14 @@ const Linear = struct {
     }
 };
 
-/// `.hbac` about a multi-tone orbit: the deck's AC drive on sideband 0,
-/// `opts.out_node` read on every sideband. Complex point-major rows
-/// (frequency, tf_h[k] for each signed line k by frequency).
-pub fn ac(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    const scratch = ctx.scratch_allocator;
-    const ckt = ctx.circuit;
-    const lin = try Linear.init(ckt, ctx.x_op, opts, scratch);
-    defer lin.deinit(scratch);
-    const nf = lin.nf;
-    const big = lin.n * nf;
-    const n_freqs: usize = opts.sweep.count();
-    const freqs = try scratch.alloc(f64, n_freqs);
-    defer scratch.free(freqs);
-    const transfer = try scratch.alloc(Complex, n_freqs * nf);
-    defer scratch.free(transfer);
-    const vecs = try scratch.alloc(f64, 4 * big);
-    defer scratch.free(vecs);
-    const rhs = vecs[0 .. 2 * big];
-    const x = vecs[2 * big ..];
-    @memset(rhs, 0);
-    if (ctx.ac_drive.len != 0) for (0..lin.n) |node| {
-        rhs[node * nf + nf / 2] = ctx.ac_drive[node];
-        rhs[big + node * nf + nf / 2] = ctx.ac_drive[lin.n + node];
-    };
-    var sw = opts.sweep.iter();
-    var fi: usize = 0;
-    while (sw.next()) |f| : (fi += 1) {
-        if (fi != 0) try ckt.checkpoint(.{ .phase = .frequency, .completed = fi, .total = n_freqs });
-        try lin.factor(f);
-        dense_lu.solveFactored(2 * big, lin.sys, lin.piv, rhs, x);
-        freqs[fi] = f;
-        for (transfer[fi * nf ..][0..nf], 0..) |*t, k| t.* = lin.sideband(x, opts.out_node, k);
-    }
-    const res = try pac.result(ctx.allocator, freqs, transfer, @intCast(nf / 2), "Harmonic Balance AC Analysis");
-    try lin.relabel(ctx.allocator, res, "tf_h", 1);
-    return res;
-}
-
-/// `.hbxf` about a multi-tone orbit: transfers from a current at every
-/// node and sideband to `opts.out_node` at f, in `.pxf`'s complex shape
-/// with the sidebands named by mixing product.
-pub fn xf(ctx: *const root.RunCtx, opts: Options) !root.Result {
+/// `.hbac` (`adjoint` false) and `.hbxf` (`adjoint` true) about a multi-tone
+/// orbit, one dense solve per frequency. `.hbac`: the deck's AC drive on
+/// sideband 0, `opts.out_node` read on every sideband; complex point-major
+/// rows (frequency, tf_h[k] for each signed line k by frequency). `.hbxf`:
+/// the transfers from a current at every node and sideband to
+/// `opts.out_node` at f, in `.pxf`'s complex shape with the sidebands named
+/// by mixing product.
+pub fn transfer(comptime adjoint: bool, ctx: *const root.RunCtx, opts: Options) !root.Result {
     const scratch = ctx.scratch_allocator;
     const ckt = ctx.circuit;
     const lin = try Linear.init(ckt, ctx.x_op, opts, scratch);
@@ -231,31 +196,46 @@ pub fn xf(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const n = lin.n;
     const nf = lin.nf;
     const big = n * nf;
+    const per = if (adjoint) nf * n else nf;
     const n_freqs: usize = opts.sweep.count();
     const freqs = try scratch.alloc(f64, n_freqs);
     defer scratch.free(freqs);
-    const transfer = try scratch.alloc(Complex, n_freqs * nf * n);
-    defer scratch.free(transfer);
+    const values = try scratch.alloc(Complex, n_freqs * per);
+    defer scratch.free(values);
     const vecs = try scratch.alloc(f64, 4 * big);
     defer scratch.free(vecs);
-    const e = vecs[0 .. 2 * big];
+    const rhs = vecs[0 .. 2 * big];
     const x = vecs[2 * big ..];
-    @memset(e, 0);
-    // The ground row is the v(0) = 0 clamp and takes no drive (`root.outputDrive`).
-    if (opts.out_node != root.GROUND) e[opts.out_node * nf + nf / 2] = 1;
+    @memset(rhs, 0);
+    if (adjoint) {
+        // The ground row is the v(0) = 0 clamp and takes no drive (`root.outputDrive`).
+        if (opts.out_node != root.GROUND) rhs[opts.out_node * nf + nf / 2] = 1;
+    } else if (ctx.ac_drive.len != 0) for (0..n) |node| {
+        rhs[node * nf + nf / 2] = ctx.ac_drive[node];
+        rhs[big + node * nf + nf / 2] = ctx.ac_drive[n + node];
+    };
     var sw = opts.sweep.iter();
     var fi: usize = 0;
     while (sw.next()) |f| : (fi += 1) {
         if (fi != 0) try ckt.checkpoint(.{ .phase = .frequency, .completed = fi, .total = n_freqs });
-        try solveAdjoint(lin, f, e, x);
+        const row = values[fi * per ..][0..per];
+        if (adjoint) {
+            try solveAdjoint(lin, f, rhs, x);
+            for (0..nf) |k| for (0..n) |node| {
+                row[k * n + node] = lin.sideband(x, node, k);
+            };
+        } else {
+            try lin.factor(f);
+            dense_lu.solveFactored(2 * big, lin.sys, lin.piv, rhs, x);
+            for (row, 0..) |*t, k| t.* = lin.sideband(x, opts.out_node, k);
+        }
         freqs[fi] = f;
-        const row = transfer[fi * nf * n ..][0 .. nf * n];
-        for (0..nf) |k| for (0..n) |node| {
-            row[k * n + node] = lin.sideband(x, node, k);
-        };
     }
-    const res = try pxf.result(ctx, freqs, transfer, @intCast(nf / 2), "Harmonic Balance Transfer Function Analysis");
-    try lin.relabel(ctx.allocator, res, "pxf_h", n);
+    const res = if (adjoint)
+        try pxf.result(ctx, freqs, values, @intCast(nf / 2), "Harmonic Balance Transfer Function Analysis")
+    else
+        try pac.result(ctx.allocator, freqs, values, @intCast(nf / 2), "Harmonic Balance AC Analysis");
+    try lin.relabel(ctx.allocator, res, if (adjoint) "pxf_h" else "tf_h", if (adjoint) n else 1);
     return res;
 }
 

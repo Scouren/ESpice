@@ -40,10 +40,10 @@ pub const Ac = struct {
 
     /// Contract entry: the deck's AC excitation on sideband 0, read at
     /// `opts.out_node`, in `.pac`'s shape: point-major complex rows
-    /// (frequency, tf_h{-M}..tf_h{+M}). Several tones go to `mhb_lptv.ac`.
+    /// (frequency, tf_h{-M}..tf_h{+M}). Several tones go to `mhb_lptv.transfer`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         try ctx.circuit.refuseDigital("hbac");
-        if (opts.extra_tones.len != 0) return mhb_lptv.ac(ctx, opts);
+        if (opts.extra_tones.len != 0) return mhb_lptv.transfer(false, ctx, opts);
         const scratch = ctx.scratch_allocator;
         const n_freqs: usize = opts.sweep.count();
         const freqs = try scratch.alloc(f64, n_freqs);
@@ -65,10 +65,10 @@ pub const Xf = struct {
     /// Contract entry: transfers from every node and sideband to
     /// `opts.out_node`, in `.pxf`'s shape: point-major complex rows
     /// (frequency, pxf_h{m}(node) for every sideband then node). Several
-    /// tones go to `mhb_lptv.xf`.
+    /// tones go to `mhb_lptv.transfer`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         try ctx.circuit.refuseDigital("hbxf");
-        if (opts.extra_tones.len != 0) return mhb_lptv.xf(ctx, opts);
+        if (opts.extra_tones.len != 0) return mhb_lptv.transfer(true, ctx, opts);
         const scratch = ctx.scratch_allocator;
         const n: usize = ctx.circuit.n;
         const n_freqs: usize = opts.sweep.count();
