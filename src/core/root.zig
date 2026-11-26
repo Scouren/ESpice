@@ -8,7 +8,7 @@
 //!
 //! Contents:
 //! - `pub const gpa: std.mem.Allocator`
-//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `sss`, `form`, `testing`, `perf`, `expr`
+//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `fft`, `sss`, `form`, `testing`, `perf`, `expr`
 //! - deck (`deck.zig`): `Deck`, `Ic`, `AcOverride`, `NoiseGap`, `Topology`, `Temper`, `Variants`, `QueryBindings`,
 //!   `SaveOp`, `Mosra`, `MosraModel`, `Stim`, `Soa`, `SoaLimit`, `OpVar`
 //! - measures (`measure_card.zig`): `Measure`, `MeasureClause`, `GoalBound`,
@@ -44,6 +44,8 @@ pub const lm = @import("lm.zig");
 pub const bisect = @import("bisect.zig");
 /// Dense real eigenvalues (balance, Hessenberg, Francis QR).
 pub const eigen = @import("eigen.zig");
+/// Radix-2 FFT over split real and imaginary planes, in place.
+pub const fft = @import("fft.zig");
 /// Scaled-sigma sampling: the failure-rate fit over sigma scales (#239).
 pub const sss = @import("sss.zig");
 /// First-order reliability: a spec's worst-case distance (`.wcd`, #240).
@@ -129,6 +131,7 @@ test {
     _ = lm;
     _ = bisect;
     _ = eigen;
+    _ = fft;
     _ = sss;
     _ = form;
     _ = perf;

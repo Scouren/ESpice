@@ -15,7 +15,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const root = @import("../types.zig");
-const fft_mod = @import("solver").fft;
+const fft_mod = @import("core").fft;
 const tran = @import("../tran/tran.zig");
 const four = @import("four.zig");
 

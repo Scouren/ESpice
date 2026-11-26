@@ -54,15 +54,9 @@ pub const ComplexChunk = struct {
 
     /// Equal layouts and pivot operations.
     pub fn sameTape(a: ComplexChunk, b: ComplexChunk) bool {
-        const x = a.lu;
-        const y = b.lu;
         return a.growth == b.growth and
             std.mem.eql(u32, a.src_col_ptr, b.src_col_ptr) and
-            std.mem.eql(u32, x.prow, y.prow) and
-            std.mem.eql(u32, x.q, y.q) and std.mem.eql(u32, x.pinv, y.pinv) and
-            std.mem.eql(u32, x.lp, y.lp) and std.mem.eql(u32, x.li.items, y.li.items) and
-            std.mem.eql(u32, x.up, y.up) and std.mem.eql(u32, x.ui.items, y.ui.items) and
-            std.mem.eql(bool, x.scaled_pivot, y.scaled_pivot);
+            std.mem.eql(u32, a.lu.prow, b.lu.prow) and sameLu(a.lu, b.lu);
     }
 };
 
@@ -80,18 +74,12 @@ pub const LaneChunk = struct {
 
     /// Equal layouts and pivot operations, including fabricated pivots.
     pub fn sameTape(a: LaneChunk, b: LaneChunk) bool {
-        const x = a.lu;
-        const y = b.lu;
         return a.growth == b.growth and
             std.mem.eql(u32, a.col_ptr, b.col_ptr) and
             std.mem.eql(u32, a.row_idx, b.row_idx) and
             std.mem.eql(u32, a.src_col_ptr, b.src_col_ptr) and
-            std.mem.eql(u32, x.q, y.q) and std.mem.eql(u32, x.pinv, y.pinv) and
-            std.mem.eql(u32, x.lp, y.lp) and std.mem.eql(u32, x.li.items, y.li.items) and
-            std.mem.eql(u32, x.up, y.up) and std.mem.eql(u32, x.ui.items, y.ui.items) and
-            std.mem.eql(bool, x.void_col, y.void_col) and
-            std.mem.eql(bool, x.scaled_pivot, y.scaled_pivot) and
-            std.mem.eql(u32, x.void_slots.items, y.void_slots.items);
+            std.mem.eql(bool, a.lu.void_col, b.lu.void_col) and
+            std.mem.eql(u32, a.lu.void_slots.items, b.lu.void_slots.items) and sameLu(a.lu, b.lu);
     }
 };
 
@@ -450,4 +438,15 @@ pub fn solveBatchSerial(self: *FreqSolver, omegas: []const f64, dyn: freq_solve.
             if (adjoint) self.solveRhsT(b, x) else self.solveRhs(b, x);
         }
     }
+}
+
+// ---- private ----
+
+/// Equal column order, pivots, L and U patterns and pivot scaling: the part
+/// of a tape both `sameTape` forms compare.
+fn sameLu(x: *const SparseLu, y: *const SparseLu) bool {
+    return std.mem.eql(u32, x.q, y.q) and std.mem.eql(u32, x.pinv, y.pinv) and
+        std.mem.eql(u32, x.lp, y.lp) and std.mem.eql(u32, x.li.items, y.li.items) and
+        std.mem.eql(u32, x.up, y.up) and std.mem.eql(u32, x.ui.items, y.ui.items) and
+        std.mem.eql(bool, x.scaled_pivot, y.scaled_pivot);
 }

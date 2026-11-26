@@ -3,8 +3,8 @@
 //! one scalar fill; the lane sources compute each column as a lane LU's
 //! refactor reads it, so no lane value plane exists. `Stacked` builds
 //! the stacked-real [G, -ωC; ωC, G] columns, `ComplexFill` the n x n complex
-//! ones, `StackedPoints` per-point G and C; each `(1)` instantiation is the
-//! scalar oracle of its fill. Cites nothing beyond `freq_solve.zig`.
+//! ones; each `(1)` instantiation is the scalar oracle of its fill. Cites
+//! nothing beyond `freq_solve.zig`.
 //!
 //! Contents:
 //! - `pub fn indexDyn(gpa: Allocator, s: *FreqSolver.Sparse, dyn: freq_solve.Dyn) !void`
@@ -16,8 +16,6 @@
 //! - `pub fn ComplexFill(comptime L: usize) type`
 //!     - `pub fn of(sp: anytype, omega: V, dyn: freq_solve.Dyn, base: usize, cnt: usize) @This()`
 //!     - `pub inline fn load(s: @This(), col: usize, wr: []V, wi: []V, prow: []const u32) void`
-//! - `pub fn StackedPoints(comptime L: usize) type`
-//!     - `pub inline fn load(s: @This(), col: usize, w: []V, prow: []const u32) void`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -254,51 +252,6 @@ pub fn ComplexFill(comptime L: usize) type {
                 const r = prow[s.dyn.slots[e]];
                 wr[r] += @as(V, re);
                 wi[r] += @as(V, im);
-            }
-        }
-    };
-}
-
-/// `Stacked` over lanes from several points on one stacked pattern: lane l
-/// fills from `g[l]`/`c[l]`, one point's source-slot G and C snapshot, at
-/// `omega[l]`. Same products, in the same order per entry, as `Stacked`,
-/// so lane l is bitwise `Stacked(1)` of its own point. No `Dyn`: a deck
-/// with `acDyn` terms solves per point. The host oracle of the GPU lane
-/// backend's (point, ω) fill (phase 4); every point must share the pattern
-/// `src_col_ptr`/`col_ptr`.
-pub fn StackedPoints(comptime L: usize) type {
-    return struct {
-        const V = @Vector(L, f64);
-        src_col_ptr: []const u32,
-        col_ptr: []const u32,
-        g: [L][]const f64,
-        c: [L][]const f64,
-        omega: V,
-
-        /// Stacked column `col` per lane, as `Stacked.load`.
-        pub inline fn load(s: @This(), col: usize, w: []V, prow: []const u32) void {
-            const n = s.src_col_ptr.len - 1;
-            const top = col < n;
-            const j = if (top) col else col - n;
-            const cs = s.src_col_ptr[j];
-            const len: usize = s.src_col_ptr[j + 1] - cs;
-            const rows = prow[s.col_ptr[col]..][0 .. 2 * len];
-            for (0..len) |i| {
-                var ga: [L]f64 = undefined;
-                var ca: [L]f64 = undefined;
-                for (0..L) |l| {
-                    ga[l] = s.g[l][cs + i];
-                    ca[l] = s.c[l][cs + i];
-                }
-                const gv: V = ga;
-                const cv: V = ca;
-                if (top) {
-                    w[rows[i]] = gv;
-                    w[rows[len + i]] = s.omega * cv;
-                } else {
-                    w[rows[i]] = -s.omega * cv;
-                    w[rows[len + i]] = gv;
-                }
             }
         }
     };
