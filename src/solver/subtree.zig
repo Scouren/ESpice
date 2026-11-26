@@ -41,6 +41,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const SparseLu = @import("sparse_lu.zig").SparseLu;
+const HostSy = @import("kernels/lu_host.zig").HostSy;
 const Allocator = std.mem.Allocator;
 
 /// Lanes at most, the caller's included (`num.Execution.lu_threads` caps
@@ -341,13 +342,8 @@ pub const Plan = struct {
         pub inline fn wait(self: Tail, i: u32) void {
             if (i < self.cut) return;
             var spins: u32 = 0;
-            while (self.done[i - self.cut].load(.acquire) != self.stamp) : (spins +%= 1) {
-                // A descheduled worker may hold the awaited step (HostSy.pause).
-                if (spins < 256 or @import("builtin").single_threaded) std.atomic.spinLoopHint() else std.Thread.yield() catch |err| switch (err) {
-                    // A system that cannot yield keeps spinning.
-                    error.SystemCannotYield => std.atomic.spinLoopHint(),
-                };
-            }
+            // A descheduled worker may hold the awaited step.
+            while (self.done[i - self.cut].load(.acquire) != self.stamp) : (spins +%= 1) HostSy.pause(spins);
         }
 
         /// Takes steps until the tickets run out or a step fails. A failed
