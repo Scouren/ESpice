@@ -41,24 +41,23 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// transpose of the stacked-real matrix is the complex adjoint;
         /// the analysis readout applies its existing conjugation.
         pub fn solve(t: lk.LaneTab, indices: P(u32), lx: P(f64), ux: P(f64), diag: P(f64), rhs: P(f64), y: P(f64), out: P(f64), n_lanes: usize, l: usize, adjoint: bool) void {
-            const N = n_lanes;
             if (adjoint) {
-                for (0..t.n) |k| y[k * N + l] = rhs[@as(usize, indices[t.q + k]) * N + l];
+                for (0..t.n) |k| y[k * n_lanes + l] = rhs[@as(usize, indices[t.q + k]) * n_lanes + l];
                 for (0..t.n) |k| {
-                    var v = y[k * N + l];
+                    var v = y[k * n_lanes + l];
                     for (indices[t.up + k]..indices[t.up + k + 1]) |p|
-                        v -= ux[p * N + l] * y[@as(usize, indices[t.ui + p]) * N + l];
-                    y[k * N + l] = v / diag[k * N + l];
+                        v -= ux[p * n_lanes + l] * y[@as(usize, indices[t.ui + p]) * n_lanes + l];
+                    y[k * n_lanes + l] = v / diag[k * n_lanes + l];
                 }
                 var k: usize = t.n;
                 while (k > 0) {
                     k -= 1;
-                    var v = y[k * N + l];
+                    var v = y[k * n_lanes + l];
                     for (indices[t.lp + k]..indices[t.lp + k + 1]) |p|
-                        v -= lx[p * N + l] * y[@as(usize, indices[t.li + p]) * N + l];
-                    y[k * N + l] = v;
+                        v -= lx[p * n_lanes + l] * y[@as(usize, indices[t.li + p]) * n_lanes + l];
+                    y[k * n_lanes + l] = v;
                 }
-                for (0..t.n) |r| out[r * N + l] = y[@as(usize, indices[t.pinv + r]) * N + l];
+                for (0..t.n) |r| out[r * n_lanes + l] = y[@as(usize, indices[t.pinv + r]) * n_lanes + l];
                 return;
             }
             lk.Bodies(P).luSolve(false, t, indices, lx, ux, diag, rhs, y, out, n_lanes, l);
@@ -81,13 +80,11 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `ux` 2·nnz_u, `d` (pivot reciprocals) and `w` 2n; `w` is zero
         /// on entry and on exit.
         pub fn complexRefactor(t: lk.LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), d: P(f64), w: P(f64), n_lanes: usize, l: usize) bool {
-            const N: usize = n_lanes;
-            const L: usize = l;
             const n: usize = t.n;
-            const ai = @as(usize, t.nnz) * N;
-            const li = @as(usize, t.nnz_l) * N;
-            const ui = @as(usize, t.nnz_u) * N;
-            const wi = n * N;
+            const ai = @as(usize, t.nnz) * n_lanes;
+            const li = @as(usize, t.nnz_l) * n_lanes;
+            const ui = @as(usize, t.nnz_u) * n_lanes;
+            const wi = n * n_lanes;
             const inf = std.math.inf(f64);
             for (0..n) |k| if (x[t.flags + k] & lk.void_bit != 0) return true;
             var bad = false;
@@ -96,30 +93,30 @@ pub fn Bodies(comptime P: fn (type) type) type {
                 const col = x[t.q + k];
                 for (x[t.col_ptr + col]..x[t.col_ptr + col + 1]) |p| {
                     const r: usize = x[t.prow + p];
-                    w[r * N + L] = a[p * N + L];
-                    w[wi + r * N + L] = a[ai + p * N + L];
+                    w[r * n_lanes + l] = a[p * n_lanes + l];
+                    w[wi + r * n_lanes + l] = a[ai + p * n_lanes + l];
                 }
                 for (x[t.up + k]..x[t.up + k + 1]) |p| {
                     const i: usize = x[t.ui + p];
-                    const xr = w[i * N + L];
-                    const xi = w[wi + i * N + L];
-                    w[i * N + L] = 0;
-                    w[wi + i * N + L] = 0;
-                    ux[p * N + L] = xr;
-                    ux[ui + p * N + L] = xi;
+                    const xr = w[i * n_lanes + l];
+                    const xi = w[wi + i * n_lanes + l];
+                    w[i * n_lanes + l] = 0;
+                    w[wi + i * n_lanes + l] = 0;
+                    ux[p * n_lanes + l] = xr;
+                    ux[ui + p * n_lanes + l] = xi;
                     nonfinite |= @as(u64, @bitCast(xr - xr)) | @as(u64, @bitCast(xi - xi));
                     for (x[t.lp + i]..x[t.lp + i + 1]) |pl| {
                         const r: usize = x[t.li + pl];
-                        const vr = lx[pl * N + L];
-                        const vi = lx[li + pl * N + L];
-                        w[r * N + L] -= vr * xr - vi * xi;
-                        w[wi + r * N + L] -= vr * xi + vi * xr;
+                        const vr = lx[pl * n_lanes + l];
+                        const vi = lx[li + pl * n_lanes + l];
+                        w[r * n_lanes + l] -= vr * xr - vi * xi;
+                        w[wi + r * n_lanes + l] -= vr * xi + vi * xr;
                     }
                 }
-                var pr = w[k * N + L];
-                var pi = w[wi + k * N + L];
-                w[k * N + L] = 0;
-                w[wi + k * N + L] = 0;
+                var pr = w[k * n_lanes + l];
+                var pi = w[wi + k * n_lanes + l];
+                w[k * n_lanes + l] = 0;
+                w[wi + k * n_lanes + l] = 0;
                 const pmax = norm(pr, pi);
                 const dead = pmax == 0 or !(pmax < inf);
                 bad = bad or dead;
@@ -134,21 +131,21 @@ pub fn Bodies(comptime P: fn (type) type) type {
                 const den = s * (sa * sa + sc * sc);
                 const rr = sa / den;
                 const ri = -sc / den;
-                d[k * N + L] = rr;
-                d[wi + k * N + L] = ri;
+                d[k * n_lanes + l] = rr;
+                d[wi + k * n_lanes + l] = ri;
                 const check = t.growth > 0 and x[t.flags + k] & lk.scaled_bit == 0;
                 var cbits: i64 = @bitCast(if (dead) @as(f64, 0) else pmax);
                 for (x[t.lp + k]..x[t.lp + k + 1]) |p| {
                     const r: usize = x[t.li + p];
-                    const vr = w[r * N + L];
-                    const vi = w[wi + r * N + L];
-                    w[r * N + L] = 0;
-                    w[wi + r * N + L] = 0;
+                    const vr = w[r * n_lanes + l];
+                    const vi = w[wi + r * n_lanes + l];
+                    w[r * n_lanes + l] = 0;
+                    w[wi + r * n_lanes + l] = 0;
                     cbits = @max(cbits, @as(i64, @bitCast(norm(vr, vi))));
                     const xr = vr * rr - vi * ri;
                     const xi = vr * ri + vi * rr;
-                    lx[p * N + L] = xr;
-                    lx[li + p * N + L] = xi;
+                    lx[p * n_lanes + l] = xr;
+                    lx[li + p * n_lanes + l] = xi;
                     nonfinite |= @as(u64, @bitCast(xr - xr)) | @as(u64, @bitCast(xi - xi));
                 }
                 if (check) bad = bad or !(pmax >= t.growth * @as(f64, @bitCast(cbits)));
@@ -160,93 +157,92 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `rhs` and `out` hold the stacked 2n vector (real rows, then
         /// imaginary), `y` 2n rows of scratch; buffers as `complexRefactor`.
         pub fn complexSolve(t: lk.LaneTab, x: P(u32), lx: P(f64), ux: P(f64), d: P(f64), rhs: P(f64), y: P(f64), out: P(f64), n_lanes: usize, l: usize, adjoint: bool) void {
-            const N = n_lanes;
             const n: usize = t.n;
-            const li = @as(usize, t.nnz_l) * N;
-            const ui = @as(usize, t.nnz_u) * N;
-            const im = n * N;
+            const li = @as(usize, t.nnz_l) * n_lanes;
+            const ui = @as(usize, t.nnz_u) * n_lanes;
+            const im = n * n_lanes;
             if (adjoint) {
                 for (0..n) |k| {
                     const c: usize = x[t.q + k];
-                    y[k * N + l] = rhs[c * N + l];
-                    y[im + k * N + l] = rhs[im + c * N + l];
+                    y[k * n_lanes + l] = rhs[c * n_lanes + l];
+                    y[im + k * n_lanes + l] = rhs[im + c * n_lanes + l];
                 }
                 for (0..n) |k| {
-                    var sr = y[k * N + l];
-                    var si = y[im + k * N + l];
+                    var sr = y[k * n_lanes + l];
+                    var si = y[im + k * n_lanes + l];
                     for (x[t.up + k]..x[t.up + k + 1]) |p| {
                         const r: usize = x[t.ui + p];
-                        const vr = ux[p * N + l];
-                        const vi = ux[ui + p * N + l];
-                        sr -= vr * y[r * N + l] + vi * y[im + r * N + l];
-                        si -= vr * y[im + r * N + l] - vi * y[r * N + l];
+                        const vr = ux[p * n_lanes + l];
+                        const vi = ux[ui + p * n_lanes + l];
+                        sr -= vr * y[r * n_lanes + l] + vi * y[im + r * n_lanes + l];
+                        si -= vr * y[im + r * n_lanes + l] - vi * y[r * n_lanes + l];
                     }
-                    const dr = d[k * N + l];
-                    const di = d[im + k * N + l];
-                    y[k * N + l] = sr * dr + si * di;
-                    y[im + k * N + l] = si * dr - sr * di;
+                    const dr = d[k * n_lanes + l];
+                    const di = d[im + k * n_lanes + l];
+                    y[k * n_lanes + l] = sr * dr + si * di;
+                    y[im + k * n_lanes + l] = si * dr - sr * di;
                 }
                 var k: usize = n;
                 while (k > 0) {
                     k -= 1;
-                    var sr = y[k * N + l];
-                    var si = y[im + k * N + l];
+                    var sr = y[k * n_lanes + l];
+                    var si = y[im + k * n_lanes + l];
                     for (x[t.lp + k]..x[t.lp + k + 1]) |p| {
                         const r: usize = x[t.li + p];
-                        const vr = lx[p * N + l];
-                        const vi = lx[li + p * N + l];
-                        sr -= vr * y[r * N + l] + vi * y[im + r * N + l];
-                        si -= vr * y[im + r * N + l] - vi * y[r * N + l];
+                        const vr = lx[p * n_lanes + l];
+                        const vi = lx[li + p * n_lanes + l];
+                        sr -= vr * y[r * n_lanes + l] + vi * y[im + r * n_lanes + l];
+                        si -= vr * y[im + r * n_lanes + l] - vi * y[r * n_lanes + l];
                     }
-                    y[k * N + l] = sr;
-                    y[im + k * N + l] = si;
+                    y[k * n_lanes + l] = sr;
+                    y[im + k * n_lanes + l] = si;
                 }
                 for (0..n) |r| {
                     const k2: usize = x[t.pinv + r];
-                    out[r * N + l] = y[k2 * N + l];
-                    out[im + r * N + l] = y[im + k2 * N + l];
+                    out[r * n_lanes + l] = y[k2 * n_lanes + l];
+                    out[im + r * n_lanes + l] = y[im + k2 * n_lanes + l];
                 }
                 return;
             }
             for (0..n) |r| {
                 const k: usize = x[t.pinv + r];
-                y[k * N + l] = rhs[r * N + l];
-                y[im + k * N + l] = rhs[im + r * N + l];
+                y[k * n_lanes + l] = rhs[r * n_lanes + l];
+                y[im + k * n_lanes + l] = rhs[im + r * n_lanes + l];
             }
             for (0..n) |k| {
-                const sr = y[k * N + l];
-                const si = y[im + k * N + l];
+                const sr = y[k * n_lanes + l];
+                const si = y[im + k * n_lanes + l];
                 for (x[t.lp + k]..x[t.lp + k + 1]) |p| {
                     const r: usize = x[t.li + p];
-                    const vr = lx[p * N + l];
-                    const vi = lx[li + p * N + l];
-                    y[r * N + l] -= vr * sr - vi * si;
-                    y[im + r * N + l] -= vr * si + vi * sr;
+                    const vr = lx[p * n_lanes + l];
+                    const vi = lx[li + p * n_lanes + l];
+                    y[r * n_lanes + l] -= vr * sr - vi * si;
+                    y[im + r * n_lanes + l] -= vr * si + vi * sr;
                 }
             }
             var k: usize = n;
             while (k > 0) {
                 k -= 1;
-                const yr = y[k * N + l];
-                const yi = y[im + k * N + l];
-                const dr = d[k * N + l];
-                const di = d[im + k * N + l];
+                const yr = y[k * n_lanes + l];
+                const yi = y[im + k * n_lanes + l];
+                const dr = d[k * n_lanes + l];
+                const di = d[im + k * n_lanes + l];
                 const sr = yr * dr - yi * di;
                 const si = yr * di + yi * dr;
-                y[k * N + l] = sr;
-                y[im + k * N + l] = si;
+                y[k * n_lanes + l] = sr;
+                y[im + k * n_lanes + l] = si;
                 for (x[t.up + k]..x[t.up + k + 1]) |p| {
                     const r: usize = x[t.ui + p];
-                    const vr = ux[p * N + l];
-                    const vi = ux[ui + p * N + l];
-                    y[r * N + l] -= vr * sr - vi * si;
-                    y[im + r * N + l] -= vr * si + vi * sr;
+                    const vr = ux[p * n_lanes + l];
+                    const vi = ux[ui + p * n_lanes + l];
+                    y[r * n_lanes + l] -= vr * sr - vi * si;
+                    y[im + r * n_lanes + l] -= vr * si + vi * sr;
                 }
             }
             for (0..n) |j| {
                 const c: usize = x[t.q + j];
-                out[c * N + l] = y[j * N + l];
-                out[im + c * N + l] = y[im + j * N + l];
+                out[c * n_lanes + l] = y[j * n_lanes + l];
+                out[im + c * n_lanes + l] = y[im + j * n_lanes + l];
             }
         }
 

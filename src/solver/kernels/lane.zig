@@ -284,63 +284,61 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `a` is A lane-major in pattern order (nnz rows); `w` is n rows of
         /// zeros on entry and on exit.
         pub fn refactor(t: LaneTab, x: P(u32), a: P(f64), lx: P(f64), ux: P(f64), udiag: P(f64), w: P(f64), n_lanes: usize, l: usize) bool {
-            const N: usize = n_lanes;
-            const L: usize = l;
             var bad = false;
             var nonfinite: u64 = 0;
             const inf = std.math.inf(f64);
             // `SparseLu.refactor`'s precheck: a fabricated pivot's slots
             // must still be zero.
-            for (0..t.n_void_slots) |v| if (a[@as(usize, x[t.void_slots + v]) * N + L] != 0) return true;
+            for (0..t.n_void_slots) |v| if (a[@as(usize, x[t.void_slots + v]) * n_lanes + l] != 0) return true;
             for (0..t.n) |k| {
                 const c = x[t.q + k];
-                for (x[t.col_ptr + c]..x[t.col_ptr + c + 1]) |p| w[@as(usize, x[t.prow + p]) * N + L] = a[p * N + L];
+                for (x[t.col_ptr + c]..x[t.col_ptr + c + 1]) |p| w[@as(usize, x[t.prow + p]) * n_lanes + l] = a[p * n_lanes + l];
                 for (x[t.up + k]..x[t.up + k + 1]) |p| {
                     const i: usize = x[t.ui + p];
-                    const uki = w[i * N + L];
-                    w[i * N + L] = 0;
-                    ux[p * N + L] = uki;
+                    const uki = w[i * n_lanes + l];
+                    w[i * n_lanes + l] = 0;
+                    ux[p * n_lanes + l] = uki;
                     nonfinite |= @as(u64, @bitCast(uki - uki));
-                    for (x[t.lp + i]..x[t.lp + i + 1]) |pl| w[@as(usize, x[t.li + pl]) * N + L] -= lx[pl * N + L] * uki;
+                    for (x[t.lp + i]..x[t.lp + i + 1]) |pl| w[@as(usize, x[t.li + pl]) * n_lanes + l] -= lx[pl * n_lanes + l] * uki;
                 }
                 if (x[t.flags + k] & void_bit != 0) {
                     // `SparseLu.refactorColumns`' fabricated pivot.
-                    udiag[k * N + L] = 1;
+                    udiag[k * n_lanes + l] = 1;
                     for (x[t.lp + k]..x[t.lp + k + 1]) |p| {
-                        lx[p * N + L] = 0;
-                        w[@as(usize, x[t.li + p]) * N + L] = 0;
+                        lx[p * n_lanes + l] = 0;
+                        w[@as(usize, x[t.li + p]) * n_lanes + l] = 0;
                     }
-                    w[k * N + L] = 0;
+                    w[k * n_lanes + l] = 0;
                     for (x[t.up + k]..x[t.up + k + 1]) |p| {
                         const i: usize = x[t.ui + p];
-                        for (x[t.lp + i]..x[t.lp + i + 1]) |pl| w[@as(usize, x[t.li + pl]) * N + L] = 0;
+                        for (x[t.lp + i]..x[t.lp + i + 1]) |pl| w[@as(usize, x[t.li + pl]) * n_lanes + l] = 0;
                     }
                     continue;
                 }
-                var d = w[k * N + L];
-                w[k * N + L] = 0;
+                var d = w[k * n_lanes + l];
+                w[k * n_lanes + l] = 0;
                 const dead = d == 0 or !(@abs(d) < inf);
                 bad = bad or dead;
                 if (dead) d = 1;
-                udiag[k * N + L] = d;
+                udiag[k * n_lanes + l] = d;
                 if (t.growth > 0 and x[t.flags + k] & scaled_bit == 0) {
                     var cbits: i64 = @bitCast(@abs(d));
                     for (x[t.lp + k]..x[t.lp + k + 1]) |p| {
                         const r: usize = x[t.li + p];
-                        const v = w[r * N + L];
-                        w[r * N + L] = 0;
+                        const v = w[r * n_lanes + l];
+                        w[r * n_lanes + l] = 0;
                         cbits = @max(cbits, @as(i64, @bitCast(@abs(v))));
-                        lx[p * N + L] = v / d;
+                        lx[p * n_lanes + l] = v / d;
                     }
                     const cmax: f64 = @bitCast(cbits);
                     bad = bad or !(@abs(d) >= t.growth * cmax);
                 } else {
                     for (x[t.lp + k]..x[t.lp + k + 1]) |p| {
                         const r: usize = x[t.li + p];
-                        const lv = w[r * N + L] / d;
+                        const lv = w[r * n_lanes + l] / d;
                         nonfinite |= @as(u64, @bitCast(lv - lv));
-                        lx[p * N + L] = lv;
-                        w[r * N + L] = 0;
+                        lx[p * n_lanes + l] = lv;
+                        w[r * n_lanes + l] = 0;
                     }
                 }
             }
@@ -349,7 +347,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
             var worst: u64 = 0;
             for (0..t.n) |k| {
                 if (x[t.flags + k] & scaled_bit != 0) continue;
-                for (x[t.lp + k]..x[t.lp + k + 1]) |p| worst = @max(worst, @as(u64, @bitCast(@abs(lx[p * N + L]))));
+                for (x[t.lp + k]..x[t.lp + k + 1]) |p| worst = @max(worst, @as(u64, @bitCast(@abs(lx[p * n_lanes + l]))));
             }
             return bad or !(@as(f64, @bitCast(worst)) <= t.wide);
         }
@@ -365,25 +363,23 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// when `neg` (the negation is exact, at the gather). `y` is n rows
         /// of scratch.
         pub fn luSolve(comptime neg: bool, t: LaneTab, x: P(u32), lx: P(f64), ux: P(f64), udiag: P(f64), rhs: P(f64), y: P(f64), out: P(f64), n_lanes: usize, l: usize) void {
-            const N = n_lanes;
-            const L = l;
-            for (0..t.n) |r| y[@as(usize, x[t.pinv + r]) * N + L] = if (neg) -rhs[r * N + L] else rhs[r * N + L];
+            for (0..t.n) |r| y[@as(usize, x[t.pinv + r]) * n_lanes + l] = if (neg) -rhs[r * n_lanes + l] else rhs[r * n_lanes + l];
             for (0..t.n) |k| {
-                const yk = y[k * N + L];
+                const yk = y[k * n_lanes + l];
                 if (yk != 0) for (x[t.lp + k]..x[t.lp + k + 1]) |p| {
-                    y[@as(usize, x[t.li + p]) * N + L] -= lx[p * N + L] * yk;
+                    y[@as(usize, x[t.li + p]) * n_lanes + l] -= lx[p * n_lanes + l] * yk;
                 };
             }
             var k: usize = t.n;
             while (k > 0) {
                 k -= 1;
-                const zk = y[k * N + L] / udiag[k * N + L];
-                y[k * N + L] = zk;
+                const zk = y[k * n_lanes + l] / udiag[k * n_lanes + l];
+                y[k * n_lanes + l] = zk;
                 if (zk != 0) for (x[t.up + k]..x[t.up + k + 1]) |p| {
-                    y[@as(usize, x[t.ui + p]) * N + L] -= ux[p * N + L] * zk;
+                    y[@as(usize, x[t.ui + p]) * n_lanes + l] -= ux[p * n_lanes + l] * zk;
                 };
             }
-            for (0..t.n) |j| out[@as(usize, x[t.q + j]) * N + L] = y[j * N + L];
+            for (0..t.n) |j| out[@as(usize, x[t.q + j]) * n_lanes + l] = y[j * n_lanes + l];
         }
 
         /// `newton_sys.loadGmin`'s diagonal form for row i of lane l:
@@ -392,10 +388,8 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// nothing, as the host's guard.
         pub fn gminRow(i: usize, gmin: f64, x: P(f64), rhs: P(f64), a: P(f64), diag: P(u32), n_lanes: usize, l: usize) void {
             if (!(gmin > 0)) return;
-            const N: usize = n_lanes;
-            const L: usize = l;
-            rhs[i * N + L] += gmin * x[i * N + L];
-            a[@as(usize, diag[i]) * N + L] += gmin;
+            rhs[i * n_lanes + l] += gmin * x[i * n_lanes + l];
+            a[@as(usize, diag[i]) * n_lanes + l] += gmin;
         }
 
         /// `converger.loadExtras` past the diagonal gmin, for lane l, after
@@ -408,16 +402,14 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// stepping's lambda (`op_ladder`'s holds scale with the sources),
         /// 1 otherwise, and value * 1 is value exactly.
         pub fn loadExtras(n_stamps: u32, stamps: P(GminStamp), gmin: f64, n_force: u32, force: P(ForceRow), scale: f64, x: P(f64), rhs: P(f64), a: P(f64), n_lanes: usize, l: usize) void {
-            const N: usize = n_lanes;
-            const L: usize = l;
             if (gmin > 0) {
-                for (0..n_stamps) |k| a[@as(usize, stamps[k].slot) * N + L] += gmin;
-                for (0..n_stamps) |k| rhs[@as(usize, stamps[k].row) * N + L] += gmin * x[@as(usize, stamps[k].col) * N + L];
+                for (0..n_stamps) |k| a[@as(usize, stamps[k].slot) * n_lanes + l] += gmin;
+                for (0..n_stamps) |k| rhs[@as(usize, stamps[k].row) * n_lanes + l] += gmin * x[@as(usize, stamps[k].col) * n_lanes + l];
             }
             for (0..n_force) |k| {
                 const f = force[k];
-                a[@as(usize, f.slot) * N + L] += force_g;
-                rhs[@as(usize, f.row) * N + L] += force_g * (x[@as(usize, f.row) * N + L] - f.value * scale);
+                a[@as(usize, f.slot) * n_lanes + l] += force_g;
+                rhs[@as(usize, f.row) * n_lanes + l] += force_g * (x[@as(usize, f.row) * n_lanes + l] - f.value * scale);
             }
         }
 
@@ -428,15 +420,13 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// once, one branch per lane per tick, so dx keeps today's bits.
         pub fn clampUpdate(n: u32, dx: P(f64), current_row: P(u8), dv: f64, n_lanes: usize, l: usize) bool {
             if (!(dv < std.math.inf(f64))) return false;
-            const N: usize = n_lanes;
-            const L: usize = l;
             var clamped = false;
             for (0..n) |i| {
                 if (current_row[i] != 0) continue;
-                const d = dx[i * N + L];
+                const d = dx[i * n_lanes + l];
                 const over = d > dv;
                 const under = d < -dv;
-                dx[i * N + L] = if (over) dv else if (under) -dv else d;
+                dx[i * n_lanes + l] = if (over) dv else if (under) -dv else d;
                 clamped = clamped or over or under;
             }
             return clamped;
@@ -445,16 +435,14 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `converger.updateAndNorm` at W = 1 for lane l: x_old = x,
         /// x += dx, the delta score. Same operations in the same order.
         pub fn updateNorm(n: u32, x: P(f64), dx: P(f64), x_old: P(f64), current_row: P(u8), reltol: f64, abstol: f64, vntol: f64, n_lanes: usize, l: usize) f64 {
-            const N: usize = n_lanes;
-            const L: usize = l;
             const inf = std.math.inf(f64);
             var worst: i64 = 0;
             for (0..n) |i| {
-                const xo = x[i * N + L];
-                const d = dx[i * N + L];
+                const xo = x[i * n_lanes + l];
+                const d = dx[i * n_lanes + l];
                 const xn = xo + d;
-                x_old[i * N + L] = xo;
-                x[i * N + L] = xn;
+                x_old[i * n_lanes + l] = xo;
+                x[i * n_lanes + l] = xn;
                 const tol = reltol * @max(@abs(xn), @abs(xo)) + (if (current_row[i] != 0) abstol else vntol);
                 const finite = @abs(xn) < inf and @abs(d) < inf;
                 const q = @abs(d) / tol;
@@ -473,12 +461,11 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// The row-scaled residual gate, including the finite gate used by
         /// shooting PSS. A NaN residual fails even with an infinite floor.
         pub fn residual(n: u32, opts: NewtonOpts, x: P(f64), rhs: P(f64), vals: P(f64), diag: P(u32), n_lanes: usize, l: usize) bool {
-            const N: usize = n_lanes;
             for (0..n) |i| {
-                const scale = @abs(vals[@as(usize, diag[i]) * N + l]);
+                const scale = @abs(vals[@as(usize, diag[i]) * n_lanes + l]);
                 const s: f64 = if (scale == 0) 1 else scale;
-                const tol = @max(opts.residual_tol, 10.0 * s * (opts.reltol * @abs(x[i * N + l]) + opts.vntol));
-                if (!(@abs(rhs[i * N + l]) <= tol)) return false;
+                const tol = @max(opts.residual_tol, 10.0 * s * (opts.reltol * @abs(x[i * n_lanes + l]) + opts.vntol));
+                if (!(@abs(rhs[i * n_lanes + l]) <= tol)) return false;
             }
             return true;
         }
@@ -486,14 +473,13 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// `plausibleLimit` for lane l: the runaway bound read off the
         /// solve's first assembly (x, residual f, matrix values).
         pub fn plausibleLimit(n: u32, x: P(f64), f: P(f64), vals: P(f64), diag: P(u32), n_lanes: usize, l: usize) f64 {
-            const N: usize = n_lanes;
             var g: f64 = 1;
-            for (0..n) |i| g = @max(g, @abs(vals[@as(usize, diag[i]) * N + l]));
+            for (0..n) |i| g = @max(g, @abs(vals[@as(usize, diag[i]) * n_lanes + l]));
             var xm: u64 = 0;
             var fm: u64 = 0;
             for (0..n) |i| {
-                xm = @max(xm, @as(u64, @bitCast(@abs(x[i * N + l]))));
-                fm = @max(fm, @as(u64, @bitCast(@abs(f[i * N + l]))));
+                xm = @max(xm, @as(u64, @bitCast(@abs(x[i * n_lanes + l]))));
+                fm = @max(fm, @as(u64, @bitCast(@abs(f[i * n_lanes + l]))));
             }
             const scale = @min(@max(@as(f64, @bitCast(xm)), @as(f64, @bitCast(fm)) * g), 1e18);
             return if (!(1e3 * scale > x_plausible)) x_plausible else 1e3 * scale;
@@ -505,17 +491,15 @@ pub fn Bodies(comptime P: fn (type) type) type {
         /// q1/q2 are the ring's logical slots 1 and 2 (`ring` physical
         /// slots via `perm`).
         pub fn companionRow(i: usize, method: u8, ag0: f64, ag1: f64, ag2: f64, rhs: P(f64), q: P(f64), ring: P(f64), perm: P(u8), n_hist: u32, n: u32, i_prev: P(f64), n_lanes: usize, l: usize) void {
-            const N: usize = n_lanes;
-            const L: usize = l;
-            const s1: usize = perm[L * n_hist + 1];
-            const s2: usize = perm[L * n_hist + 2];
-            const a = q[i * N + L];
-            const b = ring[(s1 * n + i) * N + L];
+            const s1: usize = perm[l * n_hist + 1];
+            const s2: usize = perm[l * n_hist + 2];
+            const a = q[i * n_lanes + l];
+            const b = ring[(s1 * n + i) * n_lanes + l];
             const d = ag0 * (a - b);
-            const base = rhs[i * N + L] + d;
-            rhs[i * N + L] = switch (method) {
-                1 => base - ag1 * i_prev[i * N + L],
-                2 => base - ag2 * (b - ring[(s2 * n + i) * N + L]),
+            const base = rhs[i * n_lanes + l] + d;
+            rhs[i * n_lanes + l] = switch (method) {
+                1 => base - ag1 * i_prev[i * n_lanes + l],
+                2 => base - ag2 * (b - ring[(s2 * n + i) * n_lanes + l]),
                 else => base,
             };
         }
