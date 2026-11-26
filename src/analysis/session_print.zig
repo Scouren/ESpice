@@ -7,8 +7,6 @@
 //!
 //! Contents:
 //! - `print`
-//! - `containsComponent`
-//! - `printQuery`
 
 const std = @import("std");
 const session = @import("session.zig");
@@ -45,7 +43,7 @@ pub fn print(self: *const Session, writer: *std.Io.Writer, options: PrintOptions
     defer a.free(continuations);
     var components: usize = 0;
     for (self.rows.items(.component), 0..) |component, i|
-        if (component == i and self.containsComponent(options.scope, component)) {
+        if (component == i and containsComponent(self, options.scope, component)) {
             components += 1;
         };
     try writer.print("Problem: {d} requested queries, {d} total queries, {d} components\n", .{ self.outputs.items.len, self.rows.len, components });
@@ -65,7 +63,7 @@ pub fn print(self: *const Session, writer: *std.Io.Writer, options: PrintOptions
         fill[c] += 1;
     }
     for (self.rows.items(.component), 0..) |component, i| {
-        if (component != i or !self.containsComponent(options.scope, component)) continue;
+        if (component != i or !containsComponent(self, options.scope, component)) continue;
         components -= 1;
         continuations[0] = components != 0;
         try writer.print("{s} Component {d}\n", .{ connector(options.ascii, components == 0), component });
@@ -76,17 +74,23 @@ pub fn print(self: *const Session, writer: *std.Io.Writer, options: PrintOptions
         }
         for (rows) |j| {
             if (!self.contains(options.scope, j) or !self.rows.items(.requested)[j]) continue;
-            try self.printQuery(writer, j, 1, j == last_query, continuations, next[0..n_next], seen, options.ascii);
+            try printQuery(self, writer, j, 1, j == last_query, continuations, next[0..n_next], seen, options.ascii);
         }
         // A scope naming an implicit prerequisite still shows that query.
         if (options.scope == .query) {
             const j = @backingInt(options.scope.query);
-            if (!seen[j]) try self.printQuery(writer, j, 1, j == last_query, continuations, next[0..n_next], seen, options.ascii);
+            if (!seen[j]) try printQuery(self, writer, j, 1, j == last_query, continuations, next[0..n_next], seen, options.ascii);
         }
     }
 }
 
-pub fn containsComponent(self: *const Session, scope: Scope, component: u32) bool {
+// ---- private ----
+
+fn connector(ascii: bool, last: bool) []const u8 {
+    return if (ascii) (if (last) "`--" else "|--") else (if (last) "└──" else "├──");
+}
+
+fn containsComponent(self: *const Session, scope: Scope, component: u32) bool {
     return switch (scope) {
         .all => true,
         .component => |c| component == c,
@@ -94,7 +98,7 @@ pub fn containsComponent(self: *const Session, scope: Scope, component: u32) boo
     };
 }
 
-pub fn printQuery(self: *const Session, writer: *std.Io.Writer, i: usize, depth: usize, last: bool, continuations: []bool, next: []const QueryId, seen: []bool, ascii: bool) !void {
+fn printQuery(self: *const Session, writer: *std.Io.Writer, i: usize, depth: usize, last: bool, continuations: []bool, next: []const QueryId, seen: []bool, ascii: bool) !void {
     const q = try self.info(@fromBackingInt(@intCast(i)));
     for (continuations[0..depth]) |continues|
         try writer.writeAll(if (!continues) "    " else if (ascii) "|   " else "│   ");
@@ -116,11 +120,5 @@ pub fn printQuery(self: *const Session, writer: *std.Io.Writer, i: usize, depth:
     if (seen[i]) return;
     seen[i] = true;
     continuations[depth] = !last;
-    if (q.dependency) |dep| try self.printQuery(writer, @backingInt(dep), depth + 1, true, continuations, next, seen, ascii);
-}
-
-// ---- private ----
-
-fn connector(ascii: bool, last: bool) []const u8 {
-    return if (ascii) (if (last) "`--" else "|--") else (if (last) "└──" else "├──");
+    if (q.dependency) |dep| try printQuery(self, writer, @backingInt(dep), depth + 1, true, continuations, next, seen, ascii);
 }

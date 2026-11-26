@@ -69,7 +69,7 @@ pub const Config = struct {
     /// Lanes per GPU batch at most.
     gpu_lane_cap: u32 = 16384,
     /// The share of a GPU lane batch's points the device keeps; the CPU
-    /// workers run the rest beside it (`Session.shareWithHost`, 05 5.3b).
+    /// workers run the rest beside it (`session_sched.shareWithHost`, 05 5.3b).
     /// The facade sets it from `gpu_lanes.share`; 1 keeps every point.
     gpu_share: f64 = 1,
     /// Operating points and `.dc` sweeps batch as GPU lanes too (06 6.9);

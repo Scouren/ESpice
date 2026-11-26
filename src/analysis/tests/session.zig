@@ -880,7 +880,7 @@ test "lane batches preserve checkpoint scheduling and only gather completion qua
         .{ .cpu = true, .gpu = false, .quantum = .completion },
         .{ .cpu = false, .gpu = true, .quantum = .checkpoint },
         .{ .cpu = false, .gpu = true, .quantum = .completion },
-        // Half the batch's rows to the CPU workers (`Session.shareWithHost`).
+        // Half the batch's rows to the CPU workers (`session_sched.shareWithHost`).
         .{ .cpu = false, .gpu = true, .quantum = .completion, .share = 0.5 },
     };
     var expected_status: [values.len]Status = undefined;

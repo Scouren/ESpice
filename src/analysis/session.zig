@@ -7,13 +7,13 @@
 //! Contents (every `pub` name, the Session methods included): `Failure`,
 //! `PointError`, `QueryId`, `Status`, `terminal`, `Scope`, `Limits`,
 //! `Preview`, `PrintOptions`, `QueryInfo`, `Advance`, `Session`, `append`,
-//! `appendAt`, `JobRef`, `intern`, `jobAt`, `kindAt`, `opKey`, `addRow`,
-//! `markFinal`, `final`, `refuse`, `addTemplate`, `makeExecutor`, `gather`,
-//! `peerOf`, `lead`, `gpuLaned`, `staticWide`, `gatherWide`, `shareWithHost`,
-//! `settlePeers`, `launch`, `settle`, `laneDone`, `assemble`, `readerDone`,
-//! `releaseIfRead`, `advanceReady`, `event`, `requeue`, `nextReady`,
+//! `appendAt`, `intern`, `jobAt`, `kindAt`, `opKey`, `addRow`,
+//! `markFinal`, `final`, `refuse`, `addTemplate`, `gather`,
+//! `lead`,
+//! `settlePeers`, `launch`, `settle`, `assemble`, `readerDone`,
+//! `advanceReady`, `event`, `requeue`, `nextReady`,
 //! `follow`, `followOne`, `runAll`, `advance`, `advanceDone`, `print`,
-//! `containsComponent`, `printQuery`, `init`, `markLastTemplateReader`,
+//! `init`, `markLastTemplateReader`,
 //! `StreamOpener`, `streamTo`, `deinit`, `count`, `index`, `effectiveStatus`,
 //! `info`, `validateScope`, `contains`, `ready`, `readyCount`,
 //! `readyQueries`, `validateReady`, `templateOf`, `finished`, `released`,
@@ -177,7 +177,6 @@ pub const Session = struct {
     /// `session_build.zig`.
     pub const append = session_build.append;
     pub const appendAt = session_build.appendAt;
-    pub const JobRef = session_build.JobRef;
     pub const intern = session_build.intern;
     pub const jobAt = session_build.jobAt;
     pub const kindAt = session_build.kindAt;
@@ -188,21 +187,13 @@ pub const Session = struct {
     pub const refuse = session_build.refuse;
     pub const addTemplate = session_build.addTemplate;
     /// `session_sched.zig`.
-    pub const makeExecutor = session_sched.makeExecutor;
     pub const gather = session_sched.gather;
-    pub const peerOf = session_sched.peerOf;
     pub const lead = session_sched.lead;
-    pub const gpuLaned = session_sched.gpuLaned;
-    pub const staticWide = session_sched.staticWide;
-    pub const gatherWide = session_sched.gatherWide;
-    pub const shareWithHost = session_sched.shareWithHost;
     pub const settlePeers = session_sched.settlePeers;
     pub const launch = session_sched.launch;
     pub const settle = session_sched.settle;
-    pub const laneDone = session_sched.laneDone;
     pub const assemble = session_sched.assemble;
     pub const readerDone = session_sched.readerDone;
-    pub const releaseIfRead = session_sched.releaseIfRead;
     pub const advanceReady = session_sched.advanceReady;
     pub const event = session_sched.event;
     pub const requeue = session_sched.requeue;
@@ -214,8 +205,6 @@ pub const Session = struct {
     pub const advanceDone = session_sched.advanceDone;
     /// `session_print.zig`.
     pub const print = session_print.print;
-    pub const containsComponent = session_print.containsComponent;
-    pub const printQuery = session_print.printQuery;
 
     /// An empty session. Allocates nothing; `topology` and `deck` must
     /// outlive it.
