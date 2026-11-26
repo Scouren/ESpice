@@ -13,7 +13,6 @@
 //! - `pub const lu_kernels = @import("kernels/lu.zig")`
 //! - `pub const dense_lu = @import("dense_lu.zig")`
 //! - `pub const freq_solve = @import("freq_solve.zig")`
-//! - `pub const fft = @import("fft.zig")`
 //! - `pub const gmres = @import("gmres.zig")`
 //! - `pub const gcrodr = @import("gcrodr.zig")`
 //! - `pub const converger = @import("converger.zig")`
@@ -28,7 +27,6 @@ pub const direct = @import("direct.zig");
 pub const lu_kernels = @import("kernels/lu.zig");
 pub const dense_lu = @import("dense_lu.zig");
 pub const freq_solve = @import("freq_solve.zig");
-pub const fft = @import("fft.zig");
 pub const gmres = @import("gmres.zig");
 pub const gcrodr = @import("gcrodr.zig");
 pub const converger = @import("converger.zig");

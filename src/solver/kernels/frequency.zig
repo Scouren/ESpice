@@ -256,7 +256,8 @@ pub fn Bodies(comptime P: fn (type) type) type {
 }
 
 /// Maps each source slot to its four positions in the stacked CSC.
-/// Caller supplies 4*nnz indices. Mirrors freq_solve.StackedPoints.
+/// Caller supplies 4*nnz indices, in the stacked order of
+/// `freq_solve_tests.zig`'s `StackedPoints` fixture.
 pub fn positions(src_col_ptr: []const u32, out: []u32) void {
     const n = src_col_ptr.len - 1;
     const nnz = src_col_ptr[n];
