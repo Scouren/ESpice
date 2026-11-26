@@ -15,6 +15,7 @@
 //!   - `pub fn init(n: u32, m: u32) error{ InvalidKrylovShape, Overflow }!Layout`
 //! - `pub const State = extern struct`
 //! - `pub fn Bodies(comptime P: fn (type) type) type`
+//! - `pub inline fn dot16(left: anytype, lbase: u64, lstride: u64, right: anytype, rbase: u64, rstride: u64, count: u64) f64`
 //!     - `pub fn start(s: Shape, states: P(State), b: P(f64), x: P(f64), input: P(f64), point: u64) Request`
 //!     - `pub fn advance(s: Shape, layout: Layout, states: P(State), b: P(f64), x: P(f64), work: P(f64), input: P(f64), output: P(f64), point: u64) Request`
 
@@ -157,18 +158,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
         }
 
         fn dot(a: Vec, b: Vec, n: u64, count: u64, point: u64) f64 {
-            var acc: [16]f64 = @splat(0);
-            var i: u64 = 0;
-            while (i + 16 <= n) : (i += 16) {
-                for (&acc, 0..) |*value, j| value.* += get(a, i + j, count, point) * get(b, i + j, count, point);
-            }
-            var tail: f64 = 0;
-            while (i < n) : (i += 1) tail += get(a, i, count, point) * get(b, i, count, point);
-            var width: usize = 8;
-            while (width > 0) : (width /= 2) {
-                for (0..width) |j| acc[j] += acc[width + j];
-            }
-            return acc[0] + tail;
+            return dot16(a.ptr, a.start * count + point, count, b.ptr, b.start * count + point, count, n);
         }
 
         fn norm(v: Vec, n: u64, count: u64, point: u64) f64 {
@@ -324,6 +314,25 @@ pub fn Bodies(comptime P: fn (type) type) type {
             return afterUpdate(s, layout, state, work, x, input, point);
         }
     };
+}
+
+/// core.numerics.dot's fixed sixteen-accumulator reduction over strided
+/// vectors: sum of left[lbase + i * lstride] * right[rbase + i * rstride]
+/// for i < count. Sixteen running sums, then the tail, folded in halves:
+/// the same bits on the host and in a GPU kernel, whatever the strides.
+pub inline fn dot16(left: anytype, lbase: u64, lstride: u64, right: anytype, rbase: u64, rstride: u64, count: u64) f64 {
+    var acc: [16]f64 = @splat(0);
+    var i: u64 = 0;
+    while (i + 16 <= count) : (i += 16) {
+        for (&acc, 0..) |*value, j| value.* += left[lbase + (i + j) * lstride] * right[rbase + (i + j) * rstride];
+    }
+    var tail: f64 = 0;
+    while (i < count) : (i += 1) tail += left[lbase + i * lstride] * right[rbase + i * rstride];
+    var width: usize = 8;
+    while (width > 0) : (width /= 2) {
+        for (0..width) |j| acc[j] += acc[width + j];
+    }
+    return acc[0] + tail;
 }
 
 // ---- private ----
