@@ -65,9 +65,7 @@ pub const Replay = struct {
     /// pivot fails: zero or non-finite, or below `growth_limit` times
     /// its column max (`scaled_pivot` steps excepted).
     pub inline fn column(r: Replay, w: []f64, k: usize, nonfinite: *u64, mult: *f64) bool {
-        return r.columnAfter(w, k, nonfinite, mult, struct {
-            inline fn wait(_: @This(), _: u32) void {}
-        }{});
+        return r.columnAfter(w, k, nonfinite, mult, NoWait{});
     }
 
     /// `column`, calling `ready.wait(i)` before it reads L[:,i] for
