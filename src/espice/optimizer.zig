@@ -9,6 +9,7 @@
 //! Contents:
 //! - `pub fn runPending(self: *Problem) !void`
 //! - `pub fn tangentable(self: *const Problem, job: Query) bool`
+//! - `pub fn allTangentable(self: *const Problem, template: []const Query) bool`
 //! - `pub fn evaluateRows(self: *Problem, rows: core.Variants, template: []const Query, direct: bool, guess: []const f64, values: []f64, first: ?*std.ArrayList(f64)) !void`
 
 const std = @import("std");
@@ -18,6 +19,7 @@ const core = @import("core");
 const frontend = @import("frontend");
 const output = @import("output");
 const Problem = @import("Problem.zig");
+const tangentBlock = @import("points.zig").block;
 const wcd = @import("wcd.zig");
 const requests = core.query;
 const Query = requests.Query;
@@ -51,6 +53,15 @@ pub fn tangentable(self: *const Problem, job: Query) bool {
             !c.needs_tran_op and c.vpi == null and self.session.config.backend == .cpu,
         else => false,
     };
+}
+
+/// Whether a round over `template` can run only its point and take the
+/// others from tangent rows: every query is `tangentable`, and tangents are
+/// not switched off (`ZP_NO_TANGENTS`). True for an empty template.
+pub fn allTangentable(self: *const Problem, template: []const Query) bool {
+    if (self.session.config.knobs.no_tangents) return false;
+    for (template) |job| if (!tangentable(self, job)) return false;
+    return true;
 }
 
 /// Every `.meas` card's value at each row of `rows` into `values`,
@@ -105,14 +116,10 @@ pub fn evaluateRows(self: *Problem, rows: core.Variants, template: []const Query
         var res = try session.result(id);
         if (direct) {
             // Block p of the sweep: its own points, or row p's prediction.
-            // A transient keeps its tangent rows apart (`Result.tangents`,
-            // as `points.block` reads them); a `.dc` sweep holds them inline.
+            // A transient keeps its tangent rows apart (`Result.tangents`),
+            // which `points.block` reads; a `.dc` sweep holds them inline.
             if (res.tangents.len != 0) {
-                if (p != 0) {
-                    const n = res.npoints * res.varnames.len;
-                    res.data = res.tangents[(p - 1) * n ..][0..n];
-                    res.measured = &.{};
-                }
+                res = try tangentBlock(&session, id, p);
                 res.tangents = &.{};
             } else {
                 res.npoints /= count;
@@ -151,9 +158,7 @@ fn optimize(self: *Problem) !void {
             // DC and transient goals take their Jacobian from the trial
             // point's own run (`Dc.tangents`, `Tran.tangents`), so every
             // round is batched.
-            const direct = !self.session.config.knobs.no_tangents and for (template.items) |job| {
-                if (!tangentable(self, job)) break false;
-            } else true;
+            const direct = allTangentable(self, template.items);
             const lm = &self.optimization[base];
             if (base == 0) for (t.initial, t.spec.dels, t.names) |x0, del, name| if (t.options.stepOverreach(x0, del)) |ratio|
                 std.log.warn("optimize {s}: {s} = {e} is far below PARMIN = {e}, so its finite-difference step is {d:.0}x the value and can land on a bound; set PARMIN near the parameter's scale", .{ t.spec.name, name, x0, t.options.parmin, ratio });

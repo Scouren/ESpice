@@ -168,8 +168,9 @@ pub fn main(init: std.process.Init) !u8 {
         return usageFail();
     }
     // With kernels in the build the default is `auto`, which prices each
-    // query and stays on the CPU, silently, unless the GPU pays.
-    const backend: problem.Request = if (cli.emir_path != null) .cpu else cli.backend orelse if (problem.gpu_available) .auto else .cpu;
+    // query and stays on the CPU, silently, unless the GPU pays. `--emir`
+    // runs on the CPU: `Problem.init` sees to it (`config.emirOnCpu`).
+    const backend: problem.Request = cli.backend orelse if (problem.gpu_available) .auto else .cpu;
     if (cli.max_parallel == 0) cli.max_parallel = autoJobs();
     if (cli.tangents.items.len == 0) cli.point.tangent_step = 0 else if (cli.point.tangent_step == 0) cli.point.tangent_step = 1e-6;
     // One per process: VerA's VPI is process-global.

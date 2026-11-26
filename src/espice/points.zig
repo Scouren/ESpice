@@ -10,13 +10,16 @@
 //! - `pub fn setParams(self: *Problem, names: []const []const u8, values: []const f64) !void`
 //! - `pub fn appendPoints(self: *Problem, values: []const f64, count: usize, options: requests.PointOptions) !QueryId`
 //! - `pub fn checkPoint(self: *const Problem, point: requests.PointOptions) error{UnknownMeasure}!void`
-//! - `pub fn tangentDeck(self: *Problem, jobs: []Query, h: f64, steps: [][]const f64) !void`
+//! - `pub fn tangentDeck(self: *Problem, scratch: Allocator, jobs: []Query, h: f64, steps: [][]const f64) !void`
+//! - `pub fn keepSteps(self: *Problem, id: QueryId, steps: []const f64) Allocator.Error!void`
+//! - `pub fn freeTangentSteps(self: *Problem) void`
 //! - `pub fn solveWarmOp(self: *Problem, jobs: []const Query) !void`
 //! - `pub fn pointMeasures(self: *const Problem, first: QueryId, names: []const []const u8, out: []f64, reasons: []Reason) !void`
 //! - `pub fn releasePoints(self: *Problem, first: QueryId, count: usize) !void`
 //! - `pub fn pointTangents(self: *const Problem, first: QueryId, count: usize, names: []const []const u8, out: []f64) !void`
 //! - `pub fn variantOf(job: Query) ?u32`
 //! - `pub fn tempOf(job: Query) ?f64`
+//! - `pub fn trialOf(variants: core.Variants, job: Query) ?u64`
 //! - `pub fn block(session: *const Session, id: QueryId, k: usize) !output.Result`
 
 const std = @import("std");
@@ -155,7 +158,7 @@ pub fn appendPoints(self: *Problem, values: []const f64, count: usize, options: 
             break :failed 0;
         };
         const row = deck.variants.count() - 1;
-        const rows: []const u32 = if (tangent and refused[i] == null) try tangentRows(self, tuning, point_values, options.tangent_step, &steps[i]) else &.{};
+        const rows: []const u32 = if (tangent and refused[i] == null) try tangentRows(self, scratch, tuning, point_values, options.tangent_step, &steps[i]) else &.{};
         if (rows.len == 0) steps[i] = &.{};
         for (template_jobs, jobs[i * j ..][0..j], templates[i * j ..][0..j]) |job, *copy, *t| {
             copy.* = job;
@@ -177,9 +180,7 @@ pub fn appendPoints(self: *Problem, values: []const f64, count: usize, options: 
     for (refused, 0..) |r, i| if (r) |err| for (ids[i * j ..][0..j]) |id| self.session.refuse(id, err) catch unreachable;
     // A point owns its OP: nothing appended later reads either.
     for (ids) |id| self.session.markFinal(id) catch unreachable;
-    if (tangent) for (jobs, ids, 0..) |job, id, k| if (job == .tran and steps[k / j].len != 0) {
-        try self.tangent_steps.put(self.arena.allocator(), id, steps[k / j]);
-    };
+    if (tangent) for (jobs, ids, 0..) |job, id, k| if (job == .tran and steps[k / j].len != 0) try keepSteps(self, id, steps[k / j]);
     assert(ids.len == count * j);
     return ids[0];
 }
@@ -192,21 +193,45 @@ pub fn checkPoint(self: *const Problem, point: requests.PointOptions) error{Unkn
 
 /// Gives each transient of `jobs` one tangent row per live parameter at its
 /// nominal value, moved by `h` as `appendPoints` moves it, and its steps in
-/// `steps`. `error.NoLiveParameters` without live parameters,
+/// `steps`. The rows and the steps live in `scratch`, which must outlive
+/// the append of `jobs`. `error.NoLiveParameters` without live parameters,
 /// `error.TangentsUnavailable` for a transient that cannot integrate them.
 /// Asserts that `steps` is as long as `jobs`.
-pub fn tangentDeck(self: *Problem, jobs: []Query, h: f64, steps: [][]const f64) !void {
+pub fn tangentDeck(self: *Problem, scratch: Allocator, jobs: []Query, h: f64, steps: [][]const f64) !void {
     assert(steps.len == jobs.len);
     assert(h > 0);
     const tuning = self.prepared.tuning orelse return error.NoLiveParameters;
-    const values = try self.arena.allocator().alloc(f64, self.live.len);
+    const values = try scratch.alloc(f64, self.live.len);
     for (values, self.live) |*v, k| v.* = tuning.values[k];
     const current = self.session.template;
     defer self.session.template = current;
     for (jobs, steps) |*job, *s| if (job.* == .tran) {
         if (!optimizer.tangentable(self, job.*)) return error.TangentsUnavailable;
-        job.tran.tangents = try tangentRows(self, tuning, values, h, s);
+        job.tran.tangents = try tangentRows(self, scratch, tuning, values, h, s);
     };
+}
+
+/// Keeps a copy of `steps`, the tangent steps of transient `id`, in
+/// `Problem.tangent_steps` until `releasePoints` or `freeTangentSteps`
+/// frees it. All-or-nothing. Asserts one step per live parameter and that
+/// `id` has none kept yet.
+pub fn keepSteps(self: *Problem, id: QueryId, steps: []const f64) Allocator.Error!void {
+    assert(steps.len == self.live.len);
+    assert(!self.tangent_steps.contains(id));
+    try self.tangent_steps.ensureUnusedCapacity(self.gpa, 1);
+    self.tangent_steps.putAssumeCapacity(id, try self.gpa.dupe(f64, steps));
+}
+
+/// Frees every kept tangent step table and the map itself: `Problem.deinit`'s
+/// part, and `Problem.init`'s when it fails after keeping some.
+pub fn freeTangentSteps(self: *Problem) void {
+    var freed: usize = 0;
+    var it = self.tangent_steps.valueIterator();
+    while (it.next()) |steps| : (freed += 1) self.gpa.free(steps.*);
+    assert(freed == self.tangent_steps.count());
+    self.tangent_steps.deinit(self.gpa);
+    self.tangent_steps = .empty;
+    assert(self.tangent_steps.count() == 0);
 }
 
 /// Solves the template's nominal operating point into `Deck.warm_op`, once,
@@ -232,8 +257,7 @@ pub fn solveWarmOp(self: *Problem, jobs: []const Query) !void {
     tol.warm_op = false;
     tol.variant = null;
     tol.temp_c = null;
-    var deck = self.prepared.deck;
-    var session = Session.init(self.query_memory.allocator(), self.io, &self.prepared.circuit, &deck, self.session.config);
+    var session = Session.init(self.query_memory.allocator(), self.io, &self.prepared.circuit, &self.prepared.deck, self.session.config);
     defer session.deinit();
     var id: [1]QueryId = undefined;
     _ = try session.append(&.{.{ .op = .{ .tol = tol, .tran_op = tran_op } }}, &id);
@@ -297,7 +321,7 @@ pub fn releasePoints(self: *Problem, first: QueryId, count: usize) !void {
     while (k > ends[0]) {
         k -= 1;
         try self.session.release(outputs[k]);
-        _ = self.tangent_steps.remove(outputs[k]);
+        if (self.tangent_steps.fetchRemove(outputs[k])) |kept| self.gpa.free(kept.value);
     }
     assert(k == ends[0]);
     for (outputs[ends[0]..ends[count]]) |id| {
@@ -367,6 +391,23 @@ pub fn tempOf(job: Query) ?f64 {
     };
 }
 
+/// The Monte Carlo trial number `job` runs, read off its row of `variants`:
+/// the row's kind is `monte` and its label is the trial alone (`monte=3`).
+/// Null for the nominal circuit, for a row of any other kind (a `.step`
+/// over a parameter named `monte` is no trial), and for a trial of an
+/// `.alter` run (`alter=1, monte=3`), whose statistics need a run label
+/// that neither the printed block nor `espice-measures/1` has. Asserts
+/// that a trial row's axis is its trial number, a whole number from 0.
+pub fn trialOf(variants: core.Variants, job: Query) ?u64 {
+    const v = variantOf(job) orelse return null;
+    if (variants.kindAt(v) != .monte) return null;
+    if (!std.mem.startsWith(u8, variants.labelAt(v), "monte=")) return null;
+    const axis = variants.axisAt(v);
+    assert(axis >= 0);
+    assert(axis == @trunc(axis));
+    return @intFromFloat(axis);
+}
+
 /// Block `k` of query `id`'s result: its own run at 0, else the prediction
 /// at its `k`-th tangent row (`Result.tangents`). Asserts that the result
 /// holds that row.
@@ -386,16 +427,15 @@ pub fn block(session: *const Session, id: QueryId, k: usize) !output.Result {
 
 /// One variant row per live parameter of the point at `values`, that
 /// parameter moved by `h`·|value| (`h` at 0), and the steps into `steps.*`;
-/// a row `set_params` refuses gets a NaN step. Both live in the Problem's
-/// arena: the queries hold the rows.
-fn tangentRows(self: *Problem, tuning: Tuning, values: []const f64, h: f64, steps: *[]const f64) ![]const u32 {
+/// a row `set_params` refuses gets a NaN step. Both live in `scratch`: the
+/// session copies the rows with the query it appends, and the caller keeps
+/// the steps with `keepSteps`.
+fn tangentRows(self: *Problem, scratch: Allocator, tuning: Tuning, values: []const f64, h: f64, steps: *[]const f64) ![]const u32 {
     assert(values.len == self.live.len);
-    const arena = self.arena.allocator();
     const deck = &self.prepared.deck;
-    const rows = try arena.alloc(u32, values.len);
-    const dp = try arena.alloc(f64, values.len);
-    const moved = try arena.dupe(f64, values);
-    defer arena.free(moved);
+    const rows = try scratch.alloc(u32, values.len);
+    const dp = try scratch.alloc(f64, values.len);
+    const moved = try scratch.dupe(f64, values);
     for (rows, dp, 0..) |*row, *d, k| {
         d.* = if (values[k] == 0) h else h * @abs(values[k]);
         moved[k] = values[k] + d.*;

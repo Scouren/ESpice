@@ -66,9 +66,7 @@ pub fn worstCase(self: *Problem) !void {
             if (!@import("builtin").is_test) std.log.err(".wcd: {s}: no nominal {t} analysis runs the card", .{ deck.measures[spec.measure].name, kind });
             return error.UnsupportedCard;
         }
-        const direct = !self.session.config.knobs.no_tangents and for (template.items) |job| {
-            if (!optimizer.tangentable(self, job)) break false;
-        } else true;
+        const direct = optimizer.allTangentable(self, template.items);
         run.* = .{ .form = try core.form.Form.init(arena, @intCast(d), .{ .maxiter = w.spec.maxiter, .tol = w.spec.tol }), .sims = 0 };
         const form = &run.form;
         while (form.points().len != 0) {

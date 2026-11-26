@@ -31,6 +31,7 @@
 //! - `pub const release_points = points.releasePoints`
 //! - `pub const point_tangents = points.pointTangents`
 //! - `pub fn lane_width(self: *const Problem) u32`
+//! - `pub fn live_count(self: *const Problem) usize`
 //! - `pub fn advance(self: *Problem, id: QueryId) !Advance`
 //! - `pub fn advance_ready(self: *Problem, ids: []const QueryId, limits: Limits, events: []Advance) !usize`
 //! - `pub fn run_all(self: *Problem) !void`
@@ -311,7 +312,9 @@ threads: analysis.Threads,
 /// The solver workspaces sweep points hand on (`ExecutionConfig.ws_pool`).
 ws_pool: analysis.WsPool,
 /// Each transient appended with `PointOptions.tangent_step`: the step of
-/// each live parameter its tangent rows took (`point_tangents`).
+/// each live parameter its tangent rows took (`point_tangents`). The map
+/// and each table are in `gpa` (`points.keepSteps`), freed when the point
+/// is released.
 tangent_steps: std.AutoHashMapUnmanaged(QueryId, []const f64) = .empty,
 /// Bit v of `point_rows`: `append_points` made variant row v for a point
 /// (its own row or a tangent row), so nothing else reads it. Of
@@ -347,10 +350,11 @@ const Run = struct { session: Session, next_output: usize = 0 };
 ///
 /// Fails on a netlist error, a backend the build lacks, zero
 /// `max_parallel` (`error.InvalidConcurrency`), an unknown
-/// `point.abort_measure` (`error.UnknownMeasure`), or a query the output
-/// format cannot hold. Caller owns the result and frees it with `deinit`.
+/// `point.abort_measure` (`error.UnknownMeasure`), `point.emir` with an
+/// explicit GPU (`error.EmirNeedsCpu`), or a query the output format cannot
+/// hold. Caller owns the result and frees it with `deinit`.
 pub fn init(gpa: Allocator, io: std.Io, given: Options) !*Problem {
-    const options = config.threadsFromEnv(given);
+    const options = try config.emirOnCpu(config.threadsFromEnv(given));
     config.printLevers(options.timing_in_depth);
     var lap = lapStart(io, options.timing_in_depth);
     if (options.max_parallel == 0) return error.InvalidConcurrency;
@@ -462,12 +466,11 @@ pub fn init(gpa: Allocator, io: std.Io, given: Options) !*Problem {
     // `tangent_step` on the deck's own transients: tangent rows at the
     // nominal live values, which `print_tangents` reads.
     const steps = try scratch.alloc([]const f64, jobs.len);
-    if (point.tangent_step > 0) try points.tangentDeck(self, jobs, point.tangent_step, steps);
+    if (point.tangent_step > 0) try points.tangentDeck(self, scratch, jobs, point.tangent_step, steps);
     const ids = try scratch.alloc(QueryId, jobs.len);
     _ = try self.append_queries(jobs, ids);
-    if (point.tangent_step > 0) for (jobs, ids, steps) |job, id, s| if (job == .tran) {
-        try self.tangent_steps.put(arena, id, s);
-    };
+    errdefer points.freeTangentSteps(self);
+    if (point.tangent_step > 0) for (jobs, ids, steps) |job, id, s| if (job == .tran) try points.keepSteps(self, id, s);
 
     // One session per variant run with its own topology.
     self.runs = try arena.alloc(Run, self.prepared.runs.len);
@@ -493,6 +496,7 @@ pub fn deinit(self: *Problem) void {
     const gpa = self.gpa;
     for (self.runs) |*run| run.session.deinit();
     self.released.deinit(gpa);
+    points.freeTangentSteps(self);
     self.point_rows.deinit(gpa);
     self.freed_rows.deinit(gpa);
     self.session.deinit();
@@ -613,6 +617,13 @@ pub fn emir_file(self: *const Problem) ?[]const u8 {
 /// Problem's backend (`analysis.batchWidth`). Advisory.
 pub fn lane_width(self: *const Problem) u32 {
     return analysis.batchWidth(self.session.config);
+}
+
+/// How many values `append_points` takes per point: the number of
+/// `Options.live_params`, 0 without any.
+pub fn live_count(self: *const Problem) usize {
+    assert(self.live.len == self.live_names.len);
+    return self.live.len;
 }
 
 /// Runs one quantum of `id`, or of its first unfinished prerequisite, then

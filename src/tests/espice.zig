@@ -3984,3 +3984,88 @@ test "a sweep names a source, never the .param of the same name (P3-056)" {
         try t.expectApproxEqAbs(@as(f64, 5), row[try columnIndex(r, "v(b)")], 1e-12);
     }
 }
+
+test "Monte Carlo statistics count trials by their row's kind, never by a parameter's name" {
+    // Oracle: the deck. A `.step` over a parameter that happens to be named
+    // `monte` runs three sizing points and no Monte Carlo trial, so there is
+    // no statistics block; each point's delay is R C ln 2 (hand derivation).
+    // Red at b788538d: the three points were read as trials (`n: 3`),
+    // because their plot names hold "(monte=" (confirmed by deck run).
+    var text: std.Io.Writer.Allocating = .init(t.allocator);
+    defer text.deinit();
+    var json: std.Io.Writer.Allocating = .init(t.allocator);
+    defer json.deinit();
+    const source = "step named monte\n.param monte=1k\nV1 in 0 PWL(0 0 1p 1)\nR1 in out {monte}\nC1 out 0 1n\n.tran 10n 6u\n.step param monte list 1k 2k 3k\n.meas tran tc WHEN v(out)=0.5 RISE=1\n.end\n";
+    try measuresJson(.{ .bytes = .{ .data = source, .origin = "stepmonte.sp" } }, &text, &json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json.written(), .{});
+    defer parsed.deinit();
+    const results = jsonResults(parsed);
+    try t.expectEqual(@as(usize, 3), results.len);
+    for (results, [_]f64{ 1e3, 2e3, 3e3 }) |r, rv| try t.expectApproxEqRel(rv * 1e-9 * @log(2.0), jsonFloat(r.object.get("value").?), 1e-3);
+    try t.expectEqual(@as(usize, 0), parsed.value.object.get("statistics").?.array.items.len);
+    try t.expect(std.mem.indexOf(u8, text.written(), "Monte Carlo statistics") == null);
+}
+
+test "--emir (#237): a .step temp point's document carries the temperature it ran at" {
+    // Oracle: the deck's own `.step` values, and Ohm's law at each. tc1 =
+    // 0.01 makes R = 1k (1 + 0.01 (T - 27)): 980 ohm at 25 degC, 1580 ohm
+    // at 85 degC, so the current says which temperature the point ran at.
+    // Red at b788538d: `"temp": null` in both documents (confirmed by deck
+    // run).
+    const source = "emir step temp\nV1 in 0 dc 2\nR1 in 0 1k tc1=0.01\n.tran 1n 20n\n.step temp list 25 85\n.end\n";
+    var run = try emirRun(source, 1, .{ 0, 0 });
+    defer run.deinit();
+    try t.expectEqual(@as(usize, 2), run.docs.items.len);
+    for (run.docs.items, [_]f64{ 25, 85 }, [_]f64{ 980, 1580 }) |doc, temp, r| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, doc, .{});
+        defer parsed.deinit();
+        for (parsed.value.object.get("terminals").?.array.items) |term| {
+            const sign: f64 = if (std.mem.eql(u8, "p", term.object.get("terminal").?.string)) 1 else -1;
+            try t.expectApproxEqRel(sign * 2 / r, emirField(term, "avg"), 1e-9);
+        }
+        try t.expectEqual(false, parsed.value.object.get("temp").? == .null);
+        try t.expectEqual(temp, jsonFloat(parsed.value.object.get("temp").?));
+    }
+}
+
+test "Options.point.emir forces the CPU backend, as a deck emirfile does" {
+    // Oracle: `PointOptions.emir`'s contract (terminal currents are read off
+    // the host device batches, so the run is a CPU run) and the deck-side
+    // control, which already holds. Red at b788538d: `.auto` stayed for the
+    // option (confirmed by run, CD-2).
+    const body = "d5\nV1 in 0 dc 2\nR1 in 0 1k\n.tran 1n 20n\n";
+    const by_deck = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = body ++ ".options emirfile=\"d5.json\"\n.end\n", .origin = "d5.sp" } }, .backend = .{ .backend = .auto } });
+    defer by_deck.deinit();
+    try t.expectEqual(api.Request.cpu, by_deck.session.config.backend);
+    const by_option = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = body ++ ".end\n", .origin = "d5.sp" } }, .backend = .{ .backend = .auto }, .point = .{ .emir = true } });
+    defer by_option.deinit();
+    try t.expectEqual(api.Request.cpu, by_option.session.config.backend);
+    // An explicit GPU cannot serve it: refused before anything is built.
+    try t.expectError(error.EmirNeedsCpu, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = body ++ ".end\n", .origin = "d5.sp" } }, .backend = .{ .backend = .auto, .gpu_explicit = true }, .point = .{ .emir = true } }));
+}
+
+test "release_points: released points leave the Problem arena the size it was, with and without tangent_step" {
+    // Oracle: a metamorphic relation. Tangent rows are released with their
+    // point, so 35 released batches add as many arena bytes with
+    // `tangent_step` as without. Red at b788538d: 0 bytes without, 52682
+    // with (confirmed by run, CD-2).
+    var grown: [2]usize = undefined;
+    for (&grown, [_]f64{ 0, 1e-6 }) |*out, step| {
+        const p = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = abort_deck, .origin = "batches.sp" } }, .live_params = &.{"rv"} });
+        defer p.deinit();
+        var rows: [50]f64 = undefined;
+        for (&rows, 0..) |*r, k| r.* = 1e3 * (1 + 0.01 * @as(f64, @floatFromInt(k)));
+        var values: [rows.len]f64 = undefined;
+        var why: [rows.len]api.Problem.Reason = undefined;
+        var early: usize = 0;
+        for (0..40) |b| {
+            const first = try p.append_points(&rows, rows.len, .{ .measures_only = true, .early_stop = true, .tangent_step = step });
+            try p.run_all();
+            try p.point_measures(first, &.{"tpd"}, &values, &why);
+            try p.release_points(first, rows.len);
+            if (b == 4) early = p.arena.queryCapacity();
+        }
+        out.* = p.arena.queryCapacity() - early;
+    }
+    try t.expectEqual(grown[0], grown[1]);
+}
