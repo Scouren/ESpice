@@ -6,7 +6,7 @@
 //! Contents:
 //! - `pub const session`, `ExecutionConfig`, `Knobs`, `validateBackend`, `batchWidth`
 //! - `pub const ThreadPool`, `Threads`, `WsPool`, `GpuDriver`, `gpu_available`
-//! - `pub const gpu_lanes`, `driver_test_hooks`, `machine`, `Machine`, `schemaOf`, `mosra`, `calibrate`
+//! - `pub const gpu_lanes`, `driver_test_hooks`, `machine`, `Machine`, `schemaOf`, `calibrate`
 
 /// The query graph and its scheduler (`Session`).
 pub const session = @import("session.zig");
@@ -43,8 +43,6 @@ pub const machine = @import("machine.zig");
 pub const Machine = @import("machine.zig").Machine;
 /// `espice calibrate`'s measurements (`gpu/calibrate.zig`).
 pub const calibrate = @import("gpu/calibrate.zig");
-/// HSPICE MOSRA level 1 aging over a stress transient.
-pub const mosra = @import("post/mosra.zig");
 /// The result shape of a query, without running it.
 pub const schemaOf = session.schemaOf;
 
@@ -75,7 +73,6 @@ test {
     _ = @import("tests/integration.zig");
     _ = @import("tests/jacobian.zig");
     _ = @import("tests/certify.zig");
-    _ = @import("post/mosra.zig");
     _ = @import("post/opvars.zig");
     _ = @import("Circuit.zig");
     _ = @import("certify.zig");

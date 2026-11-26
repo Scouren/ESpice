@@ -8,7 +8,7 @@
 //!
 //! Contents:
 //! - `pub const gpa: std.mem.Allocator`
-//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `qz`, `sss`, `form`, `testing`, `perf`, `expr`
+//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `qz`, `sss`, `form`, `mosra`, `testing`, `perf`, `expr`
 //! - deck (`deck.zig`): `Deck`, `Ic`, `AcOverride`, `NoiseGap`, `Topology`, `Temper`, `Variants`, `QueryBindings`,
 //!   `SaveOp`, `Mosra`, `MosraModel`, `Stim`, `Soa`, `SoaLimit`, `OpVar`
 //! - measures (`measure_card.zig`): `Measure`, `MeasureClause`, `GoalBound`,
@@ -50,6 +50,8 @@ pub const qz = @import("qz.zig");
 pub const sss = @import("sss.zig");
 /// First-order reliability: a spec's worst-case distance (`.wcd`, #240).
 pub const form = @import("form.zig");
+/// HSPICE MOSRA level 1 aging over a stress transient's rows.
+pub const mosra = @import("mosra.zig");
 /// Test support: the allocator every allocation-failure sweep runs over.
 pub const testing = @import("testing.zig");
 /// The performance levers under evaluation (`ESPICE_PERF`).
@@ -134,6 +136,7 @@ test {
     _ = qz;
     _ = sss;
     _ = form;
+    _ = mosra;
     _ = perf;
     _ = expr;
     _ = design;
