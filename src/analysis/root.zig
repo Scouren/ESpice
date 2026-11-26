@@ -91,7 +91,6 @@ test {
     _ = @import("sweep/mc.zig");
     _ = @import("sweep/sens.zig");
     _ = @import("dc/xf.zig");
-    _ = @import("eigen/qz.zig");
     _ = @import("eigen/arnoldi.zig");
     _ = @import("par_eval.zig");
     _ = @import("session.zig");

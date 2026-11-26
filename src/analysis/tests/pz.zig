@@ -1,5 +1,5 @@
 //! QR eigenvalue unit tests behind the pole-zero analysis, plus the in-file
-//! tests of the QZ and the pole-zero driver. Oracles: matrices built with
+//! tests of the pole-zero driver. Oracles: matrices built with
 //! known eigenvalues (real, complex pairs, defective), and for
 //! `hessenbergReduce` the zeroed subdiagonal plus the unreduced matrix's
 //! trace (the eigenvalue sum).
@@ -166,7 +166,6 @@ test "eigenvaluesQR: defective zero eigenvalue converges" {
 }
 
 test {
-    // The in-file tests of the QZ and the pole-zero driver.
-    _ = @import("../eigen/qz.zig");
+    // The in-file tests of the pole-zero driver.
     _ = @import("../eigen/pz.zig");
 }

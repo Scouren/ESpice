@@ -16,7 +16,7 @@
 //! Poles are s = 1/λ for the eigenvalues λ of A = −G⁻¹C, found by dense
 //! Hessenberg reduction and Francis double-shift QR (core/eigen.zig). Zeros are the
 //! finite generalized eigenvalues of the numerator pencil itself, by QZ
-//! (qz.zig). That pencil is singular at s = 0 whenever the transfer has a
+//! (core/qz.zig). That pencil is singular at s = 0 whenever the transfer has a
 //! zero there, and its roots at infinity form a defective block. Through A
 //! that block comes back as roundoff eigenvalues scattered as far from zero
 //! as genuine ones; the QZ sees each of its roots as a vanishing diagonal of
@@ -43,7 +43,7 @@ const root = @import("../types.zig");
 const dense_lu = @import("solver").dense_lu;
 const freq_solve = @import("solver").freq_solve;
 const qr = @import("core").eigen;
-const qz = @import("qz.zig");
+const qz = @import("core").qz;
 const pz_sparse = @import("pz_sparse.zig");
 const sparseRoots = pz_sparse.sparseRoots;
 const Pencil = pz_sparse.Pencil;
