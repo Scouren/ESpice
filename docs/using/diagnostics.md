@@ -80,6 +80,7 @@ Error: bad_short.sp: VoltageSourceLoop
 | `MissingPortNumber` | the deck's `portnum` numbers skip one: ports run 1 to N |
 | `DuplicatePortNumber` | a third V card on one `portnum`; two make a [balanced port](analyses.md#sp) |
 | `UnbalancedPort` | a balanced port's two V cards differ in z0 or n− |
+| `UnmodelledAcSensitivity` | an `.acmatch` or `.sens ... ac` variation block names a parameter whose AC derivative is not modelled: one of a device whose small-signal entries depend on frequency (a delay or transmission line), or one with an `ac=` value. The line before it, tagged `[ac-unmodelled]`, names it. A default listing leaves such a parameter out with one warning under the same tag |
 
 ```text
 error: analysis: .tf v(b) V9: AnalysisSourceNotFound
@@ -94,9 +95,17 @@ Error: bad_source.sp: AnalysisSourceNotFound
 | `TimestepTooSmall` | the transient step fell below its minimum without converging: a discontinuity too sharp for the tolerances, or a model misbehaving |
 | `OpDidNotConverge` | the operating point failed even after gmin and source stepping |
 | `HbDidNotConverge`, `QpssDidNotConverge`, `PzDidNotConverge`, `EnvelopeDidNotConverge`, `PacDidNotConverge` | the named analysis did not converge |
-| `MatexDidNotConverge` | a `.matex` step needed a Krylov space larger than its limit, or came out non-finite (stiffness beyond the exponential integrator); run `.tran` instead |
+| `MatexDidNotConverge` | a `.matex` step needed a Krylov space larger than its limit, or came out non-finite (stiffness beyond the exponential integrator), or the march ended short of the stop time; run `.tran` instead |
+| `MatexNonlinearCircuit` | `.matex` on a circuit with a device whose stamp moves with the solution (a diode, a transistor), that keeps a delay history or that runs a digital engine: MATEX integrates a linear circuit only; run `.tran` instead |
+| `DigitalDeviceUnsupported` | a device type with a digital engine in an analysis that rewinds time or linearizes about an orbit (`.pss`, `.qpss`, `.hb`, `.envelope` and the periodic small-signal analyses); the warning before it names the type |
+| `EmirNeedsCpu` | `--emir` (or `Options.point.emir`) with an explicitly requested GPU backend: terminal currents are read on the CPU |
 | `OscillatorDidNotStart` | an autonomous `.pss` or `.hb` found no oscillation |
 | `NoPeriodicSteadyState` | an autonomous `.pss` or `.hb` started oscillating but its shooting found no periodic orbit. The line before it gives the residual and the swing's factor per period over the start-up: below 1, the oscillation decays to its operating point and has no steady state to publish |
+
+`.pac` and `.pxf` about a `.pss` whose shooting did not converge still run,
+on its last period: they print `Warning: pac: shooting did not converge; the
+transfer is about its last period` (or `pxf:`) and add ` (PSS not converged)`
+to the plot name, as `.pnoise` does.
 
 For convergence trouble:
 
@@ -128,6 +137,11 @@ carries on. The exit status is unaffected:
 ```text
 Error: measure  t50 : out of interval
 ```
+
+A `.meas` card that reads a device operating-point variable (`@m1[gm]`)
+has no tangent. `--tangents` prints, for that card,
+`d(<card>)/d(<param>): OpVarTangentUnavailable (...)`, and the optimizer and
+`.wcd` take their Jacobian by finite differences for that analysis.
 
 ## Verilog-A loading
 
