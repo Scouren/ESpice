@@ -74,10 +74,8 @@ pub fn solve(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, options: Op
     // an always-on shunt moves every solution off ngspice's (voltage_divider
     // by 2.5e-9) and settles a floating bridge on a common mode ngspice
     // never picks.
-    const plain = newtonRun(ckt, ws, x, options.tol, hold, 0.0, &.{}, null, !options.warm_start) catch |e| switch (e) {
-        error.SingularMatrix => null,
-        else => return e, // Only a singular Jacobian moves on to the next rung.
-    };
+    // Only a singular Jacobian (null) moves on to the next rung.
+    const plain = try newtonRun(ckt, ws, x, options.tol, hold, 0.0, &.{}, null, !options.warm_start);
     return afterPlain(ckt, ws, x, options, hold, plain);
 }
 
@@ -97,10 +95,8 @@ pub fn afterPlain(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, option
     if (try gminStepping(ckt, ws, x, options, hold, x_good, &total)) return .{ .converged = true, .iterations = total };
     try sourceStepping(ckt, ws, x, options, hold, x_good, &total);
 
-    const final = newtonRun(ckt, ws, x, options.tol, hold, 0.0, &.{}, null, false) catch |e| switch (e) {
-        error.SingularMatrix => failed,
-        else => return e, // Only a singular Jacobian moves on to JFNK.
-    };
+    // Only a singular Jacobian moves on to JFNK.
+    const final = (try newtonRun(ckt, ws, x, options.tol, hold, 0.0, &.{}, null, false)) orelse failed;
     total +|= final.iterations;
     if (final.converged) return .{ .converged = true, .iterations = total };
 
@@ -186,14 +182,10 @@ fn gminStepping(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, options:
         const tried = gmin_val;
         ckt.setHomotopy(gmin_val, 1.0);
         try ckt.computeBaseline();
-        var refused = false;
-        const r = newtonRun(ckt, ws, x, options.tol, hold, gmin_val, stamps, options.tol.itl2, !have_good) catch |e| switch (e) {
-            error.SingularMatrix => blk: {
-                refused = true;
-                break :blk failed;
-            },
-            else => return e, // Only a singular Jacobian is a failed step.
-        };
+        // Only a singular Jacobian is a failed step.
+        const got = try newtonRun(ckt, ws, x, options.tol, hold, gmin_val, stamps, options.tol.itl2, !have_good);
+        const refused = got == null;
+        const r = got orelse failed;
         total.* +|= r.iterations;
         if (ws.knobs.opdbg) std.debug.print("ladder: gmin={e:.3} conv={} it={d}\n", .{ gmin_val, r.converged, r.iterations });
         if (!r.converged) {
@@ -210,10 +202,10 @@ fn gminStepping(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, options:
                 // must not carry the shunt.
                 ckt.setHomotopy(gtarget, 1.0);
                 try ckt.computeBaseline();
-                const clean = newtonRun(ckt, ws, x, options.tol, hold, 0.0, &.{}, null, false) catch |err| switch (err) {
+                const clean = (newtonRun(ckt, ws, x, options.tol, hold, 0.0, &.{}, null, false) catch |err| switch (err) {
                     error.QueryCancelled, error.OutOfMemory => return err,
-                    else => failed, // A numerical failure ends the ladder.
-                };
+                    else => null, // A numerical failure ends the ladder.
+                }) orelse failed;
                 total.* +|= clean.iterations;
                 if (clean.converged) return true;
                 break;
@@ -256,13 +248,11 @@ fn sourceStepping(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, option
         ckt.setHomotopy(options.tol.gmin, lambda);
         try ckt.rebuildBaseline();
         for (scaled, hold) |*s, h| s.value = h.value * lambda;
-        var sr = newtonRun(ckt, ws, x, options.tol, scaled, 0.0, &.{}, options.tol.itl2, lambda_good < 0.0) catch |e| switch (e) {
-            error.SingularMatrix => failed,
-            else => { // Only a singular Jacobian is a failed step; the rest unwinds the sources.
-                try restoreSources(ckt, options);
-                return e;
-            },
-        };
+        var sr = (newtonRun(ckt, ws, x, options.tol, scaled, 0.0, &.{}, options.tol.itl2, lambda_good < 0.0) catch |e| {
+            // Only a singular Jacobian is a failed step; the rest unwinds the sources.
+            try restoreSources(ckt, options);
+            return e;
+        }) orelse failed;
         total.* +|= sr.iterations;
         if (ws.knobs.opdbg) std.debug.print("ladder: src lambda={e:.3} conv={} it={d}\n", .{ lambda, sr.converged, sr.iterations });
         if (!sr.converged and lambda_good < 0.0) {
@@ -313,10 +303,8 @@ fn sourcesOffGmin(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, option
     op.coldStart(ckt, x);
     var g = options.tol.gmin * 1e10;
     for (0..11) |i| {
-        const r = newtonRun(ckt, ws, x, options.tol, hold, g, stamps, options.tol.itl2, i == 0) catch |e| switch (e) {
-            error.SingularMatrix => failed,
-            else => return e, // Only a singular Jacobian is a failed step.
-        };
+        // Only a singular Jacobian is a failed step.
+        const r = (try newtonRun(ckt, ws, x, options.tol, hold, g, stamps, options.tol.itl2, i == 0)) orelse failed;
         total.* +|= r.iterations;
         if (ws.knobs.opdbg) std.debug.print("ladder: src-off gmin={e:.3} conv={} it={d}\n", .{ g, r.converged, r.iterations });
         if (!r.converged) return false;
@@ -376,10 +364,10 @@ fn transientOp(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, options: 
     defer gpa.free(floating);
 
     const held = if (floating.len > 0) floating else hold;
-    return newtonRun(ckt, ws, x, options.tol, held, 0.0, &.{}, null, false) catch |err| switch (err) {
+    return (newtonRun(ckt, ws, x, options.tol, held, 0.0, &.{}, null, false) catch |err| switch (err) {
         error.QueryCancelled, error.OutOfMemory => return err,
-        else => failed, // A numerical failure fails this rung.
-    };
+        else => null, // A numerical failure fails this rung.
+    }) orelse failed;
 }
 
 /// A hold at its value in `x` on one row of every floating component of the
@@ -450,11 +438,16 @@ fn findRoot(parent: []u32, start: u32) u32 {
 /// itl2 (CKTdcTrcvMaxIter, cktop.c:194 and the source-stepping NIiter
 /// calls). `init_fix` marks a solve from the cold start, which ngspice runs
 /// in MODEINITJCT until a rung's first success switches it to continuemode.
-fn newtonRun(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, tol: converger.Tolerances, hold: []const Force, gmin: f64, stamps: []const converger.GminStamp, max_iter: ?u16, init_fix: bool) !converger.Result {
+/// Null when the LU refused the matrix (a singular Jacobian); every other
+/// error is returned.
+fn newtonRun(ckt: *root.Circuit, ws: *converger.Workspace, x: []f64, tol: converger.Tolerances, hold: []const Force, gmin: f64, stamps: []const converger.GminStamp, max_iter: ?u16, init_fix: bool) !?converger.Result {
     var copts = converger.optionsFromTolerances(tol, max_iter);
     copts.gmin = gmin;
     copts.gmin_stamps = stamps;
     copts.init_fix = init_fix;
     copts.force = hold;
-    return converger.run(ckt, ws, x, 0, copts, root.EvalHook{});
+    return converger.run(ckt, ws, x, 0, copts, root.EvalHook{}) catch |e| switch (e) {
+        error.SingularMatrix => null,
+        else => e,
+    };
 }
