@@ -8,7 +8,7 @@
 //!
 //! Contents:
 //! - `pub const gpa: std.mem.Allocator`
-//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `fft`, `sss`, `form`, `testing`, `perf`, `expr`
+//! - namespaces: `numerics`, `query`, `validate`, `lm`, `bisect`, `eigen`, `qz`, `fft`, `sss`, `form`, `mosra`, `testing`, `perf`, `expr`
 //! - deck (`deck.zig`): `Deck`, `Ic`, `AcOverride`, `NoiseGap`, `Topology`, `Temper`, `Variants`, `QueryBindings`,
 //!   `SaveOp`, `Mosra`, `MosraModel`, `Stim`, `Soa`, `SoaLimit`, `OpVar`
 //! - measures (`measure_card.zig`): `Measure`, `MeasureClause`, `GoalBound`,
@@ -44,12 +44,16 @@ pub const lm = @import("lm.zig");
 pub const bisect = @import("bisect.zig");
 /// Dense real eigenvalues (balance, Hessenberg, Francis QR).
 pub const eigen = @import("eigen.zig");
+/// Finite generalized eigenvalues of a dense real pencil (QZ), for `.pz`'s zeros.
+pub const qz = @import("qz.zig");
 /// Radix-2 FFT over split real and imaginary planes, in place.
 pub const fft = @import("fft.zig");
 /// Scaled-sigma sampling: the failure-rate fit over sigma scales (#239).
 pub const sss = @import("sss.zig");
 /// First-order reliability: a spec's worst-case distance (`.wcd`, #240).
 pub const form = @import("form.zig");
+/// HSPICE MOSRA level 1 aging over a stress transient's rows.
+pub const mosra = @import("mosra.zig");
 /// Test support: the allocator every allocation-failure sweep runs over.
 pub const testing = @import("testing.zig");
 /// The performance levers under evaluation (`ESPICE_PERF`).
@@ -131,9 +135,11 @@ test {
     _ = lm;
     _ = bisect;
     _ = eigen;
+    _ = qz;
     _ = fft;
     _ = sss;
     _ = form;
+    _ = mosra;
     _ = perf;
     _ = expr;
     _ = design;

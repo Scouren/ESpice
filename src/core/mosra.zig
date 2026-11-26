@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const core = @import("core");
+const core = @import("root.zig");
 
 /// What `age` returns, allocated in its arena.
 pub const Aged = struct {

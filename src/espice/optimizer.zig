@@ -212,7 +212,7 @@ fn age(self: *Problem) !void {
     _ = try session.append(&.{.{ .tran = m.tran }}, &id);
     try session.runAll(.{ .max_parallel = self.limits.max_parallel, .quantum = .completion });
     if (session.failure()) |err| return err;
-    const aged = try analysis.mosra.age(arena, m, try session.result(id[0]));
+    const aged = try core.mosra.age(arena, m, try session.result(id[0]));
     if (m.aged_runs) self.prepared.deck.variants.values = aged.values;
     self.aged = true;
     try self.delivery.publish(self.io, .{ .title = deck.title, .result = aged.table });

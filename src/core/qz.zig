@@ -16,9 +16,9 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
-const num = @import("core").numerics;
+const num = @import("numerics.zig");
 const Complex = num.Complex;
-const Eigs = @import("core").eigen.Eigs;
+const Eigs = @import("eigen.zig").Eigs;
 
 const eps = std.math.floatEps(f64);
 

@@ -696,7 +696,7 @@ const DividerTests = struct {
         @memset(warm_x, 0);
         for ([_]?[]const f64{ null, warm_x }, &rows) |warm, *pass_rows| {
             var setup: R2Lanes = .{ .ref = refs[try paramIndex(refs, "r", 3000)], .values = &values, .nominal = 3000 };
-            try lanes.solveLanes(ckt, &setup, 0, &probes, pass_rows, &results, converger.optionsFromTolerances(.{}, null), .{}, warm, gpa);
+            try lanes.solveLanes(ckt, &setup, 0, &probes, pass_rows, &results, converger.optionsFromTolerances(.{}, null), .{}, warm, &.{}, gpa);
             try t.expectEqual(@as(u32, 1), setup.restores);
             for (values, results, pass_rows) |r2, r, v| {
                 try t.expect(r.converged);
@@ -721,7 +721,7 @@ const DividerTests = struct {
         var one = converger.optionsFromTolerances(.{}, null);
         one.max_iter = 1;
         var setup: R2Lanes = .{ .ref = refs[try paramIndex(refs, "r", 3000)], .values = &values, .nominal = 3000 };
-        try lanes.solveLanes(ckt, &setup, 0, &probes, &rows, &results, one, .{}, null, gpa);
+        try lanes.solveLanes(ckt, &setup, 0, &probes, &rows, &results, one, .{}, null, &.{}, gpa);
         for (values, results, rows) |r2, r, v| {
             try t.expect(r.converged);
             try t.expectApproxEqRel(10 * r2 / (1000 + r2), v, 1e-9);

@@ -25,7 +25,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const num = @import("core").numerics;
 const qr = @import("core").eigen;
-const dense_lu = @import("solver").dense_lu;
+const dense_lu = @import("dense_lu.zig");
 const Complex = num.Complex;
 
 /// A Ritz pair is converged when ‖Ay − θy‖ ≤ tol·|θ|.

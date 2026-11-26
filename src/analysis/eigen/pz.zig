@@ -16,7 +16,7 @@
 //! Poles are s = 1/λ for the eigenvalues λ of A = −G⁻¹C, found by dense
 //! Hessenberg reduction and Francis double-shift QR (core/eigen.zig). Zeros are the
 //! finite generalized eigenvalues of the numerator pencil itself, by QZ
-//! (qz.zig). That pencil is singular at s = 0 whenever the transfer has a
+//! (core/qz.zig). That pencil is singular at s = 0 whenever the transfer has a
 //! zero there, and its roots at infinity form a defective block. Through A
 //! that block comes back as roundoff eigenvalues scattered as far from zero
 //! as genuine ones; the QZ sees each of its roots as a vanishing diagonal of
@@ -43,7 +43,7 @@ const root = @import("../types.zig");
 const dense_lu = @import("solver").dense_lu;
 const freq_solve = @import("solver").freq_solve;
 const qr = @import("core").eigen;
-const qz = @import("qz.zig");
+const qz = @import("core").qz;
 const pz_sparse = @import("pz_sparse.zig");
 const sparseRoots = pz_sparse.sparseRoots;
 const Pencil = pz_sparse.Pencil;
@@ -92,86 +92,6 @@ const Work = struct {
     sol: []f64,
     piv: []u32,
     eigs: []Complex,
-};
-
-/// Test fixture (`sparse pz` test): a bridged RC ladder of `stages` nodes, a gyrator every 40th node (an
-/// inductor out of the next node's capacitor, so complex poles), loaded at
-/// the far end and driven by a voltage source: row-major dense G and C plus
-/// the same pencil on a CSC pattern. Unknowns: GROUND, the nodes 1..stages,
-/// the source node, its branch row. `ac_coupled` feeds node 1 through a
-/// series capacitor, a transfer zero at the origin.
-const TestLadder = struct {
-    n: usize,
-    g: []f64,
-    c: []f64,
-    col_ptr: []u32,
-    row_idx: []u32,
-    gv: []f64,
-    cv: []f64,
-
-    fn init(gpa: std.mem.Allocator, stages: usize, ac_coupled: bool) !TestLadder {
-        const n = stages + 3;
-        const src = stages + 1;
-        const br = stages + 2;
-        const g = try gpa.alloc(f64, n * n);
-        const c = try gpa.alloc(f64, n * n);
-        @memset(g, 0);
-        @memset(c, 0);
-        const two = struct {
-            fn add(m: []f64, nn: usize, a: usize, b: usize, v: f64) void {
-                m[a * nn + a] += v;
-                m[b * nn + b] += v;
-                m[a * nn + b] -= v;
-                m[b * nn + a] -= v;
-            }
-        };
-        g[0] = 1;
-        g[src * n + br] = 1;
-        g[br * n + src] = 1;
-        if (ac_coupled) two.add(c, n, src, 1, 2) else two.add(g, n, src, 1, 1);
-        g[stages * n + stages] += 0.5;
-        for (1..stages + 1) |k| {
-            const kf: f64 = @floatFromInt(k);
-            c[k * n + k] += 1 + @mod(kf * 37, 11) / 10;
-            if (k < stages) two.add(g, n, k, k + 1, 1 + @mod(kf * 13, 7) / 5);
-            if (k % 7 == 0 and k + 3 <= stages) two.add(c, n, k, k + 3, 0.05 + @mod(kf * 29, 13) / 50);
-            if (k % 40 == 0 and k < stages) {
-                g[k * n + k + 1] += 0.7;
-                g[(k + 1) * n + k] -= 0.7;
-            }
-        }
-        var nnz: usize = 0;
-        for (0..n) |j| for (0..n) |i| {
-            if (g[i * n + j] != 0 or c[i * n + j] != 0) nnz += 1;
-        };
-        const col_ptr = try gpa.alloc(u32, n + 1);
-        const row_idx = try gpa.alloc(u32, nnz);
-        const gv = try gpa.alloc(f64, nnz + 1);
-        const cv = try gpa.alloc(f64, nnz + 1);
-        var k: usize = 0;
-        for (0..n) |j| {
-            col_ptr[j] = @intCast(k);
-            for (0..n) |i| if (g[i * n + j] != 0 or c[i * n + j] != 0) {
-                row_idx[k] = @intCast(i);
-                gv[k] = g[i * n + j];
-                cv[k] = c[i * n + j];
-                k += 1;
-            };
-        }
-        col_ptr[n] = @intCast(k);
-        gv[nnz] = 0;
-        cv[nnz] = 0;
-        return .{ .n = n, .g = g, .c = c, .col_ptr = col_ptr, .row_idx = row_idx, .gv = gv, .cv = cv };
-    }
-
-    fn deinit(self: TestLadder, gpa: std.mem.Allocator) void {
-        gpa.free(self.g);
-        gpa.free(self.c);
-        gpa.free(self.col_ptr);
-        gpa.free(self.row_idx);
-        gpa.free(self.gv);
-        gpa.free(self.cv);
-    }
 };
 
 /// Contract entry: the roots at ctx.x_op, complex, in one of two layouts.
@@ -424,56 +344,113 @@ fn plotName(a: std.mem.Allocator, res: Roots, want: Options.Want) ![]const u8 {
     };
 }
 
-/// det of a dense row-major n×n copy, by elimination with partial pivoting.
-fn testDet(comptime n: usize, m0: [n * n]f64) f64 {
-    var m = m0;
-    var det: f64 = 1;
-    for (0..n) |c| {
-        var p = c;
-        for (c + 1..n) |r| if (@abs(m[r * n + c]) > @abs(m[p * n + c])) {
-            p = r;
-        };
-        if (p != c) {
-            for (0..n) |j| std.mem.swap(f64, &m[c * n + j], &m[p * n + j]);
-            det = -det;
-        }
-        det *= m[c * n + c];
-        if (m[c * n + c] == 0) return 0;
-        for (c + 1..n) |r| {
-            const f = m[r * n + c] / m[c * n + c];
-            for (c..n) |j| m[r * n + j] -= f * m[c * n + j];
-        }
-    }
-    return det;
-}
-
-/// Asserts that `part` is the |s|-nearest prefix of `all`: each root within
-/// 1e-8 relative of one in `all` (plus 1e-12 absolute, for a root at the
-/// origin of these unit-scale circuits), and none in `all` nearer the
-/// origin left out.
-fn expectNearest(all: []const Complex, part: []const Complex, want: usize) !void {
-    const gpa = std.testing.allocator;
-    const sorted = try gpa.dupe(Complex, all);
-    defer gpa.free(sorted);
-    std.mem.sort(Complex, sorted, {}, struct {
-        fn before(_: void, l: Complex, r: Complex) bool {
-            return l.magSq() < r.magSq();
-        }
-    }.before);
-    try std.testing.expect(part.len >= @min(want, sorted.len));
-    try std.testing.expect(part.len <= sorted.len);
-    if (part.len == 0) return;
-    const big = part[part.len - 1].mag();
-    const abs_tol = 1e-12 * @max(big, 1);
-    for (part) |r| {
-        var best = std.math.inf(f64);
-        for (sorted) |d| best = @min(best, d.sub(r).mag());
-        try std.testing.expect(best <= 1e-8 * r.mag() + abs_tol);
-    }
-    try std.testing.expect(big <= sorted[part.len - 1].mag() * (1 + 1e-8) + abs_tol);
-}
-
 test "sparse pz: the roots nearest the shift are the dense path's nearest" {
+    // Test fixture (`sparse pz` test): a bridged RC ladder of `stages` nodes, a gyrator every 40th node (an
+    // inductor out of the next node's capacitor, so complex poles), loaded at
+    // the far end and driven by a voltage source: row-major dense G and C plus
+    // the same pencil on a CSC pattern. Unknowns: GROUND, the nodes 1..stages,
+    // the source node, its branch row. `ac_coupled` feeds node 1 through a
+    // series capacitor, a transfer zero at the origin.
+    const TestLadder = struct {
+        n: usize,
+        g: []f64,
+        c: []f64,
+        col_ptr: []u32,
+        row_idx: []u32,
+        gv: []f64,
+        cv: []f64,
+
+        fn init(gpa: std.mem.Allocator, stages: usize, ac_coupled: bool) !@This() {
+            const n = stages + 3;
+            const src = stages + 1;
+            const br = stages + 2;
+            const g = try gpa.alloc(f64, n * n);
+            const c = try gpa.alloc(f64, n * n);
+            @memset(g, 0);
+            @memset(c, 0);
+            const two = struct {
+                fn add(m: []f64, nn: usize, a: usize, b: usize, v: f64) void {
+                    m[a * nn + a] += v;
+                    m[b * nn + b] += v;
+                    m[a * nn + b] -= v;
+                    m[b * nn + a] -= v;
+                }
+            };
+            g[0] = 1;
+            g[src * n + br] = 1;
+            g[br * n + src] = 1;
+            if (ac_coupled) two.add(c, n, src, 1, 2) else two.add(g, n, src, 1, 1);
+            g[stages * n + stages] += 0.5;
+            for (1..stages + 1) |k| {
+                const kf: f64 = @floatFromInt(k);
+                c[k * n + k] += 1 + @mod(kf * 37, 11) / 10;
+                if (k < stages) two.add(g, n, k, k + 1, 1 + @mod(kf * 13, 7) / 5);
+                if (k % 7 == 0 and k + 3 <= stages) two.add(c, n, k, k + 3, 0.05 + @mod(kf * 29, 13) / 50);
+                if (k % 40 == 0 and k < stages) {
+                    g[k * n + k + 1] += 0.7;
+                    g[(k + 1) * n + k] -= 0.7;
+                }
+            }
+            var nnz: usize = 0;
+            for (0..n) |j| for (0..n) |i| {
+                if (g[i * n + j] != 0 or c[i * n + j] != 0) nnz += 1;
+            };
+            const col_ptr = try gpa.alloc(u32, n + 1);
+            const row_idx = try gpa.alloc(u32, nnz);
+            const gv = try gpa.alloc(f64, nnz + 1);
+            const cv = try gpa.alloc(f64, nnz + 1);
+            var k: usize = 0;
+            for (0..n) |j| {
+                col_ptr[j] = @intCast(k);
+                for (0..n) |i| if (g[i * n + j] != 0 or c[i * n + j] != 0) {
+                    row_idx[k] = @intCast(i);
+                    gv[k] = g[i * n + j];
+                    cv[k] = c[i * n + j];
+                    k += 1;
+                };
+            }
+            col_ptr[n] = @intCast(k);
+            gv[nnz] = 0;
+            cv[nnz] = 0;
+            return .{ .n = n, .g = g, .c = c, .col_ptr = col_ptr, .row_idx = row_idx, .gv = gv, .cv = cv };
+        }
+
+        fn deinit(self: @This(), gpa: std.mem.Allocator) void {
+            gpa.free(self.g);
+            gpa.free(self.c);
+            gpa.free(self.col_ptr);
+            gpa.free(self.row_idx);
+            gpa.free(self.gv);
+            gpa.free(self.cv);
+        }
+    };
+    // Asserts that `part` is the |s|-nearest prefix of `all`: each root within
+    // 1e-8 relative of one in `all` (plus 1e-12 absolute, for a root at the
+    // origin of these unit-scale circuits), and none in `all` nearer the
+    // origin left out.
+    const expectNearest = struct {
+        fn run(all: []const Complex, part: []const Complex, want: usize) !void {
+            const gpa = std.testing.allocator;
+            const sorted = try gpa.dupe(Complex, all);
+            defer gpa.free(sorted);
+            std.mem.sort(Complex, sorted, {}, struct {
+                fn before(_: void, l: Complex, r: Complex) bool {
+                    return l.magSq() < r.magSq();
+                }
+            }.before);
+            try std.testing.expect(part.len >= @min(want, sorted.len));
+            try std.testing.expect(part.len <= sorted.len);
+            if (part.len == 0) return;
+            const big = part[part.len - 1].mag();
+            const abs_tol = 1e-12 * @max(big, 1);
+            for (part) |r| {
+                var best = std.math.inf(f64);
+                for (sorted) |d| best = @min(best, d.sub(r).mag());
+                try std.testing.expect(best <= 1e-8 * r.mag() + abs_tol);
+            }
+            try std.testing.expect(big <= sorted[part.len - 1].mag() * (1 + 1e-8) + abs_tol);
+        }
+    }.run;
     const gpa = std.testing.allocator;
     for ([_]usize{ 5, 300, 600 }) |stages| for ([_]bool{ false, true }) |ac_coupled| {
         const lad = try TestLadder.init(gpa, stages, ac_coupled);
@@ -510,6 +487,30 @@ test "sparse pz: the roots nearest the shift are the dense path's nearest" {
 }
 
 test numeratorPencil {
+    // det of a dense row-major n×n copy, by elimination with partial pivoting.
+    const testDet = struct {
+        fn run(comptime n: usize, m0: [n * n]f64) f64 {
+            var m = m0;
+            var det: f64 = 1;
+            for (0..n) |c| {
+                var p = c;
+                for (c + 1..n) |r| if (@abs(m[r * n + c]) > @abs(m[p * n + c])) {
+                    p = r;
+                };
+                if (p != c) {
+                    for (0..n) |j| std.mem.swap(f64, &m[c * n + j], &m[p * n + j]);
+                    det = -det;
+                }
+                det *= m[c * n + c];
+                if (m[c * n + c] == 0) return 0;
+                for (c + 1..n) |r| {
+                    const f = m[r * n + c] / m[c * n + c];
+                    for (c..n) |j| m[r * n + j] -= f * m[c * n + j];
+                }
+            }
+            return det;
+        }
+    }.run;
     // Cramer's rule is the oracle: with y = G⁻¹d, the pencil's determinant
     // at s = 0 is (y[out+] − y[out−])·det G, and each y[i] is det G with
     // column i replaced by d. A `cur` drive into row 3 and a `vol` drive on
