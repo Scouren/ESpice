@@ -45,6 +45,7 @@ test {
     _ = @import("tests.zig");
     // In-file tests of the files the API reaches only through other files.
     _ = @import("sparse_lu.zig");
+    _ = @import("sparse_lu_tests.zig");
     _ = @import("lane/lu.zig");
     _ = @import("lane/clu.zig");
     _ = @import("gcrodr.zig");
