@@ -21,8 +21,7 @@
 //! - `pub fn replayTape(self: *FreqSolver, sp: *FreqSolver.Sparse, omegas: []const f64, tape: usize) !usize`
 //! - `pub fn replayHeldNumbers(self: *FreqSolver, sp: *FreqSolver.Sparse, lu: *SparseLu, omegas: []const f64) Allocator.Error!usize`
 //! - `pub fn solveEach(self: *FreqSolver, rhs: []const f64, x_out: []f64, adjoint: bool) void`
-//! - `pub fn freeHeld(gpa: Allocator, sp: *FreqSolver.Sparse) void`
-//! - `pub fn freeComplexHeld(gpa: Allocator, sp: *FreqSolver.Sparse) void`
+//! - `pub fn freeGroups(gpa: Allocator, groups: anytype) void`
 //! - `pub fn ensureLaneWork(gpa: Allocator, sp: *FreqSolver.Sparse, nn: usize) Allocator.Error!void`
 //! - `pub fn initGroups(comptime T: type, gpa: Allocator, lu: *SparseLu, groups: usize) Allocator.Error![]T`
 //! - `pub fn factorEachComplex(self: *FreqSolver, sp: *FreqSolver.Sparse, omegas: []const f64) !bool`
@@ -115,8 +114,8 @@ pub fn beginHeldTape(self: *FreqSolver, omegas: []const f64, tape: usize) !?freq
         self.held_location = .recovery_failed;
         return err;
     };
-    freeHeld(self.gpa, sp);
-    freeComplexHeld(self.gpa, sp);
+    freeGroups(self.gpa, &sp.held);
+    freeGroups(self.gpa, &sp.cx_held);
     self.held_id.clearRetainingCapacity();
     sp.slv.factored = false;
     freq_fill.setOmegaSparse(self.n, sp, omegas[tape], .{}, 0) catch |err| {
@@ -161,8 +160,8 @@ pub fn replayCurrentHeld(self: *FreqSolver, omegas: []const f64) Allocator.Error
     errdefer self.held_location = .recovery_failed;
     try self.held_id.ensureTotalCapacity(self.gpa, omegas.len);
     try ensureLaneWork(self.gpa, sp, self.nn);
-    freeHeld(self.gpa, sp);
-    freeComplexHeld(self.gpa, sp);
+    freeGroups(self.gpa, &sp.held);
+    freeGroups(self.gpa, &sp.cx_held);
     self.held_id.clearRetainingCapacity();
     return replayHeldNumbers(self, sp, lu, omegas);
 }
@@ -218,17 +217,11 @@ pub fn packHeld(self: *const FreqSolver, count: usize, lower: []f64, upper: []f6
         }
         const group = sp.held[k / FreqSolver.W];
         const lane = k % FreqSolver.W;
-        for (group.lx, 0..) |v, i| {
-            const values: [FreqSolver.W]f64 = v;
-            lower[i * count + k] = values[lane];
-        }
-        for (group.ux, 0..) |v, i| {
-            const values: [FreqSolver.W]f64 = v;
-            upper[i * count + k] = values[lane];
-        }
-        for (group.udiag, 0..) |v, i| {
-            const values: [FreqSolver.W]f64 = v;
-            diag[i * count + k] = values[lane];
+        inline for (.{ group.lx, group.ux, group.udiag }, .{ lower, upper, diag }) |plane, out| {
+            for (plane, 0..) |v, i| {
+                const values: [FreqSolver.W]f64 = v;
+                out[i * count + k] = values[lane];
+            }
         }
     }
 }
@@ -298,7 +291,7 @@ pub fn factorEachSparse(self: *FreqSolver, sp: *FreqSolver.Sparse, omegas: []con
     // The sparse solver was built from the same gpa.
     assert(sp.slv.gpa.ptr == gpa.ptr);
     if (self.complex_held and try factorEachComplex(self, sp, omegas)) return;
-    freeComplexHeld(gpa, sp);
+    freeGroups(gpa, &sp.cx_held);
     try ensureLaneWork(gpa, sp, self.nn);
     var tried: [3]usize = undefined;
     var tries: usize = 0;
@@ -337,7 +330,7 @@ pub fn replayTape(self: *FreqSolver, sp: *FreqSolver.Sparse, omegas: []const f64
     assert(self.held_id.capacity >= omegas.len);
     sp.slv.factored = false;
     freq_fill.setOmegaSparse(self.n, sp, omegas[tape], .{}, 0) catch |err| {
-        freeHeld(gpa, sp);
+        freeGroups(gpa, &sp.held);
         if (err != error.SingularMatrix) return err;
         for (0..omegas.len) |k| self.held_id.appendAssumeCapacity(@intCast(k));
         return omegas.len;
@@ -357,7 +350,7 @@ pub fn replayHeldNumbers(self: *FreqSolver, sp: *FreqSolver.Sparse, lu: *SparseL
     if (reuse) {
         for (sp.held) |*h| h.base = lu;
     } else {
-        freeHeld(gpa, sp);
+        freeGroups(gpa, &sp.held);
         sp.held = try initGroups(lane_lu.LaneLu(FreqSolver.W), gpa, lu, groups);
     }
     for (sp.held, 0..) |*h, g| {
@@ -421,18 +414,12 @@ pub fn solveEach(self: *FreqSolver, rhs: []const f64, x_out: []f64, adjoint: boo
     for (self.held_id.items) |k| @memcpy(x_out[k * nn ..][0..nn], rhs[k * nn ..][0..nn]);
 }
 
-/// Frees the stacked-real held groups and leaves `sp.held` empty.
-pub fn freeHeld(gpa: Allocator, sp: *FreqSolver.Sparse) void {
-    for (sp.held) |*h| h.deinit(gpa);
-    gpa.free(sp.held);
-    sp.held = &.{};
-}
-
-/// Frees the complex held groups and leaves `sp.cx_held` empty.
-pub fn freeComplexHeld(gpa: Allocator, sp: *FreqSolver.Sparse) void {
-    for (sp.cx_held) |*h| h.deinit(gpa);
-    gpa.free(sp.cx_held);
-    sp.cx_held = &.{};
+/// Frees the held lane groups `groups` points at (`&sp.held` or
+/// `&sp.cx_held`) and leaves that slice empty.
+pub fn freeGroups(gpa: Allocator, groups: anytype) void {
+    for (groups.*) |*h| h.deinit(gpa);
+    gpa.free(groups.*);
+    groups.* = &.{};
 }
 
 /// The lane RHS and solution planes, 2 * nn lanes, on first use.
@@ -470,7 +457,7 @@ pub fn factorEachComplex(self: *FreqSolver, sp: *FreqSolver.Sparse, omegas: []co
     cx.lu.factor(gpa, sp.src_col_ptr, sp.src_row_idx, cx.proxy, direct.pivot_tol) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.SingularMatrix => {
-            freeComplexHeld(gpa, sp);
+            freeGroups(gpa, &sp.cx_held);
             return false;
         },
     };
@@ -479,7 +466,7 @@ pub fn factorEachComplex(self: *FreqSolver, sp: *FreqSolver.Sparse, omegas: []co
         if (h.lr.len != cx.lu.lx.items.len or h.ur.len != cx.lu.ux.items.len) break false;
     } else true;
     if (!reuse) {
-        freeComplexHeld(gpa, sp);
+        freeGroups(gpa, &sp.cx_held);
         sp.cx_held = try initGroups(ComplexLaneLu(FreqSolver.W), gpa, &cx.lu, groups);
     }
     for (sp.cx_held, 0..) |*h, g| {
@@ -487,11 +474,11 @@ pub fn factorEachComplex(self: *FreqSolver, sp: *FreqSolver.Sparse, omegas: []co
         const cnt = @min(FreqSolver.W, omegas.len - base);
         const bad = h.refactor(freq_fill.ComplexFill(FreqSolver.W).of(sp, freq_batch.chunkOmegas(omegas, base, cnt), .{}, base, cnt), sp.slv.params.refactor_growth_limit);
         if (bad != 0) {
-            freeComplexHeld(gpa, sp);
+            freeGroups(gpa, &sp.cx_held);
             return false;
         }
     }
-    freeHeld(gpa, sp);
+    freeGroups(gpa, &sp.held);
     self.held_id.clearRetainingCapacity();
     return true;
 }

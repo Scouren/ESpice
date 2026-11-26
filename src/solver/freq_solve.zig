@@ -324,8 +324,8 @@ pub const FreqSolver = struct {
                 allocator.free(d.piv);
             },
             .sp => |*s| {
-                freq_held.freeHeld(allocator, s);
-                freq_held.freeComplexHeld(allocator, s);
+                freq_held.freeGroups(allocator, &s.held);
+                freq_held.freeGroups(allocator, &s.cx_held);
                 if (s.cx) |*c| c.deinit(allocator);
                 if (s.lanes) |*l| l.deinit(allocator);
                 allocator.free(s.lane_work);
