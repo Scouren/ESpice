@@ -12,7 +12,6 @@
 //! - `pub fn instantiateMove(template: *const Prepared, gpa: Allocator) !Circuit`
 //! - `pub fn fromSnapshot(template: *const Prepared, source: *const Circuit, gpa: Allocator) !Circuit`
 //! - `pub fn fromSnapshotMove(template: *const Prepared, source: *Circuit, gpa: Allocator) !Circuit`
-//! - `pub fn freeze(gpa, n, intern_bytes, intern_offs, protos, types, bbd) !Circuit`
 //! - `pub fn deinit(self: *Circuit) void`
 //! - `pub fn release(self: *Circuit) void`
 //! - `pub fn saveState(self: *const Circuit, gpa: Allocator) !SavedState`
@@ -25,7 +24,6 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const abi = @import("device").abi;
 const Prepared = @import("device").Circuit;
-const BbdInfo = @import("core").numerics.BbdInfo;
 const circuit_mod = @import("Circuit.zig");
 const Circuit = circuit_mod.Circuit;
 const certify = @import("certify.zig");
@@ -42,9 +40,6 @@ pub const SavedState = struct {
     }
 };
 
-/// Whether a new circuit frees the template's pattern, tapes and names.
-const Topology = enum { borrowed, owned };
-
 /// Returns a circuit that shares `template`'s immutable topology and owns
 /// fresh device and solver state. `template` must outlive it and must never
 /// have been evaluated. Free it with `deinit`.
@@ -52,7 +47,7 @@ pub fn instantiate(template: *const Prepared, gpa: Allocator) !Circuit {
     const batches = try copyBatches(gpa, template.batches, "instantiate");
     errdefer freeBatches(gpa, batches);
 
-    return allocate(template.*, gpa, batches, .borrowed);
+    return allocate(template.*, gpa, batches);
 }
 
 /// `instantiate` for the last query that will ever read `template`'s device
@@ -60,7 +55,7 @@ pub fn instantiate(template: *const Prepared, gpa: Allocator) !Circuit {
 /// of copying them. A never-evaluated template already holds the state
 /// `instantiate` would copy, and it keeps ownership.
 pub fn instantiateMove(template: *const Prepared, gpa: Allocator) !Circuit {
-    var ckt = try allocate(template.*, gpa, template.batches, .borrowed);
+    var ckt = try allocate(template.*, gpa, template.batches);
     ckt.owns_batches = false;
     return ckt;
 }
@@ -76,7 +71,7 @@ pub fn fromSnapshot(template: *const Prepared, source: *const Circuit, gpa: Allo
     const batches = try copyBatches(gpa, source.batches, "snapshot");
     errdefer freeBatches(gpa, batches);
 
-    var ckt = try allocate(template.*, gpa, batches, .borrowed);
+    var ckt = try allocate(template.*, gpa, batches);
     ckt.c8_order = kept;
     ckt.sim = source.sim;
     ckt.temp_c = source.temp_c;
@@ -93,7 +88,7 @@ pub fn fromSnapshotMove(template: *const Prepared, source: *Circuit, gpa: Alloca
         return fromSnapshot(template, source, gpa);
     const kept = try keptOrder(source, gpa);
     errdefer gpa.free(kept);
-    var ckt = try allocate(template.*, gpa, source.batches, .borrowed);
+    var ckt = try allocate(template.*, gpa, source.batches);
     ckt.c8_order = kept;
     ckt.owns_batches = source.owns_batches;
     ckt.sim = source.sim;
@@ -104,23 +99,6 @@ pub fn fromSnapshotMove(template: *const Prepared, source: *Circuit, gpa: Alloca
     return ckt;
 }
 
-/// Freezes `protos` into an owning Circuit (test construction). Takes
-/// ownership of the intern table and consumes the protos.
-pub fn freeze(
-    gpa: Allocator,
-    n: u32,
-    intern_bytes: []u8,
-    intern_offs: []u32,
-    protos: []const abi.Proto,
-    types: []const abi.DeviceType,
-    bbd: ?BbdInfo,
-) !Circuit {
-    var prepared = try Prepared.freeze(gpa, n, intern_bytes, intern_offs, protos, types, bbd, .{});
-    errdefer prepared.deinit();
-
-    return allocate(prepared, prepared.allocator, prepared.batches, .owned);
-}
-
 /// `release`, then poisons the struct.
 pub fn deinit(self: *Circuit) void {
     self.release();
@@ -128,8 +106,8 @@ pub fn deinit(self: *Circuit) void {
 }
 
 /// Frees all state the circuit owns and leaves an empty one whose `release`
-/// and `deinit` free nothing more. Nothing may evaluate or solve it
-/// afterwards.
+/// and `deinit` free nothing more. The pattern, tapes and names stay its
+/// template's. Nothing may evaluate or solve it afterwards.
 pub fn release(self: *Circuit) void {
     const gpa = self.gpa;
     if (self.knobs.tran_stats) for (self.batches) |b| {
@@ -157,20 +135,6 @@ pub fn release(self: *Circuit) void {
         @field(self, name) = &.{};
     }
     self.has_baseline = false;
-    if (!self.owns_topology) return;
-    gpa.free(self.col_ptr);
-    gpa.free(self.row_idx);
-    gpa.free(self.diag_slots);
-    gpa.free(self.current_row);
-    gpa.free(self.batch_types);
-    if (self.bbd) |bbd| gpa.free(bbd.blocks);
-    gpa.free(self.ac_dyn_slots);
-    gpa.free(self.intern_bytes);
-    gpa.free(self.intern_offs);
-    gpa.free(self.param_starts);
-    if (self.column_order) |o| o.destroy(self.n);
-    self.column_order = null;
-    self.owns_topology = false;
 }
 
 /// Returns a copy of every batch's device state. The caller frees it with
@@ -213,8 +177,9 @@ pub fn refuseDigital(self: *const Circuit, analysis: []const u8) error{DigitalDe
 
 // ---- private ----
 
-/// The circuit over `data` with fresh planes and `batches`.
-fn allocate(data: Prepared, gpa: Allocator, batches: []Batch, topology: Topology) !Circuit {
+/// The circuit over `data` with fresh planes and `batches`; it borrows
+/// `data`'s pattern, tapes and names.
+fn allocate(data: Prepared, gpa: Allocator, batches: []Batch) !Circuit {
     assert(batches.len == data.batches.len);
     const g_vals = try gpa.alloc(f64, @as(usize, data.nnz) + 1);
     errdefer gpa.free(g_vals);
@@ -260,7 +225,6 @@ fn allocate(data: Prepared, gpa: Allocator, batches: []Batch, topology: Topology
         .ac_dyn_slots = data.ac_dyn_slots,
         .param_starts = data.param_starts,
         .column_order = data.column_order,
-        .owns_topology = topology == .owned,
     };
 }
 

@@ -37,7 +37,6 @@
 //!   `linearize`, `linearizeAc`, `acDyn`, `addAcDynDense`, `evalNewton`, `evalNewtonGCWith`,
 //!   `evalNewtonGC`, `newtonGC`, `computeBaseline`, `rebuildBaseline`,
 //!   `gcAt`, `combineGC`, `denseG`, `denseC`, `findSlot`, `nodeName`
-//! - `pub const init = circuit_life.freeze`
 //! - `pub fn combinePlanes(out: []f64, g: []const f64, c: []const f64, alpha: f64) void`
 
 const std = @import("std");
@@ -238,8 +237,6 @@ pub const Circuit = struct {
     /// the Newton iteration `beginSolve`/`advanceIteration` count.
     sim: abi.SimState = .{},
     gpa: std.mem.Allocator,
-    /// False when the pattern, tapes and names are borrowed from a template.
-    owns_topology: bool = true,
     /// False when `batches` are the template's own (`instantiateMove`): the
     /// template frees them.
     owns_batches: bool = true,
@@ -838,10 +835,6 @@ pub const Circuit = struct {
         }
     }
 };
-
-/// Freezes `protos` into an owning Circuit (test construction); see
-/// `circuit_life.freeze`.
-pub const init = circuit_life.freeze;
 
 /// Writes `out = g + alpha c` over independent CSC entries, rounded as the
 /// scalar expression (no FMA contraction). `out` may alias `g`. Asserts
