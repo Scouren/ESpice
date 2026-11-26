@@ -2,7 +2,8 @@
 //! before its fix: `$bound_step` on every accepted step, the delay-line
 //! echo table, MATEX's linear-circuit precondition and its unfinished
 //! march, `.trannoise` stopping short and stepping past its bounds, and
-//! `Tangents.init` under allocation failure.
+//! `Tangents.init` under allocation failure. One control, not a fix: the
+//! MATEX precondition still admits I, L, E and G.
 //! Oracle: named in each test.
 //!
 //! Contents: none (tests only).
@@ -357,4 +358,86 @@ test "regress: Tangents.init unwinds every allocation failure" {
     var ckt = try root.Circuit.instantiate(&prepared, testing.allocator);
     defer ckt.deinit();
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{&ckt});
+}
+
+test "regress: MATEX runs a linear circuit with I, L, E and G as .tran does" {
+    // Oracle: `.tran` (tran.simulate, trapezoidal under LTE control, an
+    // integrator independent of the matrix exponential) on the same
+    // circuit, to its own accuracy: reltol 1e-3 of each probe's peak. The
+    // predicate must accept an I source, an inductor and constant-gain E
+    // and G sources, and still refuse the same circuit with a diode added.
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const models = @import("models");
+    const t_stop = 3e-6;
+    for ([_]bool{ false, true }) |diode| {
+        var lib = try @import("device").Library.init(gpa);
+        defer lib.deinit();
+        var b = try @import("builder").Builder.init(gpa, &lib);
+        const a = try b.addNode();
+        const l = try b.addNode();
+        const e = try b.addNode();
+        // 1 mA step at 100 ns into R || C (tau 1 us); G = 1 mS of v(a)
+        // into R || L (tau 1 us); E = 2 v(l) into a 1 k load.
+        try b.addDevice(models.isource, "", &.{ .waveform = 1, .pulse_v2 = 1e-3, .pulse_td = 100e-9, .pulse_tr = 10e-9, .pulse_tf = 10e-9, .pulse_pw = 1, .pulse_per = 2 }, &.{}, .{ root.GROUND, a });
+        try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ a, root.GROUND });
+        try b.addDevice(models.capacitor, "", &.{ .c = 1e-9 }, &.{}, .{ a, root.GROUND });
+        try b.addDevice(models.vccs, "", &.{ .gain = 1e-3 }, &.{}, .{ root.GROUND, l, a, root.GROUND });
+        try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ l, root.GROUND });
+        try b.addDevice(models.inductor, "", &.{ .l = 1e-3 }, &.{}, .{ l, root.GROUND });
+        try b.addDevice(models.vcvs, "", &.{ .gain = 2 }, &.{}, .{ e, root.GROUND, l, root.GROUND });
+        try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ e, root.GROUND });
+        if (diode) try b.addDevice(models.diode, "", &.{ .is = 1e-14 }, &.{}, .{ a, root.GROUND });
+        var prepared = try b.compile();
+        defer prepared.deinit();
+        const probes = [_]u32{ a, l, e };
+        var ckt = try root.Circuit.instantiate(&prepared, gpa);
+        defer ckt.deinit();
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        // All zero is the operating point: the step starts at 100 ns.
+        const x_op = try gpa.alloc(f64, ckt.n);
+        defer gpa.free(x_op);
+        @memset(x_op, 0);
+        const ctx: root.RunCtx = .{
+            .circuit = &ckt,
+            .x_op = x_op,
+            .probes = &probes,
+            .source_node = 0,
+            .source_branch = 0,
+            .allocator = arena.allocator(),
+            .scratch_allocator = gpa,
+        };
+        const opts: @import("matex.zig").Options = .{ .t_stop = t_stop, .max_points = 4096 };
+        if (diode) {
+            try testing.expectError(error.MatexNonlinearCircuit, @import("matex.zig").run(&ctx, opts));
+            continue;
+        }
+        const res = try @import("matex.zig").run(&ctx, opts);
+        var ref_ckt = try root.Circuit.instantiate(&prepared, gpa);
+        defer ref_ckt.deinit();
+        const x = try gpa.alloc(f64, ref_ckt.n);
+        defer gpa.free(x);
+        @memset(x, 0);
+        var wf = try Waveform.init(gpa, probes.len, 4096);
+        defer wf.deinit();
+        try testing.expect(try @import("tran.zig").simulate(&ref_ckt, x, &probes, &wf, .{ .t_stop = t_stop, .dt_init = 1e-9, .dt_max = 5e-9 }, gpa));
+        const stride = res.varnames.len;
+        try testing.expectEqual(@as(usize, probes.len + 1), stride);
+        try testing.expectApproxEqAbs(t_stop, res.data[(res.npoints - 1) * stride], 1e-15);
+        const times = wf.column(0);
+        for (0..probes.len) |k| {
+            const ref = wf.column(k + 1);
+            var peak: f64 = 0;
+            for (0..ref.len) |i| peak = @max(peak, @abs(ref.at(i)));
+            try testing.expect(peak > 0.1);
+            for (0..res.npoints) |i| {
+                const t = res.data[i * stride];
+                const j = @min(@max(times.lowerBound(t), 1), times.len - 1);
+                const w = (t - times.at(j - 1)) / (times.at(j) - times.at(j - 1));
+                const want = ref.at(j - 1) + w * (ref.at(j) - ref.at(j - 1));
+                try testing.expectApproxEqAbs(want, res.data[i * stride + k + 1], 1e-3 * peak);
+            }
+        }
+    }
 }
