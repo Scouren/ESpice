@@ -552,6 +552,7 @@ test {
     _ = @import("pss_keys.zig");
     _ = @import("source_dc.zig");
     _ = @import("source_port.zig");
+    _ = @import("ac_unmodelled.zig");
     _ = @import("sp_plot.zig");
     _ = @import("sp_balanced.zig");
     _ = @import("dc_segments.zig");
