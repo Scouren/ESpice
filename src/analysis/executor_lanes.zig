@@ -24,7 +24,6 @@ const types = @import("types.zig");
 const op = @import("dc/op.zig");
 const op_lanes = @import("dc/op_lanes.zig");
 const sweep_lanes = @import("sweep/lanes.zig");
-const tran = @import("tran/tran.zig");
 const gpu_devices = @import("gpu/devices.zig");
 const exec_config = @import("exec_config.zig");
 const dispatch = @import("dispatch.zig");
@@ -86,61 +85,33 @@ pub fn executeBatch(self: *Executor) QueryError!types.Result {
         return outcomes[0];
     }
     switch (self.job) {
-        // Every laned analysis past the OP but `.tran` (below): each lane
-        // runs from its own circuit and context, and publishes as it
-        // would alone.
-        inline .dc, .pss => |opts, tag| {
+        // Every laned analysis past the OP: each lane runs from its own
+        // circuit, context and options (its segment of a split `.dc` sweep,
+        // `Dc.lane`; its `.mc`/`.temp` lane row, #213, `Session.gather`),
+        // and publishes as it would alone.
+        inline .dc, .pss, .mc, .temp, .tran => |opts, tag| {
             const M = module(tag);
-            // A `uic` `.pss` has no operating point: its start is the
-            // `.ic` x, as `runQuery` and the GPU batch seed it.
+            // A `uic` `.pss` or `.tran` has no operating point: its start
+            // is the `.ic` x, as `runQuery` and the GPU batch seed it.
             for (live[0..n_live]) |k| if (members[k].job.uic()) members[k].seedUic() catch |err| {
                 for (live[0..n_live]) |j| outcomes[j] = err;
                 return outcomes[0];
             };
             var ctxs: [lane_width]types.RunCtx = undefined;
             laneCtxs(members[0..g], live[0..n_live], &ctxs);
-            var swept: [lane_width]M.LaneOutcome = undefined;
-            if (n_live != 0) {
-                if (comptime tag == .dc) {
-                    // Each lane its own segment of a split sweep (`Dc.lane`).
-                    var each: [lane_width]M.Options = undefined;
-                    for (live[0..n_live], each[0..n_live]) |k, *o| o.* = members[k].job.dc;
-                    M.runLanes(lane_width, ctxs[0..n_live], each[0..n_live], swept[0..n_live]);
-                } else M.runLanes(lane_width, ctxs[0..n_live], opts, swept[0..n_live]);
-            }
-            for (live[0..n_live], swept[0..n_live]) |k, o|
-                outcomes[k] = members[k].settleLabeled(o);
-            return outcomes[0];
-        },
-        // `.mc`/`.temp` lane rows (#213), each its own lane (`Session.gather`).
-        inline .mc, .temp => |_, tag| {
-            const M = module(tag);
-            var ctxs: [lane_width]types.RunCtx = undefined;
-            laneCtxs(members[0..g], live[0..n_live], &ctxs);
-            var opts: [lane_width]M.Options = undefined;
-            for (live[0..n_live], opts[0..n_live]) |k, *o| o.* = @field(members[k].job, @tagName(tag));
-            var swept: [lane_width]sweep_lanes.LaneOutcome = undefined;
-            if (n_live != 0) sweep_lanes.runBatch(lane_width, M, ctxs[0..n_live], opts[0..n_live], swept[0..n_live]);
-            for (live[0..n_live], swept[0..n_live]) |k, o|
+            var each: [lane_width]M.Options = undefined;
+            for (live[0..n_live], each[0..n_live]) |k, *o| o.* = @field(members[k].job, @tagName(tag));
+            var ran: [lane_width](if (tag == .mc or tag == .temp) sweep_lanes else M).LaneOutcome = undefined;
+            if (n_live != 0) switch (tag) {
+                .dc => M.runLanes(lane_width, ctxs[0..n_live], each[0..n_live], ran[0..n_live]),
+                .mc, .temp => sweep_lanes.runBatch(lane_width, M, ctxs[0..n_live], each[0..n_live], ran[0..n_live]),
+                else => M.runLanes(lane_width, ctxs[0..n_live], opts, ran[0..n_live]),
+            };
+            for (live[0..n_live], ran[0..n_live]) |k, o|
                 outcomes[k] = members[k].settleLabeled(o);
             return outcomes[0];
         },
         else => {},
-    }
-    if (self.job == .tran) {
-        // `runQuery`'s transient start: the `uic` x when no operating
-        // point ran.
-        for (live[0..n_live]) |k| if (members[k].job.uic()) members[k].seedUic() catch |err| {
-            for (live[0..n_live]) |j| outcomes[j] = err;
-            return outcomes[0];
-        };
-        var ctxs: [lane_width]types.RunCtx = undefined;
-        laneCtxs(members[0..g], live[0..n_live], &ctxs);
-        var ran: [lane_width]tran.LaneOutcome = undefined;
-        if (n_live != 0) tran.runLanes(lane_width, ctxs[0..n_live], self.job.tran, ran[0..n_live]);
-        for (live[0..n_live], ran[0..n_live]) |k, o|
-            outcomes[k] = members[k].settleLabeled(o);
-        return outcomes[0];
     }
     var ckts: [lane_width]*types.Circuit = undefined;
     var xs: [lane_width][]f64 = undefined;
