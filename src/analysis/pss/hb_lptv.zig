@@ -45,15 +45,9 @@ pub const Ac = struct {
         try ctx.circuit.refuseDigital("hbac");
         if (opts.extra_tones.len != 0) return mhb_lptv.transfer(false, ctx, opts);
         const scratch = ctx.scratch_allocator;
-        const n_freqs: usize = opts.sweep.count();
-        const freqs = try scratch.alloc(f64, n_freqs);
-        defer scratch.free(freqs);
-        const transfer = try scratch.alloc(Complex, n_freqs * (2 * @as(usize, opts.n_sidebands) + 1));
-        defer scratch.free(transfer);
         const lin = try linearize(ctx.circuit, ctx.x_op, opts, .ac, scratch);
         defer lin.deinit(scratch);
-        try pac.sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, pacOptions(opts), scratch);
-        return pac.result(ctx.allocator, freqs, transfer, opts.n_sidebands, "Harmonic Balance AC Analysis");
+        return pac.publish(ctx, lin, pacOptions(opts), "hbac", "Harmonic Balance AC Analysis");
     }
 };
 

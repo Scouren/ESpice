@@ -16,6 +16,7 @@
 //! - `pub const Orbit = struct`
 //! - `Orbit`: `state`, `samples`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn publish(ctx: *const root.RunCtx, lin: Linearization, opts: Options, comptime card: []const u8, comptime plot: []const u8) !root.Result`
 //! - `pub fn sweep(comptime adjoint: bool, ckt: *root.Circuit, lin: Linearization, drive: []const f64, probe_node: u32, freqs: []f64, out: []Complex, options: Options, allocator: std.mem.Allocator) !void`
 //! - `pub fn sidebandOmegas(omegas: []f64, f_in: f64, f_lo: f64, n_harm: usize) void`
 //! - `pub fn orbit(ckt: *root.Circuit, x_init: []const f64, options: pss.Options, allocator: std.mem.Allocator) !Orbit`
@@ -114,20 +115,25 @@ const krylov_max_restarts: u32 = 20;
 /// failing.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     try ctx.circuit.refuseDigital("pac");
-    const a = ctx.allocator;
-    const n_freqs: usize = opts.sweep.count();
-    const n_sb: usize = 2 * @as(usize, opts.n_harmonics) + 1;
     const scratch = ctx.scratch_allocator;
-    const freqs = try scratch.alloc(f64, n_freqs);
-    defer scratch.free(freqs);
-    const transfer = try scratch.alloc(Complex, n_freqs * n_sb);
-    defer scratch.free(transfer);
-
     const lin = try settle(ctx.circuit, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
+    return publish(ctx, lin, opts, "pac", "Periodic AC Analysis");
+}
+
+/// The forward sweep about `lin` and its rows (`result`): the back half
+/// `.pac` shares with `.hbac`, the deck's AC excitation on sideband 0 read
+/// at `opts.out_node`. An unconverged `lin` is named in a warning under
+/// `card` and by " (PSS not converged)" after `plot`.
+pub fn publish(ctx: *const root.RunCtx, lin: Linearization, opts: Options, comptime card: []const u8, comptime plot: []const u8) !root.Result {
+    const scratch = ctx.scratch_allocator;
+    const freqs = try scratch.alloc(f64, opts.sweep.count());
+    defer scratch.free(freqs);
+    const transfer = try scratch.alloc(Complex, freqs.len * (2 * @as(usize, opts.n_harmonics) + 1));
+    defer scratch.free(transfer);
     try sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, opts, scratch);
-    if (!lin.converged) std.debug.print("Warning: pac: shooting did not converge; the transfer is about its last period\n", .{});
-    return result(a, freqs, transfer, opts.n_harmonics, if (lin.converged) "Periodic AC Analysis" else "Periodic AC Analysis (PSS not converged)");
+    if (!lin.converged) std.debug.print("Warning: " ++ card ++ ": shooting did not converge; the transfer is about its last period\n", .{});
+    return result(ctx.allocator, freqs, transfer, opts.n_harmonics, if (lin.converged) plot else plot ++ " (PSS not converged)");
 }
 
 /// The LPTV sweep PAC, PXF and PNOISE share: per input frequency build the
