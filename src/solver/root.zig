@@ -47,6 +47,7 @@ test {
     _ = @import("sparse_lu.zig");
     _ = @import("sparse_lu_tests.zig");
     _ = @import("lu_runs_tests.zig");
+    _ = @import("lu_runs_census_tests.zig");
     _ = @import("lane/lu.zig");
     _ = @import("lane/clu.zig");
     _ = @import("gcrodr.zig");
