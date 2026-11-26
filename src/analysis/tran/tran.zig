@@ -24,14 +24,12 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const converger = @import("solver").converger;
-const Stream = @import("measure").Stream;
 const root = @import("../types.zig");
 const gpu_drive = @import("gpu_drive.zig");
 const host_ops = @import("host_ops.zig");
 const integrator = @import("integrator.zig");
 const Run = @import("Run.zig");
 const Sim = @import("Sim.zig");
-const Tangents = @import("Tangents.zig");
 const tran_types = @import("types.zig");
 
 const Attempt = Sim.Attempt;
@@ -82,7 +80,10 @@ pub fn simulate(
     options: Options,
     allocator: std.mem.Allocator,
 ) !bool {
-    return simulateWith(ckt, x, probes, waveform, options, allocator, null, null);
+    var s: Sim = undefined;
+    try s.init(ckt, x, probes, waveform, options, allocator, null, null);
+    defer s.deinit();
+    return s.drive();
 }
 
 /// Contract entry: integrate from the operating point and return the
@@ -250,27 +251,4 @@ pub fn runLanes(comptime width: usize, ctxs: []const root.RunCtx, opts: Options,
 /// Each lane's `run`, one after another.
 pub fn runEach(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void {
     for (ctxs, out) |*c, *o| o.* = run(c, opts);
-}
-
-// ---- private ----
-/// `simulate`, also advancing and recording `tangents` at the operating
-/// point and every accepted step, and feeding each recorded row to `stream`
-/// for `options.point`'s early stop (returns true once every card has
-/// resolved, the tangent rows' too) and abort bound
-/// (`error.MeasureBoundExceeded` at the first row past it with a card
-/// unresolved).
-fn simulateWith(
-    ckt: *root.Circuit,
-    x: []f64,
-    probes: []const u32,
-    waveform: *Waveform,
-    options: Options,
-    allocator: std.mem.Allocator,
-    tangents: ?*Tangents,
-    stream: ?*Stream,
-) !bool {
-    var s: Sim = undefined;
-    try s.init(ckt, x, probes, waveform, options, allocator, tangents, stream);
-    defer s.deinit();
-    return s.drive();
 }

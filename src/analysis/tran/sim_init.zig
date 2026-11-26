@@ -44,7 +44,7 @@ const Narrow = struct {
     }
 };
 
-/// Everything `simulateWith` did before its step loop, in its order:
+/// Everything a transient does before its step loop, in this order:
 /// scratch, the charge rings, uic bookkeeping, the baseline, history
 /// seeding, the tangents' operating point, delay-line seeding, the
 /// breakpoint and VPI setup, and the t = 0 row. Leaves the device state
@@ -206,7 +206,7 @@ pub fn init(
         .q_scratch = narrow.scratch,
         .bound_mins = bound_mins,
         .bound_chunk = bound_chunk,
-        // Set below, in `simulateWith`'s order.
+        // Set below, in the order `init`'s doc comment lists.
         .effective_dt_max = undefined,
         .delmin = undefined,
         .min_break = undefined,
