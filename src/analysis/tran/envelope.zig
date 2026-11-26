@@ -8,6 +8,7 @@
 //!
 //! Contents:
 //! - `pub const Options = core.query.Envelope`
+//! - `pub const plotname: []const u8`, `pub const scale: []const u8`
 //! - `pub const maxPoints = core.validate.envelopeMaxPoints`
 //! - `pub const test_access`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
@@ -25,6 +26,10 @@ pub const Options = @import("core").query.Envelope;
 /// Returns the most envelope rows a query may write (core/validate.zig,
 /// which query validation shares).
 pub const maxPoints = @import("core").validate.envelopeMaxPoints;
+/// The plot's name in every result `run` publishes.
+pub const plotname = "Envelope Analysis";
+/// The scale column's name, column 0 of every row `run` publishes.
+pub const scale = "time";
 
 /// Private implementation access for the analysis test suite.
 pub const test_access = if (@import("builtin").is_test) .{
@@ -65,14 +70,14 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     // probeNames uses the deck's labels, which also name branch-current rows.
     const labels = try root.probeNames(ctx, null);
     const names = try a.alloc([]const u8, ncols);
-    names[0] = "time";
+    names[0] = scale;
     for (labels, 0..) |l, p| {
         names[1 + p * 2] = try a.print("peak({s})", .{l});
         names[2 + p * 2] = try a.print("rms({s})", .{l});
     }
 
     return .{
-        .plotname = "Envelope Analysis",
+        .plotname = plotname,
         .varnames = names,
         .is_complex = false,
         .npoints = npoints,

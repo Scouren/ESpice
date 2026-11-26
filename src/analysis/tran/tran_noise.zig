@@ -13,6 +13,7 @@
 //!
 //! Contents:
 //! - `pub const Options = core.query.TranNoise`
+//! - `pub const plotname: []const u8`, `pub const scale: []const u8`
 //! - `pub const test_access`, over the private types below, whose `pub`
 //!   members serve the tests and the converger:
 //!   `Xorshift64.init(seed: u64) Xorshift64`, `Xorshift64.randn(self) f64`, `Xorshift64.next(self) u64`,
@@ -38,6 +39,11 @@ const NoiseSource = root.NoiseSource;
 
 /// `.trannoise` query options, defined in core/query.zig.
 pub const Options = @import("core").query.TranNoise;
+/// The plot's name in every result `run` publishes; a run of a SAMPLES set
+/// appends its index.
+pub const plotname = "Transient Noise Analysis";
+/// The scale column's name, column 0 of every row `run` publishes.
+pub const scale = "time";
 
 /// Private implementation access for the analysis test suite.
 pub const test_access = if (@import("builtin").is_test) .{
@@ -320,9 +326,9 @@ const Covariance = struct {
     }
 
     /// Advances K and Kxy over one accepted step of length h ending at x,
-    /// whose planes `ckt` holds. `flicker` gives the poles, `scale` the PSD
-    /// factor of the white sources.
-    fn step(c: *Covariance, ckt: *const root.Circuit, h: f64, flicker: *const Flicker, scale: f64) !void {
+    /// whose planes `ckt` holds. `flicker` gives the poles, `psd_scale` the
+    /// PSD factor of the white sources.
+    fn step(c: *Covariance, ckt: *const root.Circuit, h: f64, flicker: *const Flicker, psd_scale: f64) !void {
         const n = c.n;
         assert(n == ckt.n);
         assert(c.kxy.len == flicker.source.len * n);
@@ -336,7 +342,7 @@ const Covariance = struct {
         for (0..n) |i| addCx(ckt, alpha, c.a[i * n ..][0..n], c.m[i * n ..][0..n]);
         for (c.inj.lead, 0..) |src, g| {
             const nodes, const weights = c.inj.of(g);
-            stampVec(c.m, n, nodes, weights, src.white * scale * 0.5 * alpha);
+            stampVec(c.m, n, nodes, weights, src.white * psd_scale * 0.5 * alpha);
         }
         for (flicker.source, flicker.rate, flicker.variance, 0..) |g, rate, v, p| {
             const nodes, const weights = c.inj.of(g);
@@ -441,7 +447,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     if (!try simulate(ctx.circuit, x, ctx.probes, srcs, &wf, &onoise, opts, scratch)) return error.TimestepTooSmall;
     if (opts.sde) assert(onoise.items.len == wf.len);
 
-    const probe_names = try root.probeNames(ctx, "time");
+    const probe_names = try root.probeNames(ctx, scale);
     var names = probe_names;
     var data = wf.data();
     if (opts.sde) {
@@ -457,9 +463,8 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         all[s] = "onoise";
         names = all;
     }
-    const base = "Transient Noise Analysis";
     return .{
-        .plotname = if (opts.sample == 0) base else try a.print("{s} (sample={d})", .{ base, opts.sample }),
+        .plotname = if (opts.sample == 0) plotname else try a.print("{s} (sample={d})", .{ plotname, opts.sample }),
         .varnames = names,
         .is_complex = false,
         .npoints = wf.len,

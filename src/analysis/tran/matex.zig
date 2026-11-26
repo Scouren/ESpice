@@ -12,6 +12,7 @@
 //!
 //! Contents:
 //! - `pub const Options = core.query.Matex`
+//! - `pub const plotname: []const u8`, `pub const scale: []const u8`
 //! - `pub const test_access`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 
@@ -32,6 +33,10 @@ const Solver = solvers.direct.Solver;
 
 /// `.matex` query options, defined in core/query.zig.
 pub const Options = @import("core").query.Matex;
+/// The plot's name in every result `run` publishes.
+pub const plotname = "MATEX Transient Analysis";
+/// The scale column's name, column 0 of every row `run` publishes.
+pub const scale = "time";
 
 /// Private implementation access for the analysis test suite.
 pub const test_access = if (@import("builtin").is_test) .{
@@ -223,9 +228,9 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
             // overwrites h_inv.
             const u = h_copy[msq..][0..m];
             for (u, 0..) |*ui, i| ui.* = h_inv[i * m];
-            const scale = h / gamma;
-            num.scale(h_copy[0..msq], -scale, h_inv);
-            for (0..m) |i| h_copy[i * m + i] += scale;
+            const h_over_gamma = h / gamma;
+            num.scale(h_copy[0..msq], -h_over_gamma, h_inv);
+            for (0..m) |i| h_copy[i * m + i] += h_over_gamma;
             if (!expmSmall(m, h_copy, expm_out, expm_scratch, piv)) return error.MatexDidNotConverge;
             // x_new = beta * V_m * expm(T) * u
             num.zeroSimd(x_new);
@@ -248,8 +253,8 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     if (!(opts.t_stop - t < step_min_s)) return error.MatexDidNotConverge;
 
     return .{
-        .plotname = "MATEX Transient Analysis",
-        .varnames = try root.probeNames(ctx, "time"),
+        .plotname = plotname,
+        .varnames = try root.probeNames(ctx, scale),
         .is_complex = false,
         .npoints = wf.len,
         .data = wf.data(),
