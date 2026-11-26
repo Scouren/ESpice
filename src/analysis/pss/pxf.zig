@@ -55,7 +55,6 @@ pub fn publish(ctx: *const root.RunCtx, lin: pac.Linearization, opts: Options, c
 pub fn result(ctx: *const root.RunCtx, freqs_buf: []const f64, transfer: []const Complex, n_harmonics: u16, plotname: []const u8) !root.Result {
     const a = ctx.allocator;
     const n: usize = ctx.circuit.n;
-    const n_freqs = freqs_buf.len;
     const n_sb: usize = 2 * @as(usize, n_harmonics) + 1;
     const n_transfers = n_sb * n;
     const ncols = 1 + n_transfers;
@@ -74,23 +73,5 @@ pub fn result(ctx: *const root.RunCtx, freqs_buf: []const f64, transfer: []const
                 try a.print("pxf_h{d}({s})", .{ harmonic, label });
         }
     }
-
-    const data = try a.alloc(f64, n_freqs * ncols * 2);
-    for (0..n_freqs) |fi| {
-        const row = data[fi * ncols * 2 ..][0 .. ncols * 2];
-        row[0] = freqs_buf[fi];
-        row[1] = 0;
-        for (0..n_transfers) |k| {
-            const tfv = transfer[fi * n_transfers + k];
-            row[(1 + k) * 2] = tfv.re;
-            row[(1 + k) * 2 + 1] = tfv.im;
-        }
-    }
-    return .{
-        .plotname = plotname,
-        .varnames = names,
-        .is_complex = true,
-        .npoints = n_freqs,
-        .data = data,
-    };
+    return pac.complexResult(a, names, freqs_buf, transfer, plotname);
 }
