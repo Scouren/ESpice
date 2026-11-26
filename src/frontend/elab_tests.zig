@@ -64,4 +64,5 @@ test "every language twin of the docs examples reads with no problem" {
 
 test {
     _ = @import("elab/declare_test.zig");
+    _ = @import("elab/root_test.zig");
 }
