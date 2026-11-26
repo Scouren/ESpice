@@ -12,6 +12,7 @@
 //! - `pub const direct = @import("direct.zig")`
 //! - `pub const lu_kernels = @import("kernels/lu.zig")`
 //! - `pub const dense_lu = @import("dense_lu.zig")`
+//! - `pub const arnoldi = @import("arnoldi.zig")`
 //! - `pub const freq_solve = @import("freq_solve.zig")`
 //! - `pub const fft = @import("fft.zig")`
 //! - `pub const gmres = @import("gmres.zig")`
@@ -27,6 +28,8 @@
 pub const direct = @import("direct.zig");
 pub const lu_kernels = @import("kernels/lu.zig");
 pub const dense_lu = @import("dense_lu.zig");
+/// Restarted Arnoldi: the largest eigenvalues of an operator known by its products.
+pub const arnoldi = @import("arnoldi.zig");
 pub const freq_solve = @import("freq_solve.zig");
 pub const fft = @import("fft.zig");
 pub const gmres = @import("gmres.zig");
@@ -70,4 +73,5 @@ test {
     _ = @import("jfnk.zig");
     _ = @import("newton_sys.zig");
     _ = @import("lu_void_tests.zig");
+    _ = arnoldi;
 }
