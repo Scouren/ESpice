@@ -50,6 +50,7 @@ const freq_solve = solver.freq_solve;
 const numerics = @import("core").numerics;
 const progress_api = @import("worker.zig");
 const par_eval = @import("par_eval.zig");
+const host_walks = @import("host_walks.zig");
 const gpu_mod = @import("gpu/context.zig");
 const GpuContext = gpu_mod.GpuContext;
 const GpuLu = @import("gpu/lu.zig").GpuLu;
@@ -520,7 +521,7 @@ pub const Circuit = struct {
 
     /// Clears the planes `mode` writes, or seeds g/c from the baseline for
     /// `.newton`. The one plane reset; every eval path runs it.
-    pub fn clearPlanes(self: *Circuit, comptime mode: par_eval.Mode) void {
+    pub fn clearPlanes(self: *Circuit, comptime mode: host_walks.Mode) void {
         self.q_fresh = false;
         switch (mode) {
             .charge => numerics.zeroSimd(self.q_vec),
@@ -781,7 +782,7 @@ pub const Circuit = struct {
     /// ParEval armed only) has the reduce form A and the companion rows too;
     /// the ground pin's cell and row are finished here after the pin, as
     /// `gcAt` and `companionAt` round them.
-    fn stamp(self: *Circuit, x: []const f64, t: f64, comptime mode: par_eval.Mode, form: ?par_eval.FormA) void {
+    fn stamp(self: *Circuit, x: []const f64, t: f64, comptime mode: host_walks.Mode, form: ?par_eval.FormA) void {
         const pl = self.ownPlanes();
         if (self.reduce_a) self.par_a = false;
         if (self.par_eval) |p| {
@@ -791,7 +792,7 @@ pub const Circuit = struct {
         } else {
             assert(form == null);
             self.clearPlanes(mode);
-            for (self.batches) |b| par_eval.stampRange(b, &pl, 0, b.count, x, t, mode);
+            for (self.batches) |b| host_walks.stampRange(b, &pl, 0, b.count, x, t, mode);
         }
         if (mode != .charge) self.groundStamp(x);
         if (form) |f| {

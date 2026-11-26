@@ -427,8 +427,7 @@ pub const Executor = struct {
             // still stages and reduces, so the 1-vs-N oracle
             // (tools/determinism.sh) keeps comparing that path to the serial one.
             const stamp_lanes: u32 = @intCast(@max(1, @min(eval_lanes, deviceWeight(&self.circuit) / lane_min_weight)));
-            const levers: par_eval.Levers = .{ .c6 = perf.c6, .c7 = perf.c7, .n8 = perf.n8, .n3 = perf.n3 };
-            par = try ParEval.init(self.allocator, self.io, self.circuit.batches, self.circuit.nnz, self.circuit.n, self.circuit.has_charge, stamp_lanes, levers);
+            par = try ParEval.init(self.allocator, self.io, self.circuit.batches, self.circuit.nnz, self.circuit.n, self.circuit.has_charge, stamp_lanes, perf);
             self.circuit.par_eval = &par.?;
             // C7 step 2's census: statistics only.
             if (self.config.knobs.tran_stats) par.?.printCensus();

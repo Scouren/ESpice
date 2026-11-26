@@ -28,7 +28,7 @@
 //! The serial walks are `host_walks.zig`, re-exported here.
 //!
 //! Three levers sit beside the shipped path, each read once in `init`
-//! (`Levers`): C7 forms `A = G + alpha C` in the reduce, by the lane that
+//! (`core.perf.Levers`): C7 forms `A = G + alpha C` in the reduce, by the lane that
 //! just summed the cell's g and c; N8 claims chunks and blocks lane-affine
 //! (`par_lanes.Affinity`); C6 parks waiting lanes after a short spin
 //! (`par_lanes.Arrivals`). None moves a bit of the planes. N3 tracks the
@@ -40,10 +40,10 @@
 //! docs/perf_research/04-levers-cpu.md (C6, C7), 09-after-the-levers.md (N8).
 //!
 //! Contents:
-//! - `pub const Mode`, `stampRange`, `limitBatches`, `seedBatches`,
-//!   `clearLimitBatches`, `updateBatches`, `stateCtlBatches`, `minReject`
-//!   (re-exports of `host_walks.zig`)
-//! - `pub const Levers = struct`, `pub const FormA = struct`
+//! - `pub const stampRange`, `limitBatches`, `seedBatches`,
+//!   `clearLimitBatches`, `updateBatches`, `stateCtlBatches` (re-exports of
+//!   `host_walks.zig`, which `gpu/` reads)
+//! - `pub const FormA = struct`
 //! - `pub const ParEval = struct` (`Base`, `init`, `deinit`, `run`, `formsA`,
 //!   `setTracking`, `chargesClean`, `census`, `printCensus`, `limit`, `update`,
 //!   `each`)
@@ -53,6 +53,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const builtin = @import("builtin");
 const abi = @import("device").abi;
+const Levers = @import("core").perf.Levers;
 const host_walks = @import("host_walks.zig");
 const Companion = @import("tran/integrator.zig").Companion;
 const par_lanes = @import("par_lanes.zig");
@@ -64,8 +65,6 @@ const cutBlocks = par_lanes.cutBlocks;
 const Batch = abi.Batch;
 const Planes = abi.Planes;
 
-/// Which planes a stamp writes (`host_walks.Mode`).
-pub const Mode = host_walks.Mode;
 /// The serial stamp of one batch's instance range.
 pub const stampRange = host_walks.stampRange;
 /// The serial hook walks (`host_walks.zig`).
@@ -74,24 +73,8 @@ pub const seedBatches = host_walks.seedBatches;
 pub const clearLimitBatches = host_walks.clearLimitBatches;
 pub const updateBatches = host_walks.updateBatches;
 pub const stateCtlBatches = host_walks.stateCtlBatches;
-pub const minReject = host_walks.minReject;
 /// An instance's eval cost estimate (`par_lanes.instanceWeight`).
 pub const instanceWeight = par_lanes.instanceWeight;
-
-/// The ParEval levers under evaluation (`core.perf.Levers`), as the
-/// executor reads them off the knobs; all false is the shipped path.
-pub const Levers = struct {
-    /// Park waiting lanes after `par_lanes.park_spins_short` pauses,
-    /// barriers included, with no yields.
-    c6: bool = false,
-    /// Form `A = G + alpha C` in the reduce (`run`'s `a_alpha`); only on a
-    /// circuit with charge.
-    c7: bool = false,
-    /// Lane-affine claiming of chunks and blocks.
-    n8: bool = false,
-    /// N3: the per-chunk and per-batch verdict tables `setTracking` needs.
-    n3: bool = false,
-};
 
 /// What lever C7 has the reduce form beside the planes (`ParEval.run`).
 pub const FormA = struct {
@@ -177,7 +160,7 @@ pub const ParEval = struct {
     job_base: Base,
     job_x: []const f64,
     job_t: f64,
-    job_mode: Mode,
+    job_mode: host_walks.Mode,
     job_form: ?FormA = null,
     job_kind: Kind = .stamp,
     job_x_mut: []f64 = &.{},
@@ -232,7 +215,8 @@ pub const ParEval = struct {
     /// whose stamps are dropped. Fails with
     /// `error.OutOfMemory` on allocation or when the tapes hold more than
     /// 2^32 positions. A single-threaded build runs one lane. `levers`
-    /// picks the paths (`Levers`); N8 builds its tables here, once.
+    /// picks the paths (C6, C7, N8 and N3 of `core.perf.Levers`; all false is
+    /// the shipped path); N8 builds its tables here, once.
     pub fn init(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -391,7 +375,7 @@ pub const ParEval = struct {
     /// rhs and q it just wrote; a stamp the caller adds after `run` (the
     /// ground pin) is its to re-form. Under `setTracking` a `.full` or
     /// `.newton` pass records its charge verdict (`chargesClean`).
-    pub fn run(self: *ParEval, batches: []const Batch, planes: Planes, base: Base, x: []const f64, t: f64, mode: Mode, form: ?FormA) void {
+    pub fn run(self: *ParEval, batches: []const Batch, planes: Planes, base: Base, x: []const f64, t: f64, mode: host_walks.Mode, form: ?FormA) void {
         if (mode == .charge and !self.has_charge) return;
         assert(batches.len == self.slot_base.len);
         assert(mode == .newton or (base.g.len == 0 and base.c.len == 0));
@@ -707,7 +691,7 @@ pub const ParEval = struct {
     }
 
     /// Reduces cells `[lo, hi)` of the combined slot-then-row index.
-    fn reduceBlock(self: *ParEval, lo: u32, hi: u32, comptime mode: Mode) void {
+    fn reduceBlock(self: *ParEval, lo: u32, hi: u32, comptime mode: host_walks.Mode) void {
         const pl = self.job_planes;
         if (lo < self.nnz and mode != .charge) {
             const end = @min(hi, self.nnz);
