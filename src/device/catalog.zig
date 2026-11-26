@@ -12,10 +12,13 @@
 //! - `pub fn vtable(comptime name: []const u8) *const abi.DeviceVtable`
 //! - `pub fn byName(comptime name: []const u8) type`
 //! - `pub fn has(comptime name: []const u8) bool`
+//! - `pub const Builtins`, `pub const Device`, `pub const builtins`
 
 const std = @import("std");
 const assert = std.debug.assert;
 const abi = @import("device_abi");
+const descriptor = @import("catalog/descriptor.zig");
+const select = @import("select.zig");
 
 /// Every build-time device type, one decl per binding name.
 pub const models = @import("models");
@@ -32,6 +35,21 @@ pub const catalog: []const Entry = blk: {
     const frozen = rows;
     break :blk &frozen;
 };
+
+/// The catalog over the built-in models: one descriptor per decl of
+/// `models`, each joined at comptime to its `select.zig` row, and the
+/// lookups by name, letter, module and LEVEL. A model without a row, or a
+/// row that does not fit its model, fails to compile with the rule broken.
+/// Nothing pays for it until it is named: the parameter tables of all 88
+/// models are about 24,000 rows built at comptime.
+pub const Builtins = descriptor.Catalog(models, &select.rows, getter);
+
+/// One tag per built-in model, in `models` order: its integer is the
+/// `DeviceType` `Library` gives the model.
+pub const Device = Builtins.Device;
+
+/// The built-in descriptors, indexed by a `Device`'s integer.
+pub const builtins: *const [Builtins.count]descriptor.Descriptor = &Builtins.descriptors;
 
 /// Returns the binding name of device type `D`, or null when `D` is not in
 /// the catalog.
@@ -71,4 +89,14 @@ pub fn byName(comptime name: []const u8) type {
 /// Returns whether a model is registered as `name`.
 pub fn has(comptime name: []const u8) bool {
     return @hasDecl(models, name);
+}
+
+// ---- private ----
+
+/// The type-erased vtable getter of built-in `name`: the `arp_device_<name>`
+/// its linked object exports.
+fn getter(comptime name: []const u8) descriptor.Getter {
+    assert(name.len > 0);
+    assert(@hasDecl(models, name));
+    return @ptrCast(@extern(*const fn () callconv(.c) *const abi.DeviceVtable, .{ .name = "arp_device_" ++ name }));
 }
