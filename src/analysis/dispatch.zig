@@ -7,14 +7,13 @@
 //! `analysis()` kind).
 //!
 //! Contents:
-//! - `pub const SimKind`
 //! - `pub const Facts = struct` (`Sim`, `Evals`, `Gpu`)
 //! - `pub const facts: std.EnumArray(requests.Kind, Facts)`
 //! - `pub fn run(ctx: *const RunCtx, job: requests.Query) !Result`
 //! - `pub fn module(comptime kind: requests.Kind) type`
 //! - `pub fn freqLaneKind(kind: requests.Kind) bool`
 //! - `pub fn gpuFreqLaneKind(kind: requests.Kind) bool`
-//! - `pub fn simKind(job: requests.Query) SimKind`
+//! - `pub fn simKind(job: requests.Query) types.AnalysisKind`
 //! - `pub fn queryTemp(job: requests.Query) ?f64`
 //! - `pub fn queryVariant(job: requests.Query) ?u32`
 //! - `pub fn expectedEvals(job: requests.Query) f64`
@@ -24,9 +23,6 @@ const assert = std.debug.assert;
 const requests = @import("core").query;
 const types = @import("types.zig");
 const op = @import("dc/op.zig");
-
-/// The analysis kind a device's `analysis()` reads.
-pub const SimKind = @FieldType(@import("device").abi.SimState, "kind");
 
 /// What the frame knows about a kind without running it: one row of
 /// `facts`. No invariant between the fields.
@@ -177,7 +173,7 @@ pub fn gpuFreqLaneKind(kind: requests.Kind) bool {
 /// Small-signal linearizations run as analysis("ac") or ("noise"), LRM
 /// Table 4-22, as ngspice's MODEINITSMSIG load sets ANALYSIS_AC for ac,
 /// noise, pz and disto (osdiload.c:165).
-pub fn simKind(job: requests.Query) SimKind {
+pub fn simKind(job: requests.Query) types.AnalysisKind {
     const transient = if (job == .op) job.op.tran_op else @as(requests.Kind, job).transient();
     return switch (facts.get(job).sim) {
         .ac => .ac,

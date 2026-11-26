@@ -6,7 +6,7 @@
 //! Cites Verilog-AMS LRM §4.6.1 (`analysis()`).
 //!
 //! Contents:
-//! - `pub const Circuit`, `Knobs`, `EvalHook`, `Display`, `AcParam`, `GROUND`, `freeze`
+//! - `pub const Circuit`, `Knobs`, `EvalHook`, `Display`, `AcParam`, `GROUND`
 //! - `pub const CardNames`, `ParamRef`, `NoiseSource`, `AnalysisKind`, `Result`
 //! - `pub const RunCtx = struct`
 //! - `pub fn ErrorOf(comptime f: anytype) type`
@@ -27,8 +27,6 @@ pub const EvalHook = circuit_mod.EvalHook;
 pub const Display = circuit_mod.Display;
 pub const AcParam = circuit_mod.AcParam;
 pub const GROUND = circuit_mod.GROUND;
-/// Builds an owning Circuit from protos, for tests (`circuit_life.freeze`).
-pub const freeze = circuit_mod.init;
 pub const CardNames = core.query.CardNames;
 pub const ParamRef = abi.ParamRef;
 pub const NoiseSource = abi.NoiseSource;

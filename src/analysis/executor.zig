@@ -17,9 +17,7 @@
 //! - `pub const Executor = struct` (`Outcome`, `create`, `start`, `wait`,
 //!   `stopped`, `cancel`, `result`, `operatingPoint`, `destroy`, and the
 //!   batch members `materialize`, `finishAlone`, `settleLabeled`, `settle`,
-//!   `seedUic`, `opStart`, `finish`, `runCtx`, `sayNames`, `executeBatch`,
-//!   `executeGpuBatch`, `runGpuWave`, `runGpuOps`, `executeGpuFreqBatch`,
-//!   `precompute`, `frequencyPlan`, `gpuMembers`)
+//!   `seedUic`, `opStart`, `finish`, `runCtx`, `sayNames`, `executeBatch`)
 //! - `pub const LanePlan`, `lanePlan`, `borrow_min_weight`, `borrow_min_nnz`
 //! - `pub const OpStart = enum(u8)`, `pub fn opStartOf(deck: *const Deck, job: requests.Query) OpStart`
 
@@ -134,13 +132,6 @@ pub const Executor = struct {
     pub const Outcome = Controller.Outcome;
     /// Lane batches (`executor_lanes.zig`).
     pub const executeBatch = executor_lanes.executeBatch;
-    pub const executeGpuBatch = executor_lanes.executeGpuBatch;
-    pub const runGpuWave = executor_lanes.runGpuWave;
-    pub const runGpuOps = executor_lanes.runGpuOps;
-    pub const executeGpuFreqBatch = executor_lanes.executeGpuFreqBatch;
-    pub const precompute = executor_lanes.precompute;
-    pub const frequencyPlan = executor_lanes.frequencyPlan;
-    pub const gpuMembers = executor_lanes.gpuMembers;
 
     /// Builds the executor without starting it; its circuit is built on
     /// the worker thread when the first quantum starts (`materialize`), so
@@ -436,8 +427,7 @@ pub const Executor = struct {
             // still stages and reduces, so the 1-vs-N oracle
             // (tools/determinism.sh) keeps comparing that path to the serial one.
             const stamp_lanes: u32 = @intCast(@max(1, @min(eval_lanes, deviceWeight(&self.circuit) / lane_min_weight)));
-            const levers: par_eval.Levers = .{ .c6 = perf.c6, .c7 = perf.c7, .n8 = perf.n8, .n3 = perf.n3 };
-            par = try ParEval.init(self.allocator, self.io, self.circuit.batches, self.circuit.nnz, self.circuit.n, self.circuit.has_charge, stamp_lanes, levers);
+            par = try ParEval.init(self.allocator, self.io, self.circuit.batches, self.circuit.nnz, self.circuit.n, self.circuit.has_charge, stamp_lanes, perf);
             self.circuit.par_eval = &par.?;
             // C7 step 2's census: statistics only.
             if (self.config.knobs.tran_stats) par.?.printCensus();
@@ -702,7 +692,7 @@ pub fn lanePlan(weight: u64, nnz: u32) LanePlan {
 /// operating point sits too far away for a warm start to land where the
 /// cold ladder does: variants/step_temp_source.sp); else cold. A lane batch
 /// solves every lane from one start (`op_lanes.solveLanes` takes one
-/// `Options`), so `Session.peerOf` groups only rows whose starts agree.
+/// `Options`), so `session_sched.peerOf` groups only rows whose starts agree.
 /// Asserts that `job` is an `.op`.
 pub fn opStartOf(deck: *const Deck, job: requests.Query) OpStart {
     assert(job == .op);

@@ -39,7 +39,7 @@ const Allocator = std.mem.Allocator;
 const abi = @import("device").abi;
 const Circuit = @import("Circuit.zig").Circuit;
 const Display = @import("Circuit.zig").Display;
-const par_eval = @import("par_eval.zig");
+const host_walks = @import("host_walks.zig");
 const direct = @import("solver").direct;
 const Temper = @import("core").Temper;
 
@@ -74,7 +74,7 @@ pub fn applyLimits(self: *const Circuit, x: []f64, x_old: []const f64) bool {
     assert(x_old.len >= self.n);
     if (self.gpuContext()) |g| return g.applyLimits(x, x_old, self.sim);
     if (self.par_eval) |p| return p.limit(self.batches, x, x_old);
-    return par_eval.limitBatches(self.batches, x, x_old);
+    return host_walks.limitBatches(self.batches, x, x_old);
 }
 
 /// Sets every `idt` state unknown with an ic to that ic (`Hooks.seed_ic`):
@@ -95,14 +95,14 @@ pub fn seedNodesets(self: *const Circuit, x: []f64) void {
 /// limiters clamp against the seed. Cold starts only.
 pub fn seedJunctions(self: *const Circuit, x: []f64) void {
     if (self.gpuContext()) |g| return g.seedJunctions(x);
-    par_eval.seedBatches(self.batches, x);
+    host_walks.seedBatches(self.batches, x);
 }
 
 /// Resets device-private limiting state after a Newton solve, so later
 /// evals (waveform, AC, noise) see the node vector itself.
 pub fn clearLimits(self: *const Circuit) void {
     if (self.gpuContext()) |g| return g.clearLimits();
-    par_eval.clearLimitBatches(self.batches);
+    host_walks.clearLimitBatches(self.batches);
 }
 
 /// Starts a nonlinear solve: `$simparam("iteration")` reads 1.
@@ -163,7 +163,7 @@ pub fn updateStates(self: *Circuit, x: []const f64) ?f64 {
 /// solve may push (`Hooks.commit_state`). The transient calls it once per
 /// accepted point, before `stateCtl(.commit)`.
 pub fn commitStates(self: *const Circuit, x: []const f64) ?f64 {
-    return par_eval.minReject(self.batches, "commit_state", x);
+    return host_walks.minReject(self.batches, "commit_state", x);
 }
 
 /// Commits, reverts or queries the accepted device state. `.commit` at every
@@ -178,7 +178,7 @@ pub fn stateCtl(self: *Circuit, sop: abi.StateCtlOp) bool {
         d.staged.clearRetainingCapacity();
     };
     if (self.gpuContext()) |g| return g.stateCtl(sop, self.sim);
-    return par_eval.stateCtlBatches(self.batches, sop);
+    return host_walks.stateCtlBatches(self.batches, sop);
 }
 
 /// Returns the smallest model delay (`D.delays`) in the circuit, or null.
@@ -341,7 +341,7 @@ pub fn collectNoiseSources(self: *const Circuit, x: []const f64, gpa: Allocator)
 /// `updateBatches` on the host, over ParEval's lanes when it exists.
 fn hostUpdate(self: *const Circuit, x: []const f64) ?f64 {
     if (self.par_eval) |p| return p.update(self.batches, x);
-    return par_eval.updateBatches(self.batches, x);
+    return host_walks.updateBatches(self.batches, x);
 }
 
 /// Stages every `Hooks.say` line at x, before `updateState` moves the

@@ -6,21 +6,13 @@
 //! Cites #13; dev/research/lane-batched-simulation.md; 05 5.3b.
 //!
 //! Contents:
-//! - `makeExecutor`
 //! - `gather`
-//! - `peerOf`
 //! - `lead`
-//! - `gpuLaned`
-//! - `staticWide`
-//! - `gatherWide`
-//! - `shareWithHost`
 //! - `settlePeers`
 //! - `launch`
 //! - `settle`
-//! - `laneDone`
 //! - `assemble`
 //! - `readerDone`
-//! - `releaseIfRead`
 //! - `advanceReady`
 //! - `event`
 //! - `requeue`
@@ -54,38 +46,6 @@ const lane_window = jobs_mod.lane_window;
 const sameLaneJob = jobs_mod.sameLaneJob;
 const batchable = jobs_mod.batchable;
 
-pub fn makeExecutor(self: *Session, i: usize) !void {
-    if (self.rows.items(.executor)[i] != null) return;
-    const dep = self.rows.items(.dependency)[i];
-    const initial = if (dep == none) null else self.rows.items(.executor)[@backingInt(dep)];
-    // Query `i` may take its source's state only as its last reader,
-    // once every other reader has stopped a quantum: their copies are done.
-    const last = if (dep == none) self.last_template_reader and self.root_readers == 1 else self.rows.items(.readers)[@backingInt(dep)] == 1;
-    self.rows.items(.executor)[i] = try execution.Executor.create(
-        self.allocator,
-        self.io,
-        self.templateOf(i),
-        self.deck,
-        self.jobAt(i),
-        initial,
-        (if (dep == none) self.config.final_plan else self.final(@backingInt(dep))) and last,
-        self.config,
-    );
-    if (self.stream) |s| if (@backingInt(s.id) == i) {
-        self.rows.items(.executor)[i].?.stream = s.writer;
-    };
-    // A result reader reads its `.tran`'s rows when that run kept them,
-    // else runs its own transient as it would alone (#231).
-    const reads = self.rows.items(.reads)[i];
-    if (reads != none) if (self.rows.items(.executor)[@backingInt(reads)]) |src| {
-        if (self.effectiveStatus(@backingInt(reads)) == .complete and src.stream == null)
-            self.rows.items(.executor)[i].?.source = src;
-    };
-    self.rows.items(.executor)[i].?.row = @intCast(i);
-    if (self.config.timing_in_depth)
-        self.rows.items(.executor)[i].?.controller.options.timing_query = @fromBackingInt(@intCast(i));
-}
-
 /// The grouping pass (lane-batched-simulation.md §2): makes ready `.op`,
 /// `batchable` row `i` (`.op`, `.dc`, `.tran`, `.pss`, an AC-family kind or
 /// a `.mc`/`.temp` lane row) the leader of a lane batch with up to
@@ -106,7 +66,7 @@ pub fn gather(self: *Session, i: usize, workers: u16) void {
     assert(workers >= 1);
     const lane_width = execution.lane_width;
     const config = self.config;
-    if (config.gpu_lanes and self.gpuLaned(i)) return self.gatherWide(i);
+    if (config.gpu_lanes and gpuLaned(self, i)) return gatherWide(self, i);
     if (!execution.lanesOn(config) or config.backend != .cpu or config.device_threads != 1 or config.timing_in_depth) return;
     const ji = self.jobAt(i);
     if (!batchable(ji) or self.rows.items(.executor)[i] != null) return;
@@ -120,27 +80,11 @@ pub fn gather(self: *Session, i: usize, workers: u16) void {
     for (0..from_urgent + @min(queued.len, lane_window)) |at| {
         if (n == peers.len) break;
         const j = if (at < from_urgent) urgent[urgent.len - 1 - at] else queued[at - from_urgent];
-        if (!self.peerOf(i, ji, j)) continue;
+        if (!peerOf(self, i, ji, j)) continue;
         peers[n] = j;
         n += 1;
     }
     _ = self.lead(i, peers[0..n]);
-}
-
-/// Row `j` may join leader `i` (whose query is `ji`) in a lane batch: a
-/// ready, never-started row other than `i` on its template, with a
-/// prerequisite exactly when `i` has one, `sameLaneJob` options and, for an
-/// operating point, the same start (`executor.opStartOf`).
-pub fn peerOf(self: *const Session, i: usize, ji: requests.Query, j: usize) bool {
-    const rows = self.rows.slice();
-    const jj = self.jobAt(j);
-    return j != i and self.ready(j) and !rows.items(.running)[j] and rows.items(.executor)[j] == null and
-        rows.items(.template)[j] == rows.items(.template)[i] and
-        (rows.items(.dependency)[j] == none) == (rows.items(.dependency)[i] == none) and
-        sameLaneJob(ji, jj) and
-        // One batch, one start: `op_lanes.solveLanes` takes one `Options`
-        // for every lane.
-        (ji != .op or execution.opStartOf(self.deck, ji) == execution.opStartOf(self.deck, jj));
 }
 
 /// Makes row `i` the leader of `peers` (rows): builds every executor
@@ -149,94 +93,18 @@ pub fn peerOf(self: *const Session, i: usize, ji: requests.Query, j: usize) bool
 /// empty or the leader or its list cannot be built.
 pub fn lead(self: *Session, i: usize, peers: []const usize) ?*execution.Executor {
     if (peers.len == 0) return null;
-    self.makeExecutor(i) catch return null;
+    makeExecutor(self, i) catch return null;
     const leader = self.rows.items(.executor)[i].?;
     const list = leader.work.allocator().alloc(*execution.Executor, peers.len) catch return null;
     var taken: usize = 0;
     for (peers) |j| {
-        self.makeExecutor(j) catch continue;
+        makeExecutor(self, j) catch continue;
         list[taken] = self.rows.items(.executor)[j].?;
         taken += 1;
         self.rows.items(.running)[j] = true;
     }
     leader.peers = list[0..taken];
     return leader;
-}
-
-/// Row i is a never-built transient, shooting, HB, AC-family or
-/// `staticWide` row: under `Config.gpu_lanes` it gathers as GPU lanes.
-/// A row `shareWithHost` gave the CPU already has its executor.
-pub fn gpuLaned(self: *const Session, i: usize) bool {
-    const gpu = dispatch.facts.get(self.kindAt(i)).gpu;
-    return (gpu == .wave or gpu == .freq or self.staticWide(i)) and self.rows.items(.executor)[i] == null;
-}
-
-/// Row i is an operating point or `.dc` sweep that batches as GPU
-/// lanes (`Config.gpu_static`).
-pub fn staticWide(self: *const Session, i: usize) bool {
-    return self.config.gpu_static and dispatch.facts.get(self.kindAt(i)).gpu == .static;
-}
-
-/// The GPU lane form of `gather`: up to `gpu_lane_cap - 1` ready,
-/// never-started transient, shooting, HB or AC-family rows of row i's
-/// template and options, from all of `urgent` and the queue (the rows are ready together
-/// under breadth-first order). A row whose executor cannot be built is
-/// left to run alone.
-/// ponytail: an ineligible sweep (`tran.gpuLaneRefusal`) still gathers
-/// and then runs its lanes one after another on one worker; check the
-/// template before gathering if that ever costs a `--jobs` run.
-pub fn gatherWide(self: *Session, i: usize) void {
-    const ji = self.jobAt(i);
-    var peers: std.ArrayList(usize) = .empty;
-    defer peers.deinit(self.allocator);
-    // Bound the actual GPU lanes: frequencies for AC, collocation
-    // samples for HB. The full tone box is an upper bound after
-    // frequency merging/truncation; one tone uses 2x oversampling.
-    const width: u32 = if (execution.gpuFreqLaneKind(ji))
-        @import("solver").freq_solve.FreqSolver.W
-    else if (ji == .hb) blk: {
-        var samples: u32 = 2 * (2 * @as(u32, ji.hb.n_harmonics) + 1);
-        for (ji.hb.extra_harmonics) |h|
-            samples = std.math.mul(u32, samples, 2 * @as(u32, h) + 1) catch std.math.maxInt(u32);
-        break :blk samples;
-    } else 1;
-    const cap = @max(self.config.gpu_lane_cap / width, 1) - 1;
-    const queued = self.queue.items[@min(self.queue_head, self.queue.items.len)..];
-    for ([_][]const u32{ self.urgent.items, queued }) |list| for (list) |j32| {
-        if (peers.items.len == cap) break;
-        const j: usize = j32;
-        if (!self.peerOf(i, ji, j) or std.mem.indexOfScalar(usize, peers.items, j) != null) continue;
-        peers.append(self.allocator, j) catch break;
-    };
-    // Lanes in row order, whatever order the OPs finished in, so lane 0
-    // (the LU plan's source) and the host share are the same each run.
-    std.mem.sortUnstable(usize, peers.items, {}, std.sort.asc(usize));
-    self.shareWithHost(&peers);
-    const leader = self.lead(i, peers.items) orelse return;
-    // Under a final plan a member nothing reads drops its circuit with
-    // its wave (`Executor.executeGpuBatch`), as `releaseIfRead` would
-    // once the batch ends.
-    leader.no_readers = self.final(i) and self.rows.items(.readers)[i] == 0;
-    for (leader.peers) |p| p.no_readers = self.final(p.row) and self.rows.items(.readers)[p.row] == 0;
-}
-
-/// `Config.gpu_share` f: of a GPU batch leader and its gathered
-/// `peers`, the first ceil(f * all) stay on the device and the rest
-/// leave `peers` with a CPU executor, which the pool runs alongside the
-/// batch. The split is by row order, so a run is reproducible.
-pub fn shareWithHost(self: *Session, peers: *std.ArrayList(usize)) void {
-    const f = self.config.gpu_share;
-    if (!(f > 0 and f < 1)) return;
-    const all: f64 = @floatFromInt(1 + peers.items.len);
-    const keep: usize = @intFromFloat(@max(1, @ceil(f * all)) - 1);
-    if (keep >= peers.items.len) return;
-    for (peers.items[keep..]) |j| {
-        self.makeExecutor(j) catch continue;
-        const e = self.rows.items(.executor)[j].?;
-        e.config.backend = .cpu;
-        e.config.gpu_lanes = false;
-    }
-    peers.shrinkRetainingCapacity(keep);
 }
 
 /// Settles the peers of batch leader `i`, which has stopped: each takes
@@ -265,8 +133,8 @@ pub fn settlePeers(self: *Session, i: usize) void {
             self.rows.items(.failure)[j] = failure;
         }
         if (first) self.readerDone(j);
-        self.releaseIfRead(j);
-        self.laneDone(j);
+        releaseIfRead(self, j);
+        laneDone(self, j);
     }
 }
 
@@ -275,7 +143,7 @@ pub fn settlePeers(self: *Session, i: usize) void {
 /// when it could not start.
 pub fn launch(self: *Session, i: usize, quantum: Quantum, signal: *std.Io.Semaphore) bool {
     const started = blk: {
-        self.makeExecutor(i) catch |err| break :blk err;
+        makeExecutor(self, i) catch |err| break :blk err;
         const exec = self.rows.items(.executor)[i].?;
         if (self.stream_opener) |o| if (exec.stream == null and exec.peers.len == 0 and
             self.rows.items(.status)[i] == .pending and self.rows.items(.output)[i] != no_output and
@@ -291,7 +159,7 @@ pub fn launch(self: *Session, i: usize, quantum: Quantum, signal: *std.Io.Semaph
     self.rows.items(.status)[i] = .failed;
     self.rows.items(.failure)[i] = started;
     if (first) self.readerDone(i);
-    self.laneDone(i);
+    laneDone(self, i);
     return false;
 }
 
@@ -317,24 +185,9 @@ pub fn settle(self: *Session, i: usize) void {
         .cancelled => self.rows.items(.status)[i] = .cancelled,
     }
     if (first) self.readerDone(i);
-    self.releaseIfRead(i);
-    self.laneDone(i);
+    releaseIfRead(self, i);
+    laneDone(self, i);
     self.settlePeers(i);
-}
-
-/// Assembles the split query lane row `i` belongs to once `i`, the last
-/// of its lanes to end, has.
-pub fn laneDone(self: *Session, i: usize) void {
-    const owner = self.rows.items(.owner)[i];
-    if (owner == none or !self.rows.items(.status)[i].terminal()) return;
-    const g = @backingInt(owner);
-    for (g - self.rows.items(.lanes)[g]..g) |l| if (!self.rows.items(.status)[l].terminal()) return;
-    self.assemble(g) catch |err| {
-        self.rows.items(.status)[g] = .failed;
-        self.rows.items(.failure)[g] = err;
-    };
-    // A `.dc` reads its OP for a whole rerun (`addRow`); ended here, it never will.
-    if (self.kindAt(g) == .dc and self.rows.items(.status)[g].terminal()) self.readerDone(g);
 }
 
 /// Ends split query `g`, whose lanes all ended: as its first lane (in
@@ -369,7 +222,7 @@ pub fn assemble(self: *Session, g: usize) !void {
             dc_segments.note(self.deck.card_names, job.dc, seam, at);
             e.destroy();
             self.rows.items(.executor)[g] = null;
-            try self.makeExecutor(g);
+            try makeExecutor(self, g);
             self.urgent.appendAssumeCapacity(@intCast(g));
             return;
         }
@@ -398,15 +251,8 @@ pub fn readerDone(self: *Session, i: usize) void {
         self.root_readers -= 1;
     } else {
         self.rows.items(.readers)[@backingInt(dep)] -= 1;
-        self.releaseIfRead(@backingInt(dep));
+        releaseIfRead(self, @backingInt(dep));
     }
-}
-
-/// Under a final plan nothing reads a finished query's circuit once
-/// its dependents have copied it; its result lives elsewhere.
-pub fn releaseIfRead(self: *Session, i: usize) void {
-    if (self.final(i) and self.rows.items(.status)[i] == .complete and self.rows.items(.readers)[i] == 0)
-        self.rows.items(.executor)[i].?.circuit.release();
 }
 
 /// Advances each of `ids` by one quantum, at most `limits.max_parallel` at
@@ -493,7 +339,7 @@ pub fn nextReady(self: *Session) ?usize {
         // ponytail: one scan of `running` per call; count it if a sweep
         // of 100k points makes the scan show.
         const top = self.urgent.getLastOrNull() orelse return null;
-        const laned = self.gpuLaned(top);
+        const laned = gpuLaned(self, top);
         if (laned and std.mem.indexOfScalar(bool, self.rows.items(.running), true) != null) return null;
         // The batch leader is the lowest ready row, not the last OP to finish.
         if (laned) std.mem.sortUnstable(u32, self.urgent.items, {}, std.sort.desc(u32));
@@ -591,4 +437,150 @@ fn stitchSegments(self: *Session, first: usize, g: usize, out: []f64, ncols: usi
     const scratch = try self.allocator.alloc(f64, 3 * ckt.n);
     defer self.allocator.free(scratch);
     return dc_segments.stitch(out, parts[0..k], seams[0..k], ncols, self.jobAt(g).dc, ckt.current_row, scratch);
+}
+
+fn makeExecutor(self: *Session, i: usize) !void {
+    if (self.rows.items(.executor)[i] != null) return;
+    const dep = self.rows.items(.dependency)[i];
+    const initial = if (dep == none) null else self.rows.items(.executor)[@backingInt(dep)];
+    // Query `i` may take its source's state only as its last reader,
+    // once every other reader has stopped a quantum: their copies are done.
+    const last = if (dep == none) self.last_template_reader and self.root_readers == 1 else self.rows.items(.readers)[@backingInt(dep)] == 1;
+    self.rows.items(.executor)[i] = try execution.Executor.create(
+        self.allocator,
+        self.io,
+        self.templateOf(i),
+        self.deck,
+        self.jobAt(i),
+        initial,
+        (if (dep == none) self.config.final_plan else self.final(@backingInt(dep))) and last,
+        self.config,
+    );
+    if (self.stream) |s| if (@backingInt(s.id) == i) {
+        self.rows.items(.executor)[i].?.stream = s.writer;
+    };
+    // A result reader reads its `.tran`'s rows when that run kept them,
+    // else runs its own transient as it would alone (#231).
+    const reads = self.rows.items(.reads)[i];
+    if (reads != none) if (self.rows.items(.executor)[@backingInt(reads)]) |src| {
+        if (self.effectiveStatus(@backingInt(reads)) == .complete and src.stream == null)
+            self.rows.items(.executor)[i].?.source = src;
+    };
+    self.rows.items(.executor)[i].?.row = @intCast(i);
+    if (self.config.timing_in_depth)
+        self.rows.items(.executor)[i].?.controller.options.timing_query = @fromBackingInt(@intCast(i));
+}
+
+/// Row `j` may join leader `i` (whose query is `ji`) in a lane batch: a
+/// ready, never-started row other than `i` on its template, with a
+/// prerequisite exactly when `i` has one, `sameLaneJob` options and, for an
+/// operating point, the same start (`executor.opStartOf`).
+fn peerOf(self: *const Session, i: usize, ji: requests.Query, j: usize) bool {
+    const rows = self.rows.slice();
+    const jj = self.jobAt(j);
+    return j != i and self.ready(j) and !rows.items(.running)[j] and rows.items(.executor)[j] == null and
+        rows.items(.template)[j] == rows.items(.template)[i] and
+        (rows.items(.dependency)[j] == none) == (rows.items(.dependency)[i] == none) and
+        sameLaneJob(ji, jj) and
+        // One batch, one start: `op_lanes.solveLanes` takes one `Options`
+        // for every lane.
+        (ji != .op or execution.opStartOf(self.deck, ji) == execution.opStartOf(self.deck, jj));
+}
+
+/// Row i is a never-built transient, shooting, HB, AC-family or
+/// `staticWide` row: under `Config.gpu_lanes` it gathers as GPU lanes.
+/// A row `shareWithHost` gave the CPU already has its executor.
+fn gpuLaned(self: *const Session, i: usize) bool {
+    const gpu = dispatch.facts.get(self.kindAt(i)).gpu;
+    return (gpu == .wave or gpu == .freq or staticWide(self, i)) and self.rows.items(.executor)[i] == null;
+}
+
+/// Row i is an operating point or `.dc` sweep that batches as GPU
+/// lanes (`Config.gpu_static`).
+fn staticWide(self: *const Session, i: usize) bool {
+    return self.config.gpu_static and dispatch.facts.get(self.kindAt(i)).gpu == .static;
+}
+
+/// The GPU lane form of `gather`: up to `gpu_lane_cap - 1` ready,
+/// never-started transient, shooting, HB or AC-family rows of row i's
+/// template and options, from all of `urgent` and the queue (the rows are ready together
+/// under breadth-first order). A row whose executor cannot be built is
+/// left to run alone.
+/// ponytail: an ineligible sweep (`tran.gpuLaneRefusal`) still gathers
+/// and then runs its lanes one after another on one worker; check the
+/// template before gathering if that ever costs a `--jobs` run.
+fn gatherWide(self: *Session, i: usize) void {
+    const ji = self.jobAt(i);
+    var peers: std.ArrayList(usize) = .empty;
+    defer peers.deinit(self.allocator);
+    // Bound the actual GPU lanes: frequencies for AC, collocation
+    // samples for HB. The full tone box is an upper bound after
+    // frequency merging/truncation; one tone uses 2x oversampling.
+    const width: u32 = if (execution.gpuFreqLaneKind(ji))
+        @import("solver").freq_solve.FreqSolver.W
+    else if (ji == .hb) blk: {
+        var samples: u32 = 2 * (2 * @as(u32, ji.hb.n_harmonics) + 1);
+        for (ji.hb.extra_harmonics) |h|
+            samples = std.math.mul(u32, samples, 2 * @as(u32, h) + 1) catch std.math.maxInt(u32);
+        break :blk samples;
+    } else 1;
+    const cap = @max(self.config.gpu_lane_cap / width, 1) - 1;
+    const queued = self.queue.items[@min(self.queue_head, self.queue.items.len)..];
+    for ([_][]const u32{ self.urgent.items, queued }) |list| for (list) |j32| {
+        if (peers.items.len == cap) break;
+        const j: usize = j32;
+        if (!peerOf(self, i, ji, j) or std.mem.indexOfScalar(usize, peers.items, j) != null) continue;
+        peers.append(self.allocator, j) catch break;
+    };
+    // Lanes in row order, whatever order the OPs finished in, so lane 0
+    // (the LU plan's source) and the host share are the same each run.
+    std.mem.sortUnstable(usize, peers.items, {}, std.sort.asc(usize));
+    shareWithHost(self, &peers);
+    const leader = self.lead(i, peers.items) orelse return;
+    // Under a final plan a member nothing reads drops its circuit with
+    // its wave (`executor_lanes.executeGpuBatch`), as `releaseIfRead` would
+    // once the batch ends.
+    leader.no_readers = self.final(i) and self.rows.items(.readers)[i] == 0;
+    for (leader.peers) |p| p.no_readers = self.final(p.row) and self.rows.items(.readers)[p.row] == 0;
+}
+
+/// `Config.gpu_share` f: of a GPU batch leader and its gathered
+/// `peers`, the first ceil(f * all) stay on the device and the rest
+/// leave `peers` with a CPU executor, which the pool runs alongside the
+/// batch. The split is by row order, so a run is reproducible.
+fn shareWithHost(self: *Session, peers: *std.ArrayList(usize)) void {
+    const f = self.config.gpu_share;
+    if (!(f > 0 and f < 1)) return;
+    const all: f64 = @floatFromInt(1 + peers.items.len);
+    const keep: usize = @intFromFloat(@max(1, @ceil(f * all)) - 1);
+    if (keep >= peers.items.len) return;
+    for (peers.items[keep..]) |j| {
+        makeExecutor(self, j) catch continue;
+        const e = self.rows.items(.executor)[j].?;
+        e.config.backend = .cpu;
+        e.config.gpu_lanes = false;
+    }
+    peers.shrinkRetainingCapacity(keep);
+}
+
+/// Assembles the split query lane row `i` belongs to once `i`, the last
+/// of its lanes to end, has.
+fn laneDone(self: *Session, i: usize) void {
+    const owner = self.rows.items(.owner)[i];
+    if (owner == none or !self.rows.items(.status)[i].terminal()) return;
+    const g = @backingInt(owner);
+    for (g - self.rows.items(.lanes)[g]..g) |l| if (!self.rows.items(.status)[l].terminal()) return;
+    self.assemble(g) catch |err| {
+        self.rows.items(.status)[g] = .failed;
+        self.rows.items(.failure)[g] = err;
+    };
+    // A `.dc` reads its OP for a whole rerun (`addRow`); ended here, it never will.
+    if (self.kindAt(g) == .dc and self.rows.items(.status)[g].terminal()) self.readerDone(g);
+}
+
+/// Under a final plan nothing reads a finished query's circuit once
+/// its dependents have copied it; its result lives elsewhere.
+fn releaseIfRead(self: *Session, i: usize) void {
+    if (self.final(i) and self.rows.items(.status)[i] == .complete and self.rows.items(.readers)[i] == 0)
+        self.rows.items(.executor)[i].?.circuit.release();
 }

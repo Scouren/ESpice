@@ -13,7 +13,6 @@
 //!
 //! Contents:
 //! - `pub const Knobs = knobs.Knobs`
-//! - `pub const kcl_cert = @import("certify.zig")`
 //! - `pub const GROUND: u32`
 //! - `pub const AcParam = struct { at, ac_value, saved, slot }` (`At`)
 //! - `pub const EvalHook = struct` (`assemble`, `vals`, `diagAt`)
@@ -37,7 +36,6 @@
 //!   `linearize`, `linearizeAc`, `acDyn`, `addAcDynDense`, `evalNewton`, `evalNewtonGCWith`,
 //!   `evalNewtonGC`, `newtonGC`, `computeBaseline`, `rebuildBaseline`,
 //!   `gcAt`, `combineGC`, `denseG`, `denseC`, `findSlot`, `nodeName`
-//! - `pub const init = circuit_life.freeze`
 //! - `pub fn combinePlanes(out: []f64, g: []const f64, c: []const f64, alpha: f64) void`
 
 const std = @import("std");
@@ -51,6 +49,7 @@ const freq_solve = solver.freq_solve;
 const numerics = @import("core").numerics;
 const progress_api = @import("worker.zig");
 const par_eval = @import("par_eval.zig");
+const host_walks = @import("host_walks.zig");
 const gpu_mod = @import("gpu/context.zig");
 const GpuContext = gpu_mod.GpuContext;
 const GpuLu = @import("gpu/lu.zig").GpuLu;
@@ -68,9 +67,6 @@ const LaneLoan = @import("exec_config.zig").LaneLoan;
 
 /// The facade's developer switches (`knobs.zig`).
 pub const Knobs = knobs.Knobs;
-
-/// The KCL certificate under `-Dcertify` (`certify.zig`, #53).
-pub const kcl_cert = certify_mod;
 
 /// Row and column index of the ground node in every pattern.
 pub const GROUND: u32 = 0;
@@ -238,8 +234,6 @@ pub const Circuit = struct {
     /// the Newton iteration `beginSolve`/`advanceIteration` count.
     sim: abi.SimState = .{},
     gpa: std.mem.Allocator,
-    /// False when the pattern, tapes and names are borrowed from a template.
-    owns_topology: bool = true,
     /// False when `batches` are the template's own (`instantiateMove`): the
     /// template frees them.
     owns_batches: bool = true,
@@ -523,7 +517,7 @@ pub const Circuit = struct {
 
     /// Clears the planes `mode` writes, or seeds g/c from the baseline for
     /// `.newton`. The one plane reset; every eval path runs it.
-    pub fn clearPlanes(self: *Circuit, comptime mode: par_eval.Mode) void {
+    pub fn clearPlanes(self: *Circuit, comptime mode: host_walks.Mode) void {
         self.q_fresh = false;
         switch (mode) {
             .charge => numerics.zeroSimd(self.q_vec),
@@ -784,7 +778,7 @@ pub const Circuit = struct {
     /// ParEval armed only) has the reduce form A and the companion rows too;
     /// the ground pin's cell and row are finished here after the pin, as
     /// `gcAt` and `companionAt` round them.
-    fn stamp(self: *Circuit, x: []const f64, t: f64, comptime mode: par_eval.Mode, form: ?par_eval.FormA) void {
+    fn stamp(self: *Circuit, x: []const f64, t: f64, comptime mode: host_walks.Mode, form: ?par_eval.FormA) void {
         const pl = self.ownPlanes();
         if (self.reduce_a) self.par_a = false;
         if (self.par_eval) |p| {
@@ -794,7 +788,7 @@ pub const Circuit = struct {
         } else {
             assert(form == null);
             self.clearPlanes(mode);
-            for (self.batches) |b| par_eval.stampRange(b, &pl, 0, b.count, x, t, mode);
+            for (self.batches) |b| host_walks.stampRange(b, &pl, 0, b.count, x, t, mode);
         }
         if (mode != .charge) self.groundStamp(x);
         if (form) |f| {
@@ -838,10 +832,6 @@ pub const Circuit = struct {
         }
     }
 };
-
-/// Freezes `protos` into an owning Circuit (test construction); see
-/// `circuit_life.freeze`.
-pub const init = circuit_life.freeze;
 
 /// Writes `out = g + alpha c` over independent CSC entries, rounded as the
 /// scalar expression (no FMA contraction). `out` may alias `g`. Asserts

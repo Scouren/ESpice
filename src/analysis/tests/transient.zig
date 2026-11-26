@@ -386,7 +386,7 @@ const TranTests = struct {
 
     /// R (1 kOhm) and C (1 nF) from node 1 to ground, tau = 1 us. The
     /// caller deinits it.
-    fn rcCircuit(gpa: std.mem.Allocator) !root.Circuit {
+    fn rcCircuit(gpa: std.mem.Allocator) !@import("device").Circuit {
         const models = @import("models");
         const evaluator = @import("device_eval");
         const RStore = evaluator.ProtoStore(models.resistor);
@@ -403,7 +403,7 @@ const TranTests = struct {
         };
         const intern_bytes = try gpa.dupe(u8, "00");
         const intern_offs = try gpa.dupe(u32, &.{ 0, 1, 2 });
-        return root.freeze(gpa, 2, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null);
+        return @import("device").Circuit.freeze(gpa, 2, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null, .{});
     }
 
     /// One run of every transient-family entry over `ckt` from v(1) = 1,
@@ -423,7 +423,9 @@ const TranTests = struct {
     }
 
     test "tran, trannoise, envelope and matex: every allocation failure unwinds without a leak" {
-        var ckt = try rcCircuit(testing.allocator);
+        var prepared = try rcCircuit(testing.allocator);
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiateMove(&prepared, testing.allocator);
         defer ckt.deinit();
         try testing.checkAllAllocationFailures(testing.allocator, runFamily, .{&ckt});
     }
@@ -876,7 +878,9 @@ const TranTests = struct {
         const intern_bytes = try gpa.dupe(u8, "000");
         const intern_offs = try gpa.alloc(u32, 4);
         for (intern_offs, 0..) |*o, i| o.* = @intCast(i);
-        var ckt = try root.freeze(gpa, 3, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null);
+        var prepared = try @import("device").Circuit.freeze(gpa, 3, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null, .{});
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiateMove(&prepared, gpa);
         defer ckt.deinit();
 
         // 2 instances * 1 ddt site each (ngspice's CAPqcap). Per NODE there
@@ -958,7 +962,9 @@ const TranTests = struct {
         const intern_bytes = try gpa.dupe(u8, "000");
         const intern_offs = try gpa.alloc(u32, 4);
         for (intern_offs, 0..) |*o, i| o.* = @intCast(i);
-        var ckt = try root.freeze(gpa, 3, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null);
+        var prepared = try @import("device").Circuit.freeze(gpa, 3, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null, .{});
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiateMove(&prepared, gpa);
         defer ckt.deinit();
 
         const x = try gpa.alloc(f64, 3);
@@ -1005,7 +1011,7 @@ const TranTests = struct {
 
     /// A one-node circuit: one instance of two-terminal device D from node 1
     /// to ground. Caller deinits it.
-    fn oneDevice(comptime D: type, gpa: std.mem.Allocator) !root.Circuit {
+    fn oneDevice(comptime D: type, gpa: std.mem.Allocator) !@import("device").Circuit {
         const evaluator = @import("device_eval");
         const Store = evaluator.ProtoStore(D);
         const store = try gpa.create(Store);
@@ -1021,7 +1027,7 @@ const TranTests = struct {
         }};
         const intern_bytes = try gpa.dupe(u8, "00");
         const intern_offs = try gpa.dupe(u32, &.{ 0, 1, 2 });
-        return root.freeze(gpa, 2, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null);
+        return @import("device").Circuit.freeze(gpa, 2, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null, .{});
     }
 
     /// A conductance of 1 + n siemens, where `updateState` sets n to the
@@ -1049,7 +1055,9 @@ const TranTests = struct {
     // OPtran and the envelope's outer rollback rewind committed device state.
     test "circuit: restoreState rewinds device state in place" {
         const gpa = testing.allocator;
-        var ckt = try oneDevice(Latch, gpa);
+        var prepared = try oneDevice(Latch, gpa);
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiateMove(&prepared, gpa);
         defer ckt.deinit();
         const x = [_]f64{ 0, 2 };
         _ = ckt.updateStates(&x);
@@ -1072,7 +1080,9 @@ const TranTests = struct {
 
     test "circuit: analyses that rewind time refuse a digital device type" {
         const gpa = testing.allocator;
-        var ckt = try oneDevice(Latch, gpa);
+        var prepared = try oneDevice(Latch, gpa);
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiateMove(&prepared, gpa);
         defer ckt.deinit();
         try ckt.refuseDigital("pss");
         ckt.batches[0].digital = true;
@@ -1103,7 +1113,9 @@ const TranTests = struct {
                 return if (sim.kind == .tran and sim.t > tc and sim.t - sim.dt < tc) .{ .request_reject_at = tc } else .ok;
             }
         };
-        var ckt = try oneDevice(D, gpa);
+        var prepared = try oneDevice(D, gpa);
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiateMove(&prepared, gpa);
         defer ckt.deinit();
         const x = try gpa.alloc(f64, 2);
         defer gpa.free(x);
@@ -1145,7 +1157,9 @@ const TranTests = struct {
                 out.put(0, &.{sim.t});
             }
         };
-        var ckt = try oneDevice(D, gpa);
+        var prepared = try oneDevice(D, gpa);
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiateMove(&prepared, gpa);
         defer ckt.deinit();
         var sink: std.Io.Writer.Allocating = .init(gpa);
         defer sink.deinit();
@@ -1193,7 +1207,9 @@ const TranTests = struct {
                 out.put(0, &.{m.su});
             }
         };
-        var ckt = try oneDevice(D, gpa);
+        var prepared = try oneDevice(D, gpa);
+        defer prepared.deinit();
+        var ckt = try root.Circuit.instantiateMove(&prepared, gpa);
         defer ckt.deinit();
         var sink: std.Io.Writer.Allocating = .init(gpa);
         defer sink.deinit();
