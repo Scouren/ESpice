@@ -13,7 +13,6 @@
 //!
 //! Contents:
 //! - `pub const Knobs = knobs.Knobs`
-//! - `pub const kcl_cert = @import("certify.zig")`
 //! - `pub const GROUND: u32`
 //! - `pub const AcParam = struct { at, ac_value, saved, slot }` (`At`)
 //! - `pub const EvalHook = struct` (`assemble`, `vals`, `diagAt`)
@@ -68,9 +67,6 @@ const LaneLoan = @import("exec_config.zig").LaneLoan;
 
 /// The facade's developer switches (`knobs.zig`).
 pub const Knobs = knobs.Knobs;
-
-/// The KCL certificate under `-Dcertify` (`certify.zig`, #53).
-pub const kcl_cert = certify_mod;
 
 /// Row and column index of the ground node in every pattern.
 pub const GROUND: u32 = 0;
