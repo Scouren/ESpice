@@ -46,6 +46,7 @@ const lu_runs = @import("lu_runs.zig");
 const lu_runs_census = @import("lu_runs_census.zig");
 const testing = std.testing;
 const Shuffled = @import("lu_reorder_tests.zig").Shuffled;
+const scaledResidual = @import("lu_reorder_tests.zig").scaledResidual;
 
 /// A full factor with more than this many times `SparseLu.diag_fill` L plus
 /// U entries is reordered. ponytail: provisional; fit it on
@@ -372,25 +373,6 @@ fn spanOf(lp: []const u32, up: []const u32, ui: []const u32, path: []u64, depth:
         s.levels = @max(s.levels, depth[k]);
     }
     return s;
-}
-
-/// ||A x - b|| / (||A|| ||x|| n eps), max norms, A in CSC.
-fn scaledResidual(col_ptr: []const u32, row_idx: []const u32, vals: []const f64, x: []const f64, b: []const f64, r: []f64) f64 {
-    assert(r.len == b.len and x.len == b.len);
-    @memcpy(r, b);
-    var amax: f64 = 0;
-    for (0..x.len) |j| for (col_ptr[j]..col_ptr[j + 1]) |p| {
-        r[row_idx[p]] -= vals[p] * x[j];
-        amax = @max(amax, @abs(vals[p]));
-    };
-    var rmax: f64 = 0;
-    var xmax: f64 = 0;
-    for (r, x) |ri, xi| {
-        rmax = @max(rmax, @abs(ri));
-        xmax = @max(xmax, @abs(xi));
-    }
-    const nf: f64 = @floatFromInt(x.len);
-    return rmax / (nf * amax * xmax * nf * std.math.floatEps(f64));
 }
 
 test "C8 reorder: pivots off the diagonal reorder to fewer pairs, kept, and solve within the residual bound" {

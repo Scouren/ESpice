@@ -9,6 +9,7 @@
 //! - `pub const Shuffled = struct`
 //!   - `pub fn init(gpa: Allocator, rnd: std.Random, n: u32, shuffle: bool) !Shuffled`
 //!   - `pub fn deinit(self: Shuffled, gpa: Allocator, n: u32) void`
+//! - `pub fn scaledResidual(col_ptr: []const u32, row_idx: []const u32, vals: []const f64, x: []const f64, b: []const f64, r: []f64) f64`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -73,6 +74,25 @@ pub const Shuffled = struct {
 
 /// Order of every test system here.
 const sys_n: u32 = 400;
+
+/// ||A x - b|| / (||A|| ||x|| n eps), max norms, A in CSC.
+pub fn scaledResidual(col_ptr: []const u32, row_idx: []const u32, vals: []const f64, x: []const f64, b: []const f64, r: []f64) f64 {
+    assert(r.len == b.len and x.len == b.len);
+    @memcpy(r, b);
+    var amax: f64 = 0;
+    for (0..x.len) |j| for (col_ptr[j]..col_ptr[j + 1]) |p| {
+        r[row_idx[p]] -= vals[p] * x[j];
+        amax = @max(amax, @abs(vals[p]));
+    };
+    var rmax: f64 = 0;
+    var xmax: f64 = 0;
+    for (r, x) |ri, xi| {
+        rmax = @max(rmax, @abs(ri));
+        xmax = @max(xmax, @abs(xi));
+    }
+    const nf: f64 = @floatFromInt(x.len);
+    return rmax / (nf * amax * xmax * nf * std.math.floatEps(f64));
+}
 
 // ---- private ----
 
