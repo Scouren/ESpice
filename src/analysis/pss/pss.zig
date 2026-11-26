@@ -120,13 +120,6 @@ pub fn runLanes(comptime W: usize, ctxs: []const root.RunCtx, opts: Options, out
         var it = L.each(live);
         while (it.next()) |l| shots[l].deinit();
     }
-    const kill = struct {
-        fn f(sh: []Shoot, m: *L.Mask, o: []LaneOutcome, l: usize, err: LaneError) void {
-            o[l] = err;
-            sh[l].deinit();
-            m.* &= ~(@as(L.Mask, 1) << @intCast(l));
-        }
-    }.f;
     // Every lane fails with the batch's own error (cancel, out of memory).
     const fail = struct {
         fn f(sh: []Shoot, m: *L.Mask, o: []LaneOutcome, err: LaneError) void {
@@ -164,23 +157,18 @@ pub fn runLanes(comptime W: usize, ctxs: []const root.RunCtx, opts: Options, out
         var it = L.each(live);
         while (it.next()) |l| {
             const bit = @as(L.Mask, 1) << @intCast(l);
-            const r = shots[l].next() catch |e| {
-                kill(&shots, &live, out, l, e);
-                continue;
-            };
-            if (r) |req| {
+            if (advance(&shots[l], names[l], data[l], opts, &out[l])) |req| {
                 reqs[l] = req;
                 round |= bit;
-                continue;
-            }
-            out[l] = finish(shots[l].result, names[l], data[l], opts);
-            shots[l].deinit();
-            live &= ~bit;
+            } else live &= ~bit;
         }
         if (round == 0) break;
         const ok = integrateLanes(W, &sys, &lws, xv, &shots, &reqs, round) catch |e| return fail(&shots, &live, out, e);
         it = L.each(round);
-        while (it.next()) |l| shots[l].done(ok & (@as(L.Mask, 1) << @intCast(l)) != 0) catch |e| kill(&shots, &live, out, l, e);
+        while (it.next()) |l| {
+            const bit = @as(L.Mask, 1) << @intCast(l);
+            if (!settle(&shots[l], ok & bit != 0, &out[l])) live &= ~bit;
+        }
     }
 }
 
@@ -258,6 +246,32 @@ fn start(ctx: *const root.RunCtx, opts: Options, shot: *Shoot, names: *[]const [
     data.* = try ctx.allocator.alloc(f64, period_len + @as(usize, opts.harms) * names.len);
     errdefer ctx.allocator.free(data.*);
     try shot.init(ctx.circuit, ctx.x_op, ctx.probes, data.*[0..period_len], opts, ctx.scratch_allocator);
+}
+
+/// A lane's next period request, or null once the lane left its batch: a
+/// finished solve publishes into `out`, a failed one reports its error
+/// there, and both free `shot`. Shared by the CPU and the GPU lane driver.
+fn advance(shot: *Shoot, names: []const []const u8, data: []f64, opts: Options, out: *LaneOutcome) ?Shoot.Request {
+    const r = shot.next() catch |e| {
+        out.* = e;
+        shot.deinit();
+        return null;
+    };
+    if (r) |req| return req;
+    out.* = finish(shot.result, names, data, opts);
+    shot.deinit();
+    return null;
+}
+
+/// Hands a lane the outcome of its period (`Shoot.done`). False when the
+/// lane failed: its error is in `out` and `shot` is freed.
+fn settle(shot: *Shoot, ok: bool, out: *LaneOutcome) bool {
+    shot.done(ok) catch |e| {
+        out.* = e;
+        shot.deinit();
+        return false;
+    };
+    return true;
 }
 
 /// The published period, or with `opts.harms` its spectrum (`spectrum`).
@@ -434,33 +448,25 @@ fn gpuShots(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) LaneEr
         var count: usize = 0;
         for (shots, live, 0..) |*s, *on, l| {
             if (!on.*) continue;
-            const r = s.next() catch |err| {
-                out[l] = err;
-                s.deinit();
+            const req = advance(s, names[l], data[l], opts, &out[l]) orelse {
                 on.* = false;
                 continue;
             };
-            if (r) |req| {
-                requests[count] = req;
-                indices[count] = l;
-                periodStart(s.ckt, &s.sc, req.x, req.probes, req.wave, req.opts);
-                periods[count] = .{
-                    .ckt = s.ckt,
-                    .x = req.x,
-                    .q_prev = s.sc.q_prev,
-                    .i_prev = s.sc.i_prev,
-                    .period = req.opts.period,
-                    .t_origin = req.opts.t_origin,
-                    .n_samples = req.opts.n_samples,
-                    .probes = req.probes,
-                    .wave = req.wave,
-                };
-                count += 1;
-            } else {
-                out[l] = finish(s.result, names[l], data[l], opts);
-                s.deinit();
-                on.* = false;
-            }
+            requests[count] = req;
+            indices[count] = l;
+            periodStart(s.ckt, &s.sc, req.x, req.probes, req.wave, req.opts);
+            periods[count] = .{
+                .ckt = s.ckt,
+                .x = req.x,
+                .q_prev = s.sc.q_prev,
+                .i_prev = s.sc.i_prev,
+                .period = req.opts.period,
+                .t_origin = req.opts.t_origin,
+                .n_samples = req.opts.n_samples,
+                .probes = req.probes,
+                .wave = req.wave,
+            };
+            count += 1;
         }
         if (count == 0) break;
         const options = period.stepOptions(opts);
@@ -474,11 +480,7 @@ fn gpuShots(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) LaneEr
                 }
             },
         };
-        for (indices[0..count], ok[0..count]) |l, done| shots[l].done(done) catch |err| {
-            out[l] = err;
-            shots[l].deinit();
-            live[l] = false;
-        };
+        for (indices[0..count], ok[0..count]) |l, done| live[l] = settle(&shots[l], done, &out[l]);
     }
 }
 

@@ -16,6 +16,7 @@
 //! - `pub const Orbit = struct`
 //! - `Orbit`: `state`, `samples`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn publish(ctx: *const root.RunCtx, lin: Linearization, opts: Options, comptime card: []const u8, comptime plot: []const u8) !root.Result`
 //! - `pub fn sweep(comptime adjoint: bool, ckt: *root.Circuit, lin: Linearization, drive: []const f64, probe_node: u32, freqs: []f64, out: []Complex, options: Options, allocator: std.mem.Allocator) !void`
 //! - `pub fn sidebandOmegas(omegas: []f64, f_in: f64, f_lo: f64, n_harm: usize) void`
 //! - `pub fn orbit(ckt: *root.Circuit, x_init: []const f64, options: pss.Options, allocator: std.mem.Allocator) !Orbit`
@@ -26,6 +27,7 @@
 //! - `pub fn addDynConversion(comptime transpose: bool, a_work: []f64, lin: Linearization, slots: []const u32, hat: []const Complex, n: usize, n_sb: usize, nn: usize, nn2: usize) void`
 //! - `pub inline fn buildConversionMatrix(comptime transpose: bool, a_work: []f64, lin: Linearization, n: usize, n_sb: usize, nn: usize, nn2: usize, f_in: f64, options: Options) void`
 //! - `pub fn result(a: std.mem.Allocator, freqs: []const f64, transfer: []const Complex, n_harmonics: u16, plotname: []const u8) !root.Result`
+//! - `pub fn complexResult(a: std.mem.Allocator, names: []const []const u8, freqs: []const f64, values: []const Complex, plotname: []const u8) !root.Result`
 //! - `pub fn mapHarmonicToFftBin(m: i32, n_samples: usize) ?usize`
 //! - `?`: `matvec`, `precond`
 
@@ -114,20 +116,25 @@ const krylov_max_restarts: u32 = 20;
 /// failing.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     try ctx.circuit.refuseDigital("pac");
-    const a = ctx.allocator;
-    const n_freqs: usize = opts.sweep.count();
-    const n_sb: usize = 2 * @as(usize, opts.n_harmonics) + 1;
     const scratch = ctx.scratch_allocator;
-    const freqs = try scratch.alloc(f64, n_freqs);
-    defer scratch.free(freqs);
-    const transfer = try scratch.alloc(Complex, n_freqs * n_sb);
-    defer scratch.free(transfer);
-
     const lin = try settle(ctx.circuit, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
+    return publish(ctx, lin, opts, "pac", "Periodic AC Analysis");
+}
+
+/// The forward sweep about `lin` and its rows (`result`): the back half
+/// `.pac` shares with `.hbac`, the deck's AC excitation on sideband 0 read
+/// at `opts.out_node`. An unconverged `lin` is named in a warning under
+/// `card` and by " (PSS not converged)" after `plot`.
+pub fn publish(ctx: *const root.RunCtx, lin: Linearization, opts: Options, comptime card: []const u8, comptime plot: []const u8) !root.Result {
+    const scratch = ctx.scratch_allocator;
+    const freqs = try scratch.alloc(f64, opts.sweep.count());
+    defer scratch.free(freqs);
+    const transfer = try scratch.alloc(Complex, freqs.len * (2 * @as(usize, opts.n_harmonics) + 1));
+    defer scratch.free(transfer);
     try sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, opts, scratch);
-    if (!lin.converged) std.debug.print("Warning: pac: shooting did not converge; the transfer is about its last period\n", .{});
-    return result(a, freqs, transfer, opts.n_harmonics, if (lin.converged) "Periodic AC Analysis" else "Periodic AC Analysis (PSS not converged)");
+    if (!lin.converged) std.debug.print("Warning: " ++ card ++ ": shooting did not converge; the transfer is about its last period\n", .{});
+    return result(ctx.allocator, freqs, transfer, opts.n_harmonics, if (lin.converged) plot else plot ++ " (PSS not converged)");
 }
 
 /// The LPTV sweep PAC, PXF and PNOISE share: per input frequency build the
@@ -370,7 +377,6 @@ pub inline fn buildConversionMatrix(
 /// (frequency, tf_h{-M}..tf_h{+M}) from `sweep(false, ...)`'s `freqs` and
 /// `transfer`, allocated in `a`.
 pub fn result(a: std.mem.Allocator, freqs: []const f64, transfer: []const Complex, n_harmonics: u16, plotname: []const u8) !root.Result {
-    const n_freqs = freqs.len;
     const n_sb: usize = 2 * @as(usize, n_harmonics) + 1;
     const names = try a.alloc([]const u8, 1 + n_sb);
     names[0] = "frequency";
@@ -378,25 +384,28 @@ pub fn result(a: std.mem.Allocator, freqs: []const f64, transfer: []const Comple
         const harmonic = @as(i32, @intCast(k)) - @as(i32, n_harmonics);
         names[1 + k] = try a.print("tf_h{d}", .{harmonic});
     }
-    const ncols = names.len;
-    const data = try a.alloc(f64, n_freqs * ncols * 2);
-    for (0..n_freqs) |fi| {
-        const row = data[fi * ncols * 2 ..][0 .. ncols * 2];
-        row[0] = freqs[fi];
+    return complexResult(a, names, freqs, transfer, plotname);
+}
+
+/// The complex result of a sweep: point-major rows (frequency, then (re, im)
+/// of each of the `names.len - 1` values a point has) in `a`, under `names`.
+/// Shared by `result` and `pxf.result`. Asserts `names` has the frequency
+/// column and `values` that many per frequency.
+pub fn complexResult(a: std.mem.Allocator, names: []const []const u8, freqs: []const f64, values: []const Complex, plotname: []const u8) !root.Result {
+    std.debug.assert(names.len >= 1);
+    const per = names.len - 1;
+    std.debug.assert(values.len == freqs.len * per);
+    const data = try a.alloc(f64, freqs.len * names.len * 2);
+    for (freqs, 0..) |f, fi| {
+        const row = data[fi * names.len * 2 ..][0 .. names.len * 2];
+        row[0] = f;
         row[1] = 0;
-        for (0..n_sb) |k| {
-            const tfv = transfer[fi * n_sb + k];
-            row[(1 + k) * 2] = tfv.re;
-            row[(1 + k) * 2 + 1] = tfv.im;
+        for (values[fi * per ..][0..per], 1..) |v, k| {
+            row[k * 2] = v.re;
+            row[k * 2 + 1] = v.im;
         }
     }
-    return .{
-        .plotname = plotname,
-        .varnames = names,
-        .is_complex = true,
-        .npoints = n_freqs,
-        .data = data,
-    };
+    return .{ .plotname = plotname, .varnames = names, .is_complex = true, .npoints = freqs.len, .data = data };
 }
 
 /// FFT bin of signed harmonic m: m mod n_samples, or null when |m| >= n_samples.

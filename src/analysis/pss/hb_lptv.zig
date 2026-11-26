@@ -40,20 +40,14 @@ pub const Ac = struct {
 
     /// Contract entry: the deck's AC excitation on sideband 0, read at
     /// `opts.out_node`, in `.pac`'s shape: point-major complex rows
-    /// (frequency, tf_h{-M}..tf_h{+M}). Several tones go to `mhb_lptv.ac`.
+    /// (frequency, tf_h{-M}..tf_h{+M}). Several tones go to `mhb_lptv.transfer`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         try ctx.circuit.refuseDigital("hbac");
-        if (opts.extra_tones.len != 0) return mhb_lptv.ac(ctx, opts);
+        if (opts.extra_tones.len != 0) return mhb_lptv.transfer(false, ctx, opts);
         const scratch = ctx.scratch_allocator;
-        const n_freqs: usize = opts.sweep.count();
-        const freqs = try scratch.alloc(f64, n_freqs);
-        defer scratch.free(freqs);
-        const transfer = try scratch.alloc(Complex, n_freqs * (2 * @as(usize, opts.n_sidebands) + 1));
-        defer scratch.free(transfer);
         const lin = try linearize(ctx.circuit, ctx.x_op, opts, .ac, scratch);
         defer lin.deinit(scratch);
-        try pac.sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, pacOptions(opts), scratch);
-        return pac.result(ctx.allocator, freqs, transfer, opts.n_sidebands, "Harmonic Balance AC Analysis");
+        return pac.publish(ctx, lin, pacOptions(opts), "hbac", "Harmonic Balance AC Analysis");
     }
 };
 
@@ -65,24 +59,14 @@ pub const Xf = struct {
     /// Contract entry: transfers from every node and sideband to
     /// `opts.out_node`, in `.pxf`'s shape: point-major complex rows
     /// (frequency, pxf_h{m}(node) for every sideband then node). Several
-    /// tones go to `mhb_lptv.xf`.
+    /// tones go to `mhb_lptv.transfer`.
     pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         try ctx.circuit.refuseDigital("hbxf");
-        if (opts.extra_tones.len != 0) return mhb_lptv.xf(ctx, opts);
+        if (opts.extra_tones.len != 0) return mhb_lptv.transfer(true, ctx, opts);
         const scratch = ctx.scratch_allocator;
-        const n: usize = ctx.circuit.n;
-        const n_freqs: usize = opts.sweep.count();
-        const freqs = try scratch.alloc(f64, n_freqs);
-        defer scratch.free(freqs);
-        const transfer = try scratch.alloc(Complex, n_freqs * (2 * @as(usize, opts.n_sidebands) + 1) * n);
-        defer scratch.free(transfer);
-        const drive = try scratch.alloc(f64, 2 * n);
-        defer scratch.free(drive);
-        root.outputDrive(drive, opts.out_node, root.GROUND);
         const lin = try linearize(ctx.circuit, ctx.x_op, opts, .ac, scratch);
         defer lin.deinit(scratch);
-        try pac.sweep(true, ctx.circuit, lin, drive, 0, freqs, transfer, pacOptions(opts), scratch);
-        return pxf.result(ctx, freqs, transfer, opts.n_sidebands, "Harmonic Balance Transfer Function Analysis");
+        return pxf.publish(ctx, lin, pacOptions(opts), "hbxf", "Harmonic Balance Transfer Function Analysis");
     }
 };
 
@@ -100,22 +84,16 @@ pub const Noise = struct {
         const scratch = ctx.scratch_allocator;
         const srcs = try ctx.circuit.collectNoiseSources(ctx.x_op, scratch);
         defer scratch.free(srcs);
-        const n_points: usize = opts.sweep.count();
-        const freqs = try scratch.alloc(f64, n_points);
-        defer scratch.free(freqs);
-        const density = try scratch.alloc(f64, n_points);
-        defer scratch.free(density);
         const orb = try orbit(ctx.circuit, ctx.x_op, opts, scratch);
         defer scratch.free(orb.wave);
-        try pnoise.orbitSweep(ctx.circuit, orb, srcs, freqs, density, .{
+        return pnoise.publish(ctx, orb, srcs, .{
             .tol = opts.tol,
             .out_node = opts.out_node,
             .out_neg = opts.out_neg,
             .sweep = opts.sweep,
             .f_fundamental = opts.f0,
             .n_sidebands = opts.n_sidebands,
-        }, scratch);
-        return pnoise.result(ctx.allocator, freqs, density, "hbnoise_density", "Harmonic Balance Noise Analysis");
+        }, "hbnoise_density", "Harmonic Balance Noise Analysis");
     }
 };
 

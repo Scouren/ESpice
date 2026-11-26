@@ -57,7 +57,6 @@ const project_lanes = std.simd.suggestVectorLength(f64) orelse 4;
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     try ctx.circuit.refuseDigital("hb");
     if (opts.extra_tones.len != 0 or opts.phasors) return mhb.run(ctx, opts);
-    const a = ctx.allocator;
     const nf: usize = 2 * @as(usize, opts.n_harmonics) + 1;
 
     const scratch = ctx.scratch_allocator;
@@ -69,25 +68,11 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
         try solveSpectrumAt(ctx.circuit, ctx.x_op, x_hat, &.{}, opts, scratch);
     if (!st.status.converged) return error.HbDidNotConverge;
 
-    const names = try root.probeNames(ctx, "frequency");
-    const ncols = names.len;
-    const n_rows: usize = @as(usize, opts.n_harmonics) + 1;
-    const data = try a.alloc(f64, n_rows * ncols);
-    for (0..n_rows) |k| {
-        const row = data[k * ncols ..][0..ncols];
-        row[0] = @as(f64, @floatFromInt(k)) * st.f0;
-        for (ctx.probes, 0..) |node, p| {
-            const spec = x_hat[node * nf ..][0..nf];
-            row[p + 1] = if (k == 0) spec[0] else std.math.hypot(spec[2 * k - 1], spec[2 * k]);
-        }
-    }
-    return .{
-        .plotname = "Harmonic Balance",
-        .varnames = names,
-        .is_complex = false,
-        .npoints = n_rows,
-        .data = data,
-    };
+    // The lines 0..K at k * f0, published as `mhb.run` publishes its own.
+    const freqs = try scratch.alloc(f64, @as(usize, opts.n_harmonics) + 1);
+    defer scratch.free(freqs);
+    for (freqs, 0..) |*f, k| f.* = @as(f64, @floatFromInt(k)) * st.f0;
+    return mhb.publish(ctx, opts, .{ .tones = 1, .freqs = freqs, .mix = &.{} }, x_hat);
 }
 
 /// Wide scheduler entry for driven sparse periodic systems. Dense and

@@ -158,7 +158,7 @@ test "a ground output gives zero transfers on the multi-tone .hbxf path too" {
         if (i % (2 * one.varnames.len) >= 2 and v != 0) one_nonzero += 1;
     }
     try std.testing.expectEqual(@as(usize, 0), one_nonzero);
-    // Under test: the same query with a second tone goes to mhb_lptv.xf.
+    // Under test: the same query with a second tone goes to mhb_lptv.transfer.
     const two = try Xf.run(&ctx, .{ .f0 = 1e3, .n_harmonics = 1, .n_sidebands = 1, .out_node = analysis.GROUND, .sweep = .{ .f_start = 10, .f_stop = 100, .points = 1 }, .extra_tones = &.{1.3e3}, .extra_harmonics = &.{1} });
     var two_nonzero: usize = 0;
     for (two.data, 0..) |v, i| {
