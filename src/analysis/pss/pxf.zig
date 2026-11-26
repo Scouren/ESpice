@@ -7,6 +7,7 @@
 //! Contents:
 //! - `pub const Options = pac.Options`
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+//! - `pub fn publish(ctx: *const root.RunCtx, lin: pac.Linearization, opts: Options, comptime card: []const u8, comptime plot: []const u8) !root.Result`
 //! - `pub fn result(ctx: *const root.RunCtx, freqs_buf: []const f64, transfer: []const Complex, n_harmonics: u16, plotname: []const u8) !root.Result`
 
 const root = @import("../types.zig");
@@ -22,25 +23,29 @@ pub const Options = pac.Options;
 /// failing.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     try ctx.circuit.refuseDigital("pxf");
-    const n: usize = ctx.circuit.n;
-    const n_freqs: usize = opts.sweep.count();
-    const n_sb: usize = 2 * @as(usize, opts.n_harmonics) + 1;
-    const n_transfers = n_sb * n; // per frequency point
-
     const scratch = ctx.scratch_allocator;
-    const freqs_buf = try scratch.alloc(f64, n_freqs);
-    defer scratch.free(freqs_buf);
-    const transfer = try scratch.alloc(Complex, n_freqs * n_transfers);
-    defer scratch.free(transfer);
+    const lin = try pac.settle(ctx.circuit, ctx.x_op, opts, scratch);
+    defer lin.deinit(scratch);
+    return publish(ctx, lin, opts, "pxf", "Periodic Transfer Function Analysis");
+}
 
+/// The adjoint sweep about `lin` and its rows (`result`): the back half
+/// `.pxf` shares with `.hbxf`, output at `opts.out_node`. An unconverged
+/// `lin` is named in a warning under `card` and by " (PSS not converged)"
+/// after `plot`.
+pub fn publish(ctx: *const root.RunCtx, lin: pac.Linearization, opts: Options, comptime card: []const u8, comptime plot: []const u8) !root.Result {
+    const scratch = ctx.scratch_allocator;
+    const n: usize = ctx.circuit.n;
+    const freqs = try scratch.alloc(f64, opts.sweep.count());
+    defer scratch.free(freqs);
+    const transfer = try scratch.alloc(Complex, freqs.len * (2 * @as(usize, opts.n_harmonics) + 1) * n);
+    defer scratch.free(transfer);
     const drive = try scratch.alloc(f64, 2 * n);
     defer scratch.free(drive);
     root.outputDrive(drive, opts.out_node, root.GROUND);
-    const lin = try pac.settle(ctx.circuit, ctx.x_op, opts, scratch);
-    defer lin.deinit(scratch);
-    try pac.sweep(true, ctx.circuit, lin, drive, 0, freqs_buf, transfer, opts, scratch);
-    if (!lin.converged) @import("std").debug.print("Warning: pxf: shooting did not converge; the transfer is about its last period\n", .{});
-    return result(ctx, freqs_buf, transfer, opts.n_harmonics, if (lin.converged) "Periodic Transfer Function Analysis" else "Periodic Transfer Function Analysis (PSS not converged)");
+    try pac.sweep(true, ctx.circuit, lin, drive, 0, freqs, transfer, opts, scratch);
+    if (!lin.converged) @import("std").debug.print("Warning: " ++ card ++ ": shooting did not converge; the transfer is about its last period\n", .{});
+    return result(ctx, freqs, transfer, opts.n_harmonics, if (lin.converged) plot else plot ++ " (PSS not converged)");
 }
 
 /// PXF's published shape, shared with `.hbxf`: point-major complex rows

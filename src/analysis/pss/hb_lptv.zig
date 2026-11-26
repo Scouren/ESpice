@@ -70,19 +70,9 @@ pub const Xf = struct {
         try ctx.circuit.refuseDigital("hbxf");
         if (opts.extra_tones.len != 0) return mhb_lptv.transfer(true, ctx, opts);
         const scratch = ctx.scratch_allocator;
-        const n: usize = ctx.circuit.n;
-        const n_freqs: usize = opts.sweep.count();
-        const freqs = try scratch.alloc(f64, n_freqs);
-        defer scratch.free(freqs);
-        const transfer = try scratch.alloc(Complex, n_freqs * (2 * @as(usize, opts.n_sidebands) + 1) * n);
-        defer scratch.free(transfer);
-        const drive = try scratch.alloc(f64, 2 * n);
-        defer scratch.free(drive);
-        root.outputDrive(drive, opts.out_node, root.GROUND);
         const lin = try linearize(ctx.circuit, ctx.x_op, opts, .ac, scratch);
         defer lin.deinit(scratch);
-        try pac.sweep(true, ctx.circuit, lin, drive, 0, freqs, transfer, pacOptions(opts), scratch);
-        return pxf.result(ctx, freqs, transfer, opts.n_sidebands, "Harmonic Balance Transfer Function Analysis");
+        return pxf.publish(ctx, lin, pacOptions(opts), "hbxf", "Harmonic Balance Transfer Function Analysis");
     }
 };
 
