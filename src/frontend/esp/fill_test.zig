@@ -4,11 +4,13 @@
 //! (an unknown, a missing and a repeated key are each reported, and the
 //! file goes on); the rule rows' definitions in schema.zig `RuleKind`,
 //! applied by hand to each case; codes pinned, never message text. The
-//! slot reader here is a fake that takes one token per value, so only
-//! the filler is under test.
+//! slot reader here is a fake that takes one token per value (its
+//! `problem`, `slot`, `open` and `push` are what the filler calls), so
+//! only the filler is under test.
 
 const std = @import("std");
 const testing = std.testing;
+const core = @import("core");
 const lexer = @import("lexer.zig");
 const schema = @import("schema.zig");
 const calls = @import("schema_calls.zig");
@@ -16,10 +18,8 @@ const meas = @import("schema_meas.zig");
 const runs = @import("schema_runs.zig");
 const fill_ = @import("fill.zig");
 const Cursor = lexer.Cursor;
-const Code = fill_.Problem.Code;
+const Code = core.diag.Code;
 const Error = fill_.Error;
-
-// ---- private ----
 
 /// A slot reader that takes one token per value and stores the token's
 /// row where the schema stores a value, so a test can ask for its text.
@@ -35,6 +35,8 @@ const Fake = struct {
     }
 
     pub fn problem(f: *Fake, p: fill_.Problem) std.mem.Allocator.Error!void {
+        // The stage reports the codes it lists and no other.
+        std.debug.assert(std.mem.findScalar(Code, &fill_.codes, p.code) != null);
         try f.problems.append(f.gpa, p);
     }
 
@@ -156,6 +158,10 @@ const Fake = struct {
     }
 };
 
+const Tran = schema.SpecOf(.tran);
+
+// ---- private ----
+
 /// One statement filled by the fake: the row (null after `Syntax`), the
 /// problems, and the text of the token the cursor stopped on.
 fn Got(comptime S: type) type {
@@ -212,8 +218,6 @@ fn expectProblems(comptime S: type, src: []const u8, want: []const u8) !void {
     try testing.expectEqualStrings(want, g.problems(&buf));
 }
 
-const Tran = schema.SpecOf(.tran);
-
 test "keys fill their fields in any order; an absent optional is null, an absent flag false" {
     // Oracle: language.md "Transient": `.tran stop= step= [start=]
     // [maxstep=] [uic]`; "Files and statements": settings in any order.
@@ -256,8 +260,8 @@ test "a missing, a repeated and a valued flag key" {
     try expectProblems(Tran, "uic\n", "missing_key:stop missing_key:step");
     try expectProblems(Tran, "stop=1 step=2 stop=3\n", "repeated_key:stop");
     try expectProblems(Tran, "stop=1 step=2 uic uic\n", "repeated_key:uic");
-    try expectProblems(Tran, "stop=1 step=2 uic=1\n", "flag_value:uic");
-    try expectProblems(Tran, "stop=1 step=2 7\n", "extra_value:-");
+    try expectProblems(Tran, "stop=1 step=2 uic=1\n", "wrong_kind:uic");
+    try expectProblems(Tran, "stop=1 step=2 7\n", "arity:-");
     // A missing required key gives no row.
     var g = try read(Tran, "stop=1\n", .line);
     defer g.deinit();
@@ -284,7 +288,7 @@ test "positional subjects fill in order; a Many takes the rest" {
     try testing.expectEqual(1, lib.row.?.file.at);
     try testing.expectEqual(7, lib.row.?.file.len);
     try expectProblems(schema.SpecOf(.connect), "a\n", "missing_key:b");
-    try expectProblems(schema.SpecOf(.connect), "a b c\n", "extra_value:-");
+    try expectProblems(schema.SpecOf(.connect), "a b c\n", "arity:-");
     try expectProblems(schema.SpecOf(.global), "\n", "missing_key:nodes");
     // A subject given by position and again by its key is a repeat.
     try expectProblems(schema.SpecOf(.lib), "\"f\" tt section=ss\n", "repeated_key:section");
@@ -310,9 +314,9 @@ test "settings no field names go to the open field, within its counts" {
     defer dc.deinit();
     try testing.expectEqual(2, dc.row.?.axes.len);
     try testing.expectEqual(0, dc.fake.problems.items.len);
-    try expectProblems(schema.SpecOf(.dc), "a=[1] b=[2] c=[3]\n", "extra_value:axes");
+    try expectProblems(schema.SpecOf(.dc), "a=[1] b=[2] c=[3]\n", "arity:axes");
     try expectProblems(schema.SpecOf(.param), "\n", "missing_key:defs");
-    try expectProblems(schema.SpecOf(.step), "a=[1] b=[2]\n", "extra_value:axis");
+    try expectProblems(schema.SpecOf(.step), "a=[1] b=[2]\n", "arity:axis");
     // `sweep` is a key of `.dc`, so it is no axis.
     var sw = try read(schema.SpecOf(.dc), "sweep=monte(50)\n", .line);
     defer sw.deinit();
@@ -369,44 +373,48 @@ test "a call's arguments: positional first, commas between, the closing parenthe
 }
 
 test "rule rows: requires, requires_any, excludes, together, one_of, at_most_one" {
-    // Oracle: schema.zig `RuleKind`, applied by hand; the rules themselves
-    // from language.md: `.pz`'s four keys come together; `.net` takes
+    // Oracle: schema.zig `RuleKind`, applied by hand: a rule that asks for
+    // a key (`requires`, `requires_any`, `together`) is
+    // `needs_earlier_argument` naming the key that is missing; one that
+    // refuses a key (`excludes`, `one_of`, `at_most_one`) is
+    // `not_expressible` naming the key that should not be there. The rules
+    // themselves from language.md: `.pz`'s four keys come together; `.net` takes
     // `rout` only with `out`; `tstab` selects ngspice's `.pss` form, which
     // needs every key of its row and refuses `settle`; `tones` needs
     // `nharms` or `intmodmax` and refuses `harmonics`; a `.trannoise` is
     // `stop step` or `out`; `cross` takes one of rise, fall, cross.
-    try expectProblems(schema.SpecOf(.pz), "in=v(a) out=v(b)\n", "rule_together:drive");
+    try expectProblems(schema.SpecOf(.pz), "in=v(a) out=v(b)\n", "needs_earlier_argument:drive");
     try expectProblems(schema.SpecOf(.pz), "\n", "");
     try expectProblems(schema.SpecOf(.pz), "in=v(a) out=v(b) drive=voltage find=both\n", "");
-    try expectProblems(schema.SpecOf(.net), "src=V1 rout=50\n", "rule_requires:out");
+    try expectProblems(schema.SpecOf(.net), "src=V1 rout=50\n", "needs_earlier_argument:out");
     try expectProblems(schema.SpecOf(.net), "src=V1 out=v(o) rout=50\n", "");
-    try expectProblems(schema.SpecOf(.pss), "f0=1 settle=20\n", "rule_requires:osc");
+    try expectProblems(schema.SpecOf(.pss), "f0=1 settle=20\n", "needs_earlier_argument:osc");
     try expectProblems(schema.SpecOf(.pss), "f0=1 tstab=1 osc=v(o) points=1 harmonics=1 sciter=1 steadycoeff=1\n", "");
-    try expectProblems(schema.SpecOf(.pss), "f0=1 tstab=1 osc=v(o) points=1\n", "rule_requires:harmonics");
-    try expectProblems(schema.SpecOf(.pss), "f0=1 tstab=1 osc=v(o) points=1 harmonics=1 sciter=1 steadycoeff=1 settle=2\n", "rule_excludes:settle");
-    try expectProblems(schema.SpecOf(.pss), "f0=1 harmonics=3\n", "rule_requires:tstab");
-    try expectProblems(schema.SpecOf(.hb), "tones=[1, 2]\n", "rule_requires_any:nharms");
+    try expectProblems(schema.SpecOf(.pss), "f0=1 tstab=1 osc=v(o) points=1\n", "needs_earlier_argument:harmonics");
+    try expectProblems(schema.SpecOf(.pss), "f0=1 tstab=1 osc=v(o) points=1 harmonics=1 sciter=1 steadycoeff=1 settle=2\n", "not_expressible:settle");
+    try expectProblems(schema.SpecOf(.pss), "f0=1 harmonics=3\n", "needs_earlier_argument:tstab");
+    try expectProblems(schema.SpecOf(.hb), "tones=[1, 2]\n", "needs_earlier_argument:nharms");
     try expectProblems(schema.SpecOf(.hb), "tones=[1, 2] nharms=[5, 5]\n", "");
-    try expectProblems(schema.SpecOf(.hb), "\n", "rule_one_of:f0");
-    try expectProblems(schema.SpecOf(.hb), "f0=1 tones=[1] nharms=[1]\n", "rule_one_of:tones");
-    try expectProblems(schema.SpecOf(.hb), "tones=[1] intmodmax=3 osc=v(o)\n", "rule_excludes:osc");
-    try expectProblems(schema.SpecOf(.hb), "f0=1 subharms=2\n", "rule_requires:tones");
-    try expectProblems(schema.SpecOf(.trannoise), "stop=1\n", "rule_together:step");
-    try expectProblems(schema.SpecOf(.trannoise), "stop=1 step=1 seed=3\n", "rule_requires:out");
+    try expectProblems(schema.SpecOf(.hb), "\n", "not_expressible:f0");
+    try expectProblems(schema.SpecOf(.hb), "f0=1 tones=[1] nharms=[1]\n", "not_expressible:tones");
+    try expectProblems(schema.SpecOf(.hb), "tones=[1] intmodmax=3 osc=v(o)\n", "not_expressible:osc");
+    try expectProblems(schema.SpecOf(.hb), "f0=1 subharms=2\n", "needs_earlier_argument:tones");
+    try expectProblems(schema.SpecOf(.trannoise), "stop=1\n", "needs_earlier_argument:step");
+    try expectProblems(schema.SpecOf(.trannoise), "stop=1 step=1 seed=3\n", "needs_earlier_argument:out");
     // `stop` is field 0 and `out` field 2: the second one given, in field order, is `out`.
-    try expectProblems(schema.SpecOf(.trannoise), "out=v(o) stop=1 step=1\n", "rule_one_of:out");
+    try expectProblems(schema.SpecOf(.trannoise), "out=v(o) stop=1 step=1\n", "not_expressible:out");
     try expectProblems(schema.SpecOf(.lstb), "vsource=Vp\n", "");
-    try expectProblems(schema.SpecOf(.lstb), "vp=Vp vn=Vn\n", "rule_together:mode");
-    try expectProblems(schema.SpecOf(.hbnoise), "out=v(o) freq=dec(1, 2, n=1) sidebands=3\n", "rule_requires:harmonics");
-    try expectProblems(schema.SpecOf(.dout), "nodes=[a] vth=1 vlo=0 states=[(1, \"1\")]\n", "rule_excludes:vlo rule_together:vhi");
-    try expectProblems(schema.SpecOf(.slew), "edge=rise min=1 max=2 nodes=[a] hi=1 lo=0\n", "rule_together:hi_th");
+    try expectProblems(schema.SpecOf(.lstb), "vp=Vp vn=Vn\n", "needs_earlier_argument:mode");
+    try expectProblems(schema.SpecOf(.hbnoise), "out=v(o) freq=dec(1, 2, n=1) sidebands=3\n", "needs_earlier_argument:harmonics");
+    try expectProblems(schema.SpecOf(.dout), "nodes=[a] vth=1 vlo=0 states=[(1, \"1\")]\n", "not_expressible:vlo needs_earlier_argument:vhi");
+    try expectProblems(schema.SpecOf(.slew), "edge=rise min=1 max=2 nodes=[a] hi=1 lo=0\n", "needs_earlier_argument:hi_th");
     var c = try read(meas.Cross, "v(out), 0.9, rise=1, fall=2)", .paren);
     defer c.deinit();
     var buf: [128]u8 = undefined;
-    try testing.expectEqualStrings("rule_at_most_one:fall", c.problems(&buf));
+    try testing.expectEqualStrings("not_expressible:fall", c.problems(&buf));
     var mo = try read(runs.Monte, "runs=[10], first=3)", .paren);
     defer mo.deinit();
-    try testing.expectEqualStrings("rule_requires:n rule_excludes:first", mo.problems(&buf));
+    try testing.expectEqualStrings("needs_earlier_argument:n not_expressible:first", mo.problems(&buf));
 }
 
 test "the comptime facts of a struct" {
@@ -451,4 +459,16 @@ test "an allocation failure anywhere is OutOfMemory, with nothing leaked" {
         }
     };
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{"nch bsim4 type=n vth0=0.45 bogus\n"});
+}
+
+test "a Many subject takes every value left, and none of them repeats its key" {
+    // Oracle: language.md "Structure": `.global <nodes>`, one or more;
+    // "Initial conditions and output": `.probe v(out) i(Vdd)`.
+    // Regression: every value after the first was `repeated_key` (found
+    // by reading the guide's own examples; the test of positional
+    // subjects compared a count and no problem list).
+    try expectProblems(schema.SpecOf(.global), "vdd vss vbb\n", "");
+    try expectProblems(schema.SpecOf(.probe), "v(out) i(Vdd) op(M1, gm)\n", "");
+    // A subject that is no Many still repeats.
+    try expectProblems(schema.SpecOf(.lib), "\"f\" tt section=ss\n", "repeated_key:section");
 }

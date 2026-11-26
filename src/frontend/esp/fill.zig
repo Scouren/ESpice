@@ -11,18 +11,22 @@
 //! Contents:
 //! - `pub const Error`
 //! - `pub const End`
-//! - `pub const Problem`, `Problem.Code`, `Problem.no_field`
+//! - `pub const Problem`, `Problem.no_field`
+//! - `pub const codes`
 //! - `pub const Rule`
-//! - `pub fn Info(comptime S: type) type`
+//! - `pub fn Info(comptime S: type) type`: `names`, `types`, `keys`, `pos`,
+//!   `flags`, `required`, `open`, `rules`, `body`, `indexOf`
 //! - `pub fn fill(comptime S: type, ctx: anytype, c: *Cursor, end: End) Error!S`
 //! - `pub fn skipValue(c: *Cursor, end: End) void`
 
 const std = @import("std");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const core = @import("core");
 const lexer = @import("lexer.zig");
 const schema = @import("schema.zig");
 const Cursor = lexer.Cursor;
+const Code = core.diag.Code;
 
 /// `Syntax`: the statement cannot be filled; a `Problem` row says why.
 /// The caller skips the rest of the statement and resets `Cursor.nest`.
@@ -37,44 +41,31 @@ pub const End = enum(u1) {
     paren,
 };
 
-/// One thing wrong with a statement's keys. `field` is the index of the
-/// key among `S`'s fields, or `no_field`; `at` is a byte offset.
+/// One thing wrong with a statement's keys: one of `codes`. `field` is
+/// the index of the key among `S`'s fields, or `no_field`; `at` is a byte
+/// offset.
 pub const Problem = struct {
     code: Code,
     field: u8,
     at: u32,
 
-    /// What is wrong.
-    pub const Code = enum(u8) {
-        /// A `key =` that is no field of `S` (and `S` has no open keys).
-        unknown_key,
-        /// A key, a flag or a subject given twice.
-        repeated_key,
-        /// A required key or subject that was not given.
-        missing_key,
-        /// A value where no subject is left to take it, or more open
-        /// settings than `S` takes.
-        extra_value,
-        /// `flag = value`: a flag is the bare key.
-        flag_value,
-        /// A token that cannot start an item, or a missing comma.
-        unexpected,
-        /// The six rule kinds of `schema.RuleKind`; `field` is the key
-        /// that is missing or that should not be there.
-        rule_requires,
-        rule_requires_any,
-        rule_excludes,
-        rule_together,
-        rule_one_of,
-        rule_at_most_one,
-    };
-
     /// `field` when the problem is about no key of `S`.
     pub const no_field: u8 = 255;
 };
 
+/// The codes this stage reports, and no other: `unknown_key`, a `key =`
+/// that is no field of `S` (and `S` has no open keys); `repeated_key`, a
+/// key, a flag or a subject given twice; `missing_key`, a required key or
+/// subject that was not given; `arity`, a value where no subject is left
+/// to take it, or more open settings than `S` takes; `wrong_kind`,
+/// `flag = value` (a flag is the bare key); `unexpected`, a token that
+/// cannot start an item, or a missing comma; `needs_earlier_argument`, a
+/// `requires`, `requires_any` or `together` rule; `not_expressible`, an
+/// `excludes`, `one_of` or `at_most_one` rule. For a rule, `field` is the
+/// key that is missing or that should not be there.
+pub const codes = [_]Code{ .unknown_key, .repeated_key, .missing_key, .arity, .wrong_kind, .unexpected, .needs_earlier_argument, .not_expressible };
+
 comptime {
-    assert(@sizeOf(Problem.Code) == 1);
     assert(@sizeOf(Problem) == 8);
 }
 
@@ -257,7 +248,7 @@ pub fn skipValue(c: *Cursor, end: End) void {
             .l_paren, .l_bracket => {
                 // A bracket after an operand starts a new item, unless it
                 // is a call's (`f(`).
-                if (depth == 0 and after_operand and !(t == .l_paren and c.pos > 0 and c.starts[c.pos] == lexer.tokenEnd(c.src, c.tags[c.pos - 1], c.starts[c.pos - 1]))) return;
+                if (depth == 0 and after_operand and !(t == .l_paren and c.pos > 0 and c.starts[c.pos] == c.ends[c.pos - 1])) return;
                 depth += 1;
                 after_operand = false;
             },
@@ -317,7 +308,7 @@ fn item(comptime S: type, ctx: anytype, c: *Cursor, end: End, row: *S, seen: *u6
             if (keyed) c.advance();
             if (is_flag) {
                 if (keyed) {
-                    try ctx.problem(.{ .code = .flag_value, .field = k, .at = at });
+                    try ctx.problem(.{ .code = .wrong_kind, .field = k, .at = at });
                     skipValue(c, end);
                 }
                 inline for (I.names, I.types, 0..) |name, F, i| {
@@ -344,17 +335,17 @@ fn item(comptime S: type, ctx: anytype, c: *Cursor, end: End, row: *S, seen: *u6
     if (!keyed and next_pos.* < I.pos.len) {
         const k = I.pos[next_pos.*];
         const bit = @as(u64, 1) << @intCast(k);
-        if (seen.* & bit != 0 and I.flags & bit == 0) {
-            // A subject already given by its key.
-            try ctx.problem(.{ .code = .repeated_key, .field = k, .at = at });
-        }
+        const given = seen.* & bit != 0;
         seen.* |= bit;
         inline for (I.names, I.types, 0..) |name, F, i| {
             if (i == k) {
                 const T = if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F;
                 if (comptime kindOf(F) == .many) {
+                    // A `Many` subject takes every value left: none repeats it.
                     try ctx.push(T, c, &@field(row, name));
                 } else {
+                    // A subject already given by its key.
+                    if (given and I.flags & bit == 0) try ctx.problem(.{ .code = .repeated_key, .field = k, .at = at });
                     if (T != bool) @field(row, name) = try ctx.slot(T, c);
                     next_pos.* += 1;
                 }
@@ -369,7 +360,7 @@ fn item(comptime S: type, ctx: anytype, c: *Cursor, end: End, row: *S, seen: *u6
         seen.* |= @as(u64, 1) << @intCast(k);
         return;
     }
-    try ctx.problem(.{ .code = .extra_value, .field = Problem.no_field, .at = at });
+    try ctx.problem(.{ .code = .arity, .field = Problem.no_field, .at = at });
     const before = c.pos;
     skipValue(c, end);
     // A token no item starts with would stop the skip at once: step over it.
@@ -391,7 +382,7 @@ fn finish(comptime S: type, ctx: anytype, row: *const S, seen: u64, at: u32) All
             const n = @field(row, name).len;
             const count = F.slot.open;
             if (n < count.min) missing |= @as(u64, 1) << i;
-            if (n > count.max) try ctx.problem(.{ .code = .extra_value, .field = i, .at = at });
+            if (n > count.max) try ctx.problem(.{ .code = .arity, .field = i, .at = at });
         }
     }
     var m = missing;
@@ -400,13 +391,13 @@ fn finish(comptime S: type, ctx: anytype, row: *const S, seen: u64, at: u32) All
     for (I.rules) |rule| {
         const a = seen & rule.a;
         const b = seen & rule.b;
-        const bad: ?struct { Problem.Code, u64 } = switch (rule.kind) {
-            .requires => if (a != 0 and b != rule.b) .{ .rule_requires, rule.b & ~seen } else null,
-            .requires_any => if (a != 0 and b == 0) .{ .rule_requires_any, rule.b } else null,
-            .excludes => if (a != 0 and b != 0) .{ .rule_excludes, b } else null,
-            .together => if (a != 0 and a != rule.a) .{ .rule_together, rule.a & ~seen } else null,
-            .one_of => if (a == 0) .{ .rule_one_of, rule.a } else if (@popCount(a) > 1) .{ .rule_one_of, a & (a - 1) } else null,
-            .at_most_one => if (@popCount(a) > 1) .{ .rule_at_most_one, a & (a - 1) } else null,
+        const bad: ?struct { Code, u64 } = switch (rule.kind) {
+            .requires => if (a != 0 and b != rule.b) .{ .needs_earlier_argument, rule.b & ~seen } else null,
+            .requires_any => if (a != 0 and b == 0) .{ .needs_earlier_argument, rule.b } else null,
+            .excludes => if (a != 0 and b != 0) .{ .not_expressible, b } else null,
+            .together => if (a != 0 and a != rule.a) .{ .needs_earlier_argument, rule.a & ~seen } else null,
+            .one_of => if (a == 0) .{ .not_expressible, rule.a } else if (@popCount(a) > 1) .{ .not_expressible, a & (a - 1) } else null,
+            .at_most_one => if (@popCount(a) > 1) .{ .not_expressible, a & (a - 1) } else null,
         };
         if (bad) |x| {
             assert(x[1] != 0);

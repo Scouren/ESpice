@@ -2,6 +2,11 @@
 //! statement or call, its fields its keys. In: nothing. Out: types
 //! schema.zig's `SpecOf` and the other schema files name.
 //! Cites: docs/using/language.md (the statements' signatures).
+//!
+//! Contents:
+//! - `Tran`, `Four`, `Fft`, `Trannoise`, `rules`, `Envelope`, `Matex`,
+//!   `Pss`, `Pac`, `Pxf`, `Pnoise`, `Ptdnoise`, `Qpss`, `Hb`, `Hbac`,
+//!   `Hbxf`, `Hbnoise`, `Hblin`, `Phasenoise`
 
 const schema = @import("schema.zig");
 const runs = @import("schema_runs.zig");

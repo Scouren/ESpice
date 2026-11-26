@@ -2,6 +2,11 @@
 //! statement or call, its fields its keys. In: nothing. Out: types
 //! schema.zig's `SpecOf` and the other schema files name.
 //! Cites: docs/using/language.md (the statements' signatures).
+//!
+//! Contents:
+//! - `Wave`, `slot`, `Pulse`, `pos`, `Sin`, `Exp`, `Pwl`, `Sffm`,
+//!   `rules`, `Am`, `RangeCall`, `Lin2`, `Geo`, `Form`, `Laplace`,
+//!   `Pole`, `Table`, `DelayForm`
 
 const schema = @import("schema.zig");
 const Quantity = schema.Quantity;

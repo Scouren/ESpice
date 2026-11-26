@@ -13,8 +13,6 @@ const meas = @import("schema_meas.zig");
 const runs = @import("schema_runs.zig");
 const Directive = schema.Directive;
 
-// ---- private ----
-
 /// One directive as the guide writes it: its keys in order, a `!` after
 /// each required one; its positional subjects; whether it owns a block.
 const Row = struct { d: Directive, keys: []const u8, pos: []const u8 = "", block: bool = false };
@@ -110,6 +108,8 @@ const rows = [_]Row{
     .{ .d = .sample, .keys = "fs! maxfld beta" },
 };
 
+// ---- private ----
+
 /// Whether a field must be given: not optional, not a flag, not an `Open`.
 fn required(comptime F: type) bool {
     if (@typeInfo(F) == .optional or F == bool) return false;
@@ -160,6 +160,29 @@ fn members(comptime U: type) []const u8 {
 fn words(comptime S: type, comptime field: []const u8) []const u8 {
     const F = @FieldType(S, field);
     return members(if (@typeInfo(F) == .optional) @typeInfo(F).optional.child else F);
+}
+
+/// The number of key names in `S`'s rules; a name that is no field of `S`
+/// does not compile.
+fn ruleNames(comptime S: type) usize {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        if (!@hasDecl(S, "rules")) return 0;
+        var n: usize = 0;
+        for (S.rules) |rule| {
+            for (1..rule.len) |i| {
+                const set = rule[i];
+                if (@typeInfo(@TypeOf(set)) == .pointer) {
+                    if (!@hasField(S, set)) @compileError("rule names no key: " ++ set);
+                    n += 1;
+                } else for (set) |key| {
+                    if (!@hasField(S, key)) @compileError("rule names no key: " ++ key);
+                    n += 1;
+                }
+            }
+        }
+        return n;
+    }
 }
 
 test "the directives are the guide's, in its order" {
@@ -305,27 +328,4 @@ test "every rule names keys of its own struct" {
     // The guide's rules that are rows (see the study's section 15): at
     // least one name was checked for each of these.
     try testing.expect(checked > 60);
-}
-
-/// The number of key names in `S`'s rules; a name that is no field of `S`
-/// does not compile.
-fn ruleNames(comptime S: type) usize {
-    comptime {
-        @setEvalBranchQuota(200_000);
-        if (!@hasDecl(S, "rules")) return 0;
-        var n: usize = 0;
-        for (S.rules) |rule| {
-            for (1..rule.len) |i| {
-                const set = rule[i];
-                if (@typeInfo(@TypeOf(set)) == .pointer) {
-                    if (!@hasField(S, set)) @compileError("rule names no key: " ++ set);
-                    n += 1;
-                } else for (set) |key| {
-                    if (!@hasField(S, key)) @compileError("rule names no key: " ++ key);
-                    n += 1;
-                }
-            }
-        }
-        return n;
-    }
 }

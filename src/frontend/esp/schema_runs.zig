@@ -2,6 +2,12 @@
 //! statement or call, its fields its keys. In: nothing. Out: types
 //! schema.zig's `SpecOf` and the other schema files name.
 //! Cites: docs/using/language.md (the statements' signatures).
+//!
+//! Contents:
+//! - `Step`, `Data`, `pos`, `Wcd`, `BoundCall`, `slot`, `Bound`, `Sweep`,
+//!   `SweepAxis`, `SweepData`, `Monte`, `rules`, `SweepOptimize`,
+//!   `OptimizeCall`, `Optimize`, `Variation`, `TolCall`, `Tol`,
+//!   `DistCall`, `Dist`, `Mosra`, `Appendmodel`, `Sample`
 
 const schema = @import("schema.zig");
 const Value = schema.Value;

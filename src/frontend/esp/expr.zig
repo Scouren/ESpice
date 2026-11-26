@@ -10,25 +10,36 @@
 //! rules 1, 2 and 7.
 //!
 //! Contents:
+//! - `pub const readNumber`
 //! - `pub const depth_max`
 //! - `pub const Mode`, `Mode.takes(mode: Mode, site: core.expr.Site) bool`
 //! - `pub const Val`, `Val.Tag`, `Val.none`
 //! - `pub const Num`
-//! - `pub const Problem`, `Problem.Code`
+//! - `pub const Problem`
+//! - `pub const codes`
 //! - `pub const Out`
 //! - `pub const Error`
 //! - `pub fn read(c: *Cursor, out: Out, mode: Mode) Error!Val`
+//! - `pub const lower_max`
 //! - `pub fn intern(out: Out, text: []const u8) Allocator.Error!core.Name`
+//! - `pub fn lower(buf: *[lower_max]u8, text: []const u8) []const u8`
 
 const std = @import("std");
 const core = @import("core");
 const lexer = @import("lexer.zig");
 const number = @import("number.zig");
+/// The one place the reader names its number reader: a faster `read` of
+/// the same signature and the same bits replaces it by this line alone.
+pub const readNumber = @import("number.zig").read;
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Cursor = lexer.Cursor;
 const Op = core.expr.Op;
 const Site = core.expr.Site;
+const Code = core.diag.Code;
+
+/// The longest name `lower` takes, and `intern`'s buffer.
+pub const lower_max = 128;
 
 /// Nesting past this many levels is refused with `too_deep`: the reader
 /// recurses once per parenthesis, call argument, sign and `**`.
@@ -83,43 +94,21 @@ pub const Val = packed struct(u32) {
 /// the unit it was written with.
 pub const Num = struct { value: f64, unit: ?number.Unit };
 
-/// One thing wrong in an expression, at byte offset `at`.
-pub const Problem = struct {
-    code: Code,
-    at: u32,
+/// One thing wrong in an expression, at byte offset `at`: one of `codes`.
+pub const Problem = struct { code: Code, at: u32 };
 
-    /// What is wrong. The six number codes are `number.Code`'s.
-    pub const Code = enum(u8) {
-        /// A token that cannot stand here.
-        unexpected,
-        /// A `(` with no `)`.
-        unclosed,
-        /// Nested deeper than `depth_max`.
-        too_deep,
-        /// A function called with the wrong number of arguments.
-        arity,
-        /// A probe, `time`, `hertz` or a behavioural function where the
-        /// mode does not take it (`value`, `behavioural`, `signal`).
-        reads_circuit,
-        /// The same, in a measurement's value (`meas_value`).
-        meas_signal,
-        /// `key=value` inside a function call.
-        keyed_argument,
-        bad_number,
-        bare_mega,
-        spice_suffix,
-        unknown_unit,
-        percent_prefix,
-        farad_warning,
-    };
-};
+/// The codes this stage reports, and no other: `unexpected`, a token that
+/// cannot stand here; `unclosed`, a `(` with no `)`; `too_deep`, nested
+/// deeper than `depth_max`; `arity`, a function called with the wrong
+/// number of arguments; `reads_circuit`, a probe, `time`, `hertz` or a
+/// behavioural function where the mode does not take it; `meas_signal`,
+/// the same in a measurement's value; `wrong_kind`, `key=value` inside a
+/// function call; and the number reader's.
+pub const codes = [_]Code{ .unexpected, .unclosed, .too_deep, .arity, .reads_circuit, .meas_signal, .wrong_kind } ++ number.codes;
 
 comptime {
     assert(@sizeOf(Val) == 4);
-    assert(@sizeOf(Problem.Code) == 1);
     assert(@sizeOf(Problem) == 8);
-    // The number codes map by name.
-    for (@typeInfo(number.Code).@"enum".field_names) |n| assert(@hasField(Problem.Code, n));
 }
 
 /// Where an expression's rows go. Every table is the caller's and is only
@@ -137,6 +126,13 @@ pub const Out = struct {
 /// `Syntax`: the expression does not parse; a `Problem` row says where.
 /// The caller skips the statement and resets `Cursor.nest`.
 pub const Error = error{ OutOfMemory, Syntax };
+
+/// Bytes lower-cased per step: one 16-byte register, which every release
+/// target has (SSE2 on x86-64, NEON on aarch64). It is not the widest
+/// register of the target: a name is shorter than that, and the one
+/// store of a short name must be one the pool's 8-byte reads lie inside.
+const block = 16;
+const Block = @Vector(block, u8);
 
 /// One binary operator: how tightly it binds and the op it emits.
 const Binary = struct { level: u8, code: core.expr.Code };
@@ -204,8 +200,8 @@ const R = struct {
         const c = r.c;
         switch (c.peek()) {
             .number => {
-                const got = number.read(c.text());
-                if (got.code) |code| try r.out.problems.append(r.out.gpa, .{ .code = numberCode(code), .at = c.at() });
+                const got = readNumber(c.text());
+                if (got.code) |code| try r.out.problems.append(r.out.gpa, .{ .code = code, .at = c.at() });
                 const n = got.number orelse number.Number{ .value = 0, .prefix = null, .unit = null };
                 r.unit_seen += 1;
                 r.unit = n.unit;
@@ -276,7 +272,7 @@ const R = struct {
                 try r.expr();
                 argc += 1;
                 if (c.peek() == .equal) {
-                    try r.out.problems.append(r.out.gpa, .{ .code = .keyed_argument, .at = c.at() });
+                    try r.out.problems.append(r.out.gpa, .{ .code = .wrong_kind, .at = c.at() });
                     return error.Syntax;
                 }
                 if (!c.eat(.comma)) break;
@@ -336,7 +332,7 @@ const R = struct {
         try r.out.problems.append(r.out.gpa, .{ .code = if (r.mode == .meas_value) .meas_signal else .reads_circuit, .at = at });
     }
 
-    fn fail(r: *R, code: Problem.Code) Error {
+    fn fail(r: *R, code: Code) Error {
         assert(code != .farad_warning);
         assert(r.c.pos < r.c.tags.len);
         try r.out.problems.append(r.out.gpa, .{ .code = code, .at = r.c.at() });
@@ -373,15 +369,55 @@ pub fn read(c: *Cursor, out: Out, mode: Mode) Error!Val {
     return .{ .tag = .expr, .ix = @intCast(out.exprs.items.len - 1) };
 }
 
-/// The `Name` of `text`, lower-cased first: names ignore case.
+/// The `Name` of `text`, lower-cased first: names ignore case. A name
+/// longer than `lower_max` is lower-cased byte by byte in memory of
+/// `out.gpa`, freed before the return.
 pub fn intern(out: Out, text: []const u8) Allocator.Error!core.Name {
     assert(text.len > 0);
-    var buf: [128]u8 = undefined;
-    if (text.len <= buf.len) return out.names.intern(out.gpa, std.ascii.lowerString(&buf, text));
-    const lower = try std.ascii.allocLowerString(out.gpa, text);
-    defer out.gpa.free(lower);
-    assert(lower.len == text.len);
-    return out.names.intern(out.gpa, lower);
+    var buf: [lower_max]u8 = undefined;
+    if (text.len <= lower_max) return out.names.intern(out.gpa, lower(&buf, text));
+    const long = try std.ascii.allocLowerString(out.gpa, text);
+    defer out.gpa.free(long);
+    assert(long.len == text.len);
+    return out.names.intern(out.gpa, long);
+}
+
+/// `text` in lower case, in `buf`: ASCII letters only, every other byte
+/// as written, which is `std.ascii.lowerString` (the scalar form, and
+/// this one's oracle). A name of up to `block` bytes is gathered by words
+/// read inside `text`, lower-cased in a register and written by ONE store
+/// of `block` bytes, so the word reads the pool makes of `buf` next are
+/// forwarded from that store; byte stores would make each read wait
+/// (measured: 28 to 40 ns a name). A longer name goes block by block, the
+/// last block ending at the name's end and overlapping the one before.
+/// Every read is inside `text`. Asserts `text.len <= lower_max`.
+pub fn lower(buf: *[lower_max]u8, text: []const u8) []const u8 {
+    const n = text.len;
+    assert(n <= lower_max);
+    if (n > block) {
+        var i: usize = 0;
+        // Bound: `i` moves one block a pass.
+        while (i + block <= n) : (i += block) storeBlock(buf[i..][0..block], lowerBlock(text[i..][0..block].*));
+        storeBlock(buf[n - block ..][0..block], lowerBlock(text[n - block ..][0..block].*));
+        assert(i > 0);
+        return buf[0..n];
+    }
+    // The name's bytes in order, zero padded, as two words kept in
+    // registers: byte k of (`low`, `high`) is text[k].
+    var low: u64 = 0;
+    var high: u64 = 0;
+    if (n >= 8) {
+        low = std.mem.readInt(u64, text[0..8], .little);
+        high = std.math.shr(u64, std.mem.readInt(u64, text[n - 8 ..][0..8], .little), 8 * (16 - n));
+    } else if (n >= 4) {
+        low = std.mem.readInt(u32, text[0..4], .little) | (@as(u64, std.mem.readInt(u32, text[n - 4 ..][0..4], .little)) << @intCast(8 * (n - 4)));
+    } else if (n > 0) {
+        low = text[0] | (@as(u64, text[n >> 1]) << @intCast(8 * (n >> 1))) | (@as(u64, text[n - 1]) << @intCast(8 * (n - 1)));
+    }
+    const words: @Vector(2, u64) = .{ std.mem.nativeToLittle(u64, low), std.mem.nativeToLittle(u64, high) };
+    storeBlock(buf[0..block], lowerBlock(@bitCast(words)));
+    assert(n == 0 or buf[n - 1] != 0 or text[n - 1] == 0);
+    return buf[0..n];
 }
 
 // ---- private ----
@@ -409,8 +445,17 @@ fn onlySigns(ops: []const Op) bool {
     return true;
 }
 
-fn numberCode(code: number.Code) Problem.Code {
-    return switch (code) {
-        inline else => |tag| @field(Problem.Code, @tagName(tag)),
-    };
+/// One block in lower case: every lane alone, no branch.
+inline fn lowerBlock(v: Block) Block {
+    const upper = (v -% @as(Block, @splat('A'))) < @as(Block, @splat(26));
+    return @select(u8, upper, v | @as(Block, @splat(0x20)), v);
+}
+
+/// Writes `v` to `dst` as one store of `block` bytes. A vector assigned
+/// to an array (`dst.* = v`) is not that: where `lower` is not inlined
+/// this compiler writes it in six pieces (1, 8, 4, 1, 1 and 1 bytes), and
+/// no word read of the name is forwarded from them (measured: 48 ns a
+/// name against 29).
+inline fn storeBlock(dst: *[block]u8, v: Block) void {
+    @as(*align(1) Block, @ptrCast(dst)).* = v;
 }

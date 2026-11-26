@@ -2,6 +2,13 @@
 //! statement or call, its fields its keys. In: nothing. Out: types
 //! schema.zig's `SpecOf` and the other schema files name.
 //! Cites: docs/using/language.md (the statements' signatures).
+//!
+//! Contents:
+//! - `MeasKind`, `Meas`, `pos`, `rules`, `MeasFn`, `slot`, `Cross`,
+//!   `CrossOrAt`, `Delay`, `WhenCall`, `FindAt`, `Window`, `Err`,
+//!   `FftFig`, `Jitter`, `Margin`, `At`, `Slew`, `Setup`, `Hold`,
+//!   `EdgeCheck`, `Irdrop`, `Levels`, `Dout`, `Biaschk`, `Stim`,
+//!   `Stimdata`
 
 const schema = @import("schema.zig");
 const Real = schema.Real;
