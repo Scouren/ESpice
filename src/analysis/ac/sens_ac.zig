@@ -37,12 +37,20 @@ const freq = @import("freq.zig");
 const source_suffixes = [_][]const u8{ "acmag", "acphase" };
 
 /// Contract entry: complex point-major rows (frequency, dy/dp per
-/// parameter, then dy/d(acmag) and dy/d(acphase) per AC source).
+/// parameter, then dy/d(acmag) and dy/d(acphase) per AC source). `.sens`
+/// lists every parameter: those this analysis cannot differentiate
+/// (`acmatch.unmodelled`) get no column and are named in one warning.
 pub fn run(ctx: *const root.RunCtx, opts: sens.Options) !root.Result {
     assert(opts.ac != null);
     const scratch = ctx.scratch_allocator;
-    const refs = try sens.sensParams(ctx.circuit, opts.card_names, scratch);
-    defer scratch.free(refs);
+    const listed = try sens.sensParams(ctx.circuit, opts.card_names, scratch);
+    defer scratch.free(listed);
+
+    const listing = try acmatch.Listing.init(scratch, ctx.circuit, listed);
+    defer listing.deinit(scratch);
+
+    try listing.warn(scratch, ctx.circuit, opts.card_names, ".sens ac");
+    const refs: []const root.ParamRef = listing.kept;
 
     // One group per parameter at scale 1: each column is dy/dp.
     const groups = try dcmatch.Groups.init(scratch, refs, .{});
