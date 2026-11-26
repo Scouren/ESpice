@@ -12,6 +12,10 @@ const api = @import("espice");
 const core = @import("core");
 const t = std.testing;
 const deck = "query fixture\nV1 in 0 dc 1 ac 1\nR1 in out 1k\nC1 out 0 1n\n.ac dec 80 1 100k\n.tran 1n 10n uic\n.end\n";
+/// The level-1 NMOS of the operating-point-variable tangent tests. Ideal
+/// sources fix every node, so by hand gm = kp (W/L) (vgs - vto) = 5e-5 wm
+/// and i(vd) = -kp/2 (W/L) (vgs - vto)^2 = -1.25e-5 wm.
+const opvar_mos = "vd d 0 1.5\nvg g 0 1.0\nm1 d g 0 0 nm w='wm*1u' l=1u\n.model nm nmos(level=1 vto=0.5 kp=100u lambda=0)\n";
 
 /// A problem over `source` with two parallel workers; the caller deinits it.
 fn create(source: []const u8) !*api.Problem {
@@ -4069,4 +4073,59 @@ test "release_points: released points leave the Problem arena the size it was, w
         out.* = p.arena.queryCapacity() - early;
     }
     try t.expectEqual(grown[0], grown[1]);
+}
+
+test "an optimizer goal on a device operating-point variable is reached, on .dc and on .tran" {
+    // Oracle: by hand. gm = 5e-5 wm, so the goal gm = 2 mS is wm = 40.
+    // Red at b788538d: wm stayed at its start value 10, because the
+    // Jacobian came from tangent blocks that hold gm at the run's own wm
+    // (confirmed by deck run, study-analysis-dc; with ZP_NO_TANGENTS=1 the
+    // same decks reached 39.9998).
+    const cards = [_][]const u8{
+        ".dc vg 0.9 1.0 0.1 sweep optimize=opt1 results=gmv model=optmod\n.meas dc gmv find @m1[gm] at=1.0 goal=2m\n",
+        ".tran 1n 10n sweep optimize=opt1 results=gmv model=optmod\n.meas tran gmv find @m1[gm] at=5n goal=2m\n",
+    };
+    for (cards) |card| {
+        var text: std.Io.Writer.Allocating = .init(t.allocator);
+        defer text.deinit();
+        var json: std.Io.Writer.Allocating = .init(t.allocator);
+        defer json.deinit();
+        const source = try std.mem.concat(t.allocator, u8, &.{ "opvar goal\n.param wm=opt1(10, 1, 100)\n", opvar_mos, ".model optmod opt itropt=30\n", card, ".end\n" });
+        defer t.allocator.free(source);
+        try measuresJson(.{ .bytes = .{ .data = source, .origin = "opvargoal.sp" } }, &text, &json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, json.written(), .{});
+        defer parsed.deinit();
+        const optimized = parsed.value.object.get("optimized").?.array.items;
+        try t.expectEqual(@as(usize, 1), optimized.len);
+        try t.expectEqualStrings("wm", optimized[0].object.get("name").?.string);
+        try t.expectApproxEqRel(@as(f64, 40), jsonFloat(optimized[0].object.get("value").?), 1e-3);
+    }
+}
+
+test "--tangents: a card that reads a device operating-point variable gets no slope; the probe card beside it does" {
+    // Oracle: by hand, at wm = 10: d i(vd)/d wm = -1.25e-5. A tangent
+    // block does not carry gm's own d/d(wm) = 5e-5, so that slope is
+    // refused by name, never printed. Red at b788538d: the listing said
+    // `d(gmv)/d(wm) = 0.000000e0` (confirmed by deck run,
+    // study-analysis-dc).
+    const source = "opvar tangent\n.param wm=10\n" ++ opvar_mos ++ ".tran 1n 10n\n.meas tran gmv find @m1[gm] at=5n\n.meas tran idv find i(vd) at=5n\n.end\n";
+    const live = [_][]const u8{"wm"};
+    const own = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = source, .origin = "opvartan.sp" } }, .live_params = &live, .point = .{ .tangent_step = 1e-6 } });
+    defer own.deinit();
+    try own.run_all();
+    var printed: std.Io.Writer.Allocating = .init(t.allocator);
+    defer printed.deinit();
+    try own.print_tangents(&printed.writer);
+    try t.expectEqualStrings("\n  Tangents for Transient Analysis\n\n" ++
+        "d(gmv)/d(wm): OpVarTangentUnavailable (gmv reads a device operating-point variable, whose tangent is not computed)\n" ++
+        "d(idv)/d(wm) = -1.250000e-5\n", printed.written());
+    // The points API gives the same card NaN, and the probe card its slope.
+    const p = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = source, .origin = "opvartan.sp" } }, .live_params = &live });
+    defer p.deinit();
+    const first = try p.append_points(&.{10}, 1, .{ .tangent_step = 1e-6 });
+    try p.run_all();
+    var slopes: [2]f64 = undefined;
+    try p.point_tangents(first, 1, &.{ "gmv", "idv" }, &slopes);
+    try t.expect(std.math.isNan(slopes[0]));
+    try t.expectApproxEqRel(@as(f64, -1.25e-5), slopes[1], 1e-6);
 }

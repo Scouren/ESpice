@@ -56,11 +56,21 @@ pub fn tangentable(self: *const Problem, job: Query) bool {
 }
 
 /// Whether a round over `template` can run only its point and take the
-/// others from tangent rows: every query is `tangentable`, and tangents are
-/// not switched off (`ZP_NO_TANGENTS`). True for an empty template.
+/// others from tangent rows: every query is `tangentable`, no `.meas` card
+/// of its analysis reads a device operating-point variable
+/// (`Problem.opvar_cards`), and tangents are not switched off
+/// (`ZP_NO_TANGENTS`). True for an empty template.
 pub fn allTangentable(self: *const Problem, template: []const Query) bool {
     if (self.session.config.knobs.no_tangents) return false;
-    for (template) |job| if (!tangentable(self, job)) return false;
+    assert(self.opvar_cards.len == self.prepared.deck.measures.len);
+    for (template) |job| {
+        if (!tangentable(self, job)) return false;
+        // A tangent block holds an operating-point variable at the run's
+        // own parameters, so a card that reads one has no slope there.
+        for (self.prepared.deck.measures, self.opvar_cards) |m, reads| {
+            if (reads and m.analysis == @as(requests.Kind, job)) return false;
+        }
+    }
     return true;
 }
 
