@@ -117,15 +117,15 @@ pub fn writeWorstCase(gpa: std.mem.Allocator, out: *std.Io.Writer, json: bool, w
             try out.writeAll(", \"corner\": ");
             try std.json.Stringify.encodeJsonString(base.label, .{}, out);
             try out.writeAll(", \"beta\": ");
-            try output.writeJsonNumber(out, beta orelse std.math.nan(f64));
+            try output.measure.json.writeNumber(out, beta orelse std.math.nan(f64));
             try out.writeAll(", \"yield\": ");
-            try output.writeJsonNumber(out, partial);
+            try output.measure.json.writeNumber(out, partial);
             try out.print(", \"converged\": {s}, \"status\": \"{t}\", \"iterations\": {d}, \"sims\": {d}, \"point\": [", .{ if (f.converged()) "true" else "false", f.status, f.iterations, run.sims });
             for (w.labels, f.z, 0..) |label, z, i| {
                 try out.writeAll(if (i == 0) "{\"name\": " else ", {\"name\": ");
                 try std.json.Stringify.encodeJsonString(label, .{}, out);
                 try out.writeAll(", \"z\": ");
-                try output.writeJsonNumber(out, z);
+                try output.measure.json.writeNumber(out, z);
                 try out.writeAll("}");
             }
             try out.writeAll("]}");

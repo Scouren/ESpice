@@ -99,15 +99,15 @@ pub const Tally = struct {
             try j.writeAll(",\n    {\"instance\": ");
             try std.json.Stringify.encodeJsonString(lim.name, .{}, j);
             try j.print(", \"quantity\": \"{s}\", \"key\": \"{s}\", \"limit\": ", .{ lim.quantity, lim.key });
-            try output.writeJsonNumber(j, lim.limit);
+            try output.measure.json.writeNumber(j, lim.limit);
             try j.writeAll(", \"peak\": ");
-            try output.writeJsonNumber(j, peak);
+            try output.measure.json.writeNumber(j, peak);
             try j.writeAll(", \"from\": ");
-            try output.writeJsonNumber(j, if (windowed) from else nan);
+            try output.measure.json.writeNumber(j, if (windowed) from else nan);
             try j.writeAll(", \"to\": ");
-            try output.writeJsonNumber(j, if (windowed) (to orelse nan) else nan);
+            try output.measure.json.writeNumber(j, if (windowed) (to orelse nan) else nan);
             try j.print(", \"analysis\": \"{t}\", \"variant\": ", .{kind});
-            try output.writeVariantJson(j, s.deck.variants, row, points.tempOf(job));
+            try output.measure.json.writeVariant(j, s.deck.variants, row, points.tempOf(job));
             try j.writeAll("}");
         }
         const out = tally.out orelse return;

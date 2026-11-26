@@ -172,15 +172,15 @@ fn printQueryMeasures(gpa: Allocator, session: *const Session, id: QueryId, out:
     if (session.released(id)) return;
     const job = try session.query(id);
     const row = points.variantOf(job);
-    const point: ?output.MeasurePoint = if (row) |v| .{ .row = v, .label = session.deck.variants.labelAt(v) } else null;
+    const point: ?output.measure.listing.Point = if (row) |v| .{ .row = v, .label = session.deck.variants.labelAt(v) } else null;
     // The fields every JSON result of the block shares (#235).
     var head: std.Io.Writer.Allocating = .init(gpa);
     defer head.deinit();
     if (json != null) {
         try head.writer.print("\"analysis\": \"{t}\", \"variant\": ", .{info.kind});
-        try output.writeVariantJson(&head.writer, session.deck.variants, row, points.tempOf(job));
+        try output.measure.json.writeVariant(&head.writer, session.deck.variants, row, points.tempOf(job));
     }
-    const sink: ?output.MeasureJson = if (json) |j| .{ .out = j, .head = head.written() } else null;
+    const sink: ?output.measure.json.Json = if (json) |j| .{ .out = j, .head = head.written() } else null;
     if (info.status == .complete) {
         var res = try points.block(session, id, 0);
         // `soa_count()` (#238): this result's excursions, when none was skipped.
@@ -190,8 +190,8 @@ fn printQueryMeasures(gpa: Allocator, session: *const Session, id: QueryId, out:
             try tally.result(session, job, info.kind, res);
             if (tally.skipped == 0) res.soa_count = @floatFromInt(tally.excursions);
         }
-        try output.printMeasures(out, err, measures, info.kind, res, point, sink);
-    } else if (point) |p| if (info.status.terminal()) try output.printFailedMeasures(out, measures, info.kind, p, sink);
+        try output.measure.listing.print(out, err, measures, info.kind, res, point, sink);
+    } else if (point) |p| if (info.status.terminal()) try output.measure.listing.printFailed(out, measures, info.kind, p, sink);
 }
 
 /// The `.meas` statistics over the Monte Carlo trials of each tran, AC and
@@ -218,7 +218,7 @@ fn writeStatistics(self: *const Problem, out: *std.Io.Writer, json: bool) !void 
         if (scaled) |s| {
             if (try writeSss(self.gpa, out, json, measures, s, trials.items, numbers.items)) |e| refused = refused orelse e;
         } else if (trials.items.len != 0) {
-            if (json) try output.writeMeasureStatistics(out, measures, kind, trials.items) else try output.printMeasureStatistics(out, measures, kind, trials.items);
+            if (json) try output.measure.listing.writeStatistics(out, measures, kind, trials.items) else try output.measure.listing.printStatistics(out, measures, kind, trials.items);
         }
     }
     if (self.prepared.wcd) |*w| try wcd.writeWorstCase(self.gpa, out, json, w, self.worst_case, measures);
@@ -261,7 +261,7 @@ fn writeSss(gpa: Allocator, out: *std.Io.Writer, json: bool, measures: []const c
     defer gpa.free(values);
     for (trials, numbers) |res, trial| {
         if (s.scaleOf(trial) == null) continue;
-        output.measureValues(measures, s.kind, res, values);
+        output.measure.card.evaluateOutcomes(measures, s.kind, res, values, null);
         passed[@intCast(trial - m.first)] = !try s.fails(gpa, values);
     }
     const failures = try gpa.alloc(u64, m.scales.len);
@@ -271,8 +271,8 @@ fn writeSss(gpa: Allocator, out: *std.Io.Writer, json: bool, measures: []const c
     @memset(each, m.n);
     for (failures, 0..) |*k, j| k.* = m.n - std.mem.count(bool, passed[j * m.n ..][0..m.n], &.{true});
     const estimate = core.sss.fit(m.scales, each, failures);
-    const report: output.Sss = .{ .fail = m.fail.text, .scales = m.scales, .trials = m.n, .failures = failures, .estimate = estimate };
-    if (json) try output.writeSss(out, s.kind, report) else try output.printSss(out, report);
+    const report: output.measure.listing.Sss = .{ .fail = m.fail.text, .scales = m.scales, .trials = m.n, .failures = failures, .estimate = estimate };
+    if (json) try output.measure.listing.writeSss(out, s.kind, report) else try output.measure.listing.printSss(out, report);
     // An error value returned as is would be this function's own error.
     _ = estimate catch |e| return @as(?core.sss.Error, e);
     return null;
@@ -352,7 +352,7 @@ fn writeOptimum(out: *std.Io.Writer, t: *const frontend.Tuner, base: usize, name
         try std.json.Stringify.encodeJsonString(t.bases[base].label, .{}, out);
     }
     try out.writeAll(", \"value\": ");
-    try output.writeJsonNumber(out, x);
+    try output.measure.json.writeNumber(out, x);
     try out.writeAll("}");
 }
 

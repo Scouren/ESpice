@@ -14,8 +14,7 @@
 //! - `pub fn concatenates(format: Format) bool`
 //! - `pub fn hasRows(format: Format) bool`
 //! - `pub fn encode(w: *Io.Writer, format: Format, plot: Plot) Io.Writer.Error!void`
-//! - `pub fn writeHeader(w: *Io.Writer, format: Format, plot: Plot) Io.Writer.Error!void`
-//! - `pub fn writeRows(w: *Io.Writer, format: Format, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void`
+//! - `pub fn fileOf(comptime format: Format) type`
 
 const std = @import("std");
 const Io = std.Io;
@@ -31,8 +30,8 @@ pub const Error = plots.ValidationError || Io.File.OpenError || Io.Dir.CreateFil
     Io.File.Atomic.ReplaceError || Io.Writer.Error;
 
 /// The file that writes each format, one row per `Format` tag. A tag with
-/// no row here fails to compile where the functions below look it up. Each
-/// file declares `concatenates` and `encode`; the row formats also declare
+/// no row here fails to compile where `fileOf` looks it up. Each file
+/// declares `concatenates` and `encode`; the row formats also declare
 /// `writeHeader` and `writeRows`.
 const by_format = .{
     .binary = @import("rawfile.zig"),
@@ -79,16 +78,16 @@ pub fn isDevice(io: Io, path: []const u8) bool {
 /// formats hold one dataset per file.
 pub fn concatenates(format: Format) bool {
     return switch (format) {
-        inline else => |f| @field(by_format, @tagName(f)).concatenates,
+        inline else => |f| fileOf(f).concatenates,
     };
 }
 
 /// Whether `format` is written as a header, then rows: the formats a side
-/// stream can fill row by row (`writeHeader`, `writeRows`). The others are
-/// written whole, by `encode` alone.
+/// stream can fill row by row (its file's `writeHeader`, `writeRows`). The
+/// others are written whole, by `encode` alone.
 pub fn hasRows(format: Format) bool {
     return switch (format) {
-        inline else => |f| @hasDecl(@field(by_format, @tagName(f)), "writeRows"),
+        inline else => |f| @hasDecl(fileOf(f), "writeRows"),
     };
 }
 
@@ -98,35 +97,14 @@ pub fn hasRows(format: Format) bool {
 pub fn encode(w: *Io.Writer, format: Format, plot: Plot) Io.Writer.Error!void {
     assert(plot.result.varnames.len > 0 or format == .binary);
     return switch (format) {
-        inline else => |f| @field(by_format, @tagName(f)).encode(w, plot),
+        inline else => |f| fileOf(f).encode(w, plot),
     };
 }
 
-/// Writes what `encode` writes before `plot`'s points, reading no samples.
-/// Asserts `hasRows(format)`.
-pub fn writeHeader(w: *Io.Writer, format: Format, plot: Plot) Io.Writer.Error!void {
-    assert(hasRows(format));
-    assert(plot.result.varnames.len > 0 or format == .binary);
-    return switch (format) {
-        inline else => |f| {
-            const file = @field(by_format, @tagName(f));
-            return if (@hasDecl(file, "writeRows")) file.writeHeader(w, plot) else unreachable;
-        },
-    };
-}
-
-/// Writes the points in `rows` (`plot.stride()` f64s each), the first
-/// numbered `first`, as `encode` writes them after the header. Asserts
-/// `hasRows(format)` and that `rows` holds whole points.
-pub fn writeRows(w: *Io.Writer, format: Format, plot: Plot, first: usize, rows: []const f64) Io.Writer.Error!void {
-    assert(hasRows(format));
-    assert(rows.len % @max(plot.stride(), 1) == 0);
-    return switch (format) {
-        inline else => |f| {
-            const file = @field(by_format, @tagName(f));
-            return if (@hasDecl(file, "writeRows")) file.writeRows(w, plot, first, rows) else unreachable;
-        },
-    };
+/// The file that writes `format`: its `concatenates` and `encode`, and for
+/// a row format (`hasRows`) its `writeHeader` and `writeRows`.
+pub fn fileOf(comptime format: Format) type {
+    return @field(by_format, @tagName(format));
 }
 
 test "a character device is written in place, not renamed over" {
@@ -193,7 +171,7 @@ test "a header, then rows in two calls, are the bytes of the whole plot" {
     // hands them over in chunks.
     const a = std.testing.allocator;
     const data = [_]f64{ 0, 1.5, -2, 0.25, 1e-9, 3, 4, -0.5, 2e-9, 5, 6, 7 };
-    for ([_]Format{ .binary, .ascii, .csv, .print }) |format| for ([_]bool{ false, true }) |complex| {
+    inline for (.{ Format.binary, Format.ascii, Format.csv, Format.print }) |format| for ([_]bool{ false, true }) |complex| {
         const plot: Plot = .{ .title = "t", .result = .{
             .plotname = "p",
             .varnames = if (complex) &.{ "frequency", "v(a)" } else &.{ "time", "v(a)", "i(b)", "v(c)" },
@@ -206,9 +184,9 @@ test "a header, then rows in two calls, are the bytes of the whole plot" {
         try encode(&whole.writer, format, plot);
         var parts: Io.Writer.Allocating = .init(a);
         defer parts.deinit();
-        try writeHeader(&parts.writer, format, plot);
-        try writeRows(&parts.writer, format, plot, 0, data[0..4]);
-        try writeRows(&parts.writer, format, plot, 1, data[4..]);
+        try fileOf(format).writeHeader(&parts.writer, plot);
+        try fileOf(format).writeRows(&parts.writer, plot, 0, data[0..4]);
+        try fileOf(format).writeRows(&parts.writer, plot, 1, data[4..]);
         try std.testing.expectEqualSlices(u8, whole.written(), parts.written());
     };
 }

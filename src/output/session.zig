@@ -407,28 +407,33 @@ pub const Session = struct {
     /// selection's format. Asserts a row format (`files.hasRows`) and a
     /// side with a file.
     fn copySide(self: *Session, io: Io, w: *Io.Writer, s: *Stream, plot: Plot) Error!void {
-        const format = self.selection.format;
-        assert(files.hasRows(format));
+        assert(files.hasRows(self.selection.format));
         assert(s.file != null);
         var rbuf: [buffer_len]u8 = undefined;
         var reader = s.file.?.reader(io, &rbuf);
-        try files.writeHeader(w, format, plot);
-        // Binary rows are the side file's bytes as they are.
-        if (format == .binary) {
-            _ = try reader.interface.streamRemaining(w);
-            return;
-        }
-        // Whole rows at a time, about 64 KiB of them.
-        const stride = plot.stride();
-        const per = @max(1, 8192 / stride);
-        const rows = try self.gpa.alloc(f64, per * stride);
-        defer self.gpa.free(rows);
-        var pt: usize = 0;
-        while (pt < plot.result.npoints) : (pt += per) {
-            const k = @min(per, plot.result.npoints - pt);
-            const chunk = rows[0 .. k * stride];
-            try reader.interface.readSliceAll(std.mem.sliceAsBytes(chunk));
-            try files.writeRows(w, format, plot, pt, chunk);
+        switch (self.selection.format) {
+            inline else => |format| {
+                const file = files.fileOf(format);
+                if (!@hasDecl(file, "writeRows")) unreachable; // `beginSide` opens only row formats
+                try file.writeHeader(w, plot);
+                // Binary rows are the side file's bytes as they are.
+                if (format == .binary) {
+                    _ = try reader.interface.streamRemaining(w);
+                    return;
+                }
+                // Whole rows at a time, about 64 KiB of them.
+                const stride = plot.stride();
+                const per = @max(1, 8192 / stride);
+                const rows = try self.gpa.alloc(f64, per * stride);
+                defer self.gpa.free(rows);
+                var pt: usize = 0;
+                while (pt < plot.result.npoints) : (pt += per) {
+                    const k = @min(per, plot.result.npoints - pt);
+                    const chunk = rows[0 .. k * stride];
+                    try reader.interface.readSliceAll(std.mem.sliceAsBytes(chunk));
+                    try file.writeRows(w, plot, pt, chunk);
+                }
+            },
         }
     }
 };

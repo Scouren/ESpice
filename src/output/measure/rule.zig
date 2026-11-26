@@ -28,7 +28,7 @@ pub fn ruleOf(measures: []const core.Measure, i: usize) Rule {
     const m = measures[i];
     if (m.cont) return .end;
     // A card reading a later card reads NaN, and one reading a PARAM waits
-    // for a card the run does not resolve by rows: `print` and `evaluateAll`
+    // for a card the run does not resolve by rows: `print` and `evaluateOutcomes`
     // measure both over the finished result.
     var refs = false;
     var at_ref = false;

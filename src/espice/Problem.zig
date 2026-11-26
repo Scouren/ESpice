@@ -210,7 +210,7 @@ pub const print_soa = soa.printSoa;
 /// Writes every `.meas` result `print_measures` (or `run_all`, with
 /// `Options.measures`) has printed as one JSON document,
 /// `espice-measures/1` (#235): `deck`, the `results` in the printed order,
-/// each with its analysis, its `variant` (`output.writeVariantJson`) and
+/// each with its analysis, its `variant` (`output.measure.json.writeVariant`) and
 /// the `from`/`to`/`at` its line prints, a failed one with a null `value`
 /// and an `error`; then each optimization's `optimized` parameters, one per
 /// `name = value` line of its summary, with its `optimization`, its `.step`
@@ -228,7 +228,7 @@ pub const write_measures_json = report.writeMeasuresJson;
 /// variant (a variant row and temperature of the main session or of a
 /// variant run, in output order): its first completed transient's terminal
 /// currents (`Result.emir`), or without a transient its first `.op` or
-/// `.dc`'s, under its `variant` label (`output.writeVariantJson`). An
+/// `.dc`'s, under its `variant` label (`output.measure.json.writeVariant`). An
 /// instance is named by its card and its `.model` card, a terminal by its
 /// device's port and a net by its node; an independent source lists both
 /// terminals, under `sources`. `em_avg` is what `.meas EM_AVG` makes of the

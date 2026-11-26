@@ -1008,7 +1008,7 @@ test "lane batches: streamed measures, early stop and aborts stay per lane in ev
                 r.data = try t.allocator.dupe(f64, result.data);
                 r.npoints = result.npoints;
                 var measured: [1]f64 = undefined;
-                @import("measure").evaluateAll(d.measures, .tran, result, &measured);
+                @import("measure").card.evaluateOutcomes(d.measures, .tran, result, &measured, null);
                 r.value = measured[0];
                 if (bounded) {
                     // The streamed TRIG/TARG retains only time, and its
