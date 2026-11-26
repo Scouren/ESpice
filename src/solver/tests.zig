@@ -1224,7 +1224,7 @@ const PivotTests = struct {
 };
 
 const FftTests = struct {
-    const impl = @import("fft.zig");
+    const impl = @import("core").fft;
     const fft = impl.fft;
     const math = std.math;
 
