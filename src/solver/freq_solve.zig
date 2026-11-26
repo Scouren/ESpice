@@ -231,28 +231,12 @@ pub const FreqSolver = struct {
         assert(col_ptr.len == @as(usize, n) + 1);
         assert(g.len >= col_ptr[n]);
         assert(c.len >= col_ptr[n]);
-        const Planes = struct {
-            n: usize,
-            nnz: usize,
-            col_ptr: []const u32,
-            row_idx: []const u32,
-            g_vals: []const f64,
-            c_vals: []const f64,
-            fn linearizeAc(_: @This(), _: []const f64) !void {}
-            fn denseG(p: @This(), out: []f64) void {
-                p.dense(p.g_vals, out);
-            }
-            fn denseC(p: @This(), out: []f64) void {
-                p.dense(p.c_vals, out);
-            }
-            fn dense(p: @This(), vals: []const f64, out: []f64) void {
-                @memset(out[0 .. p.n * p.n], 0);
-                for (0..p.n) |j| for (p.col_ptr[j]..p.col_ptr[j + 1]) |s| {
-                    out[@as(usize, p.row_idx[s]) * p.n + j] += vals[s];
-                };
-            }
-        };
-        return fromCircuit(allocator, Planes{ .n = n, .nnz = col_ptr[n], .col_ptr = col_ptr, .row_idx = row_idx, .g_vals = g, .c_vals = c }, &.{});
+        const nnz = col_ptr[n];
+        if (n > dense_threshold) return initSparse(allocator, n, col_ptr, row_idx, g[0..nnz], c[0..nnz], .{});
+        var fs = try initDensePattern(allocator, n, col_ptr, row_idx);
+        // The dense scatter through the pattern is `setPlanes`'.
+        fs.setPlanes(g[0..nnz], c[0..nnz]);
+        return fs;
     }
 
     /// Linearizes `ckt` at `x_op` (one eval; its G and C planes are the
@@ -264,23 +248,18 @@ pub const FreqSolver = struct {
     pub fn fromCircuit(allocator: Allocator, ckt: anytype, x_op: []const f64) !Self {
         try ckt.linearizeAc(x_op);
         const n: u32 = @intCast(ckt.n);
-
-        if (n <= dense_threshold) {
-            const nu: usize = n;
-            const g = try allocator.alloc(f64, nu * nu);
-            ckt.denseG(g);
-            const c = allocator.alloc(f64, nu * nu) catch |err| {
-                allocator.free(g);
-                return err;
-            };
-            ckt.denseC(c);
-            var fs = try initDense(allocator, n, g, c);
-            fs.strategy.dense.src_col_ptr = ckt.col_ptr;
-            fs.strategy.dense.src_row_idx = ckt.row_idx;
-            return fs;
+        if (n > dense_threshold) {
+            // The analysis Circuit carries the facade's switches; any other
+            // circuit takes the defaults.
+            const T = @TypeOf(ckt);
+            const C = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
+            const knobs: direct.Knobs = if (comptime @hasField(C, "knobs")) ckt.knobs.lu else .{};
+            return initSparse(allocator, n, ckt.col_ptr, ckt.row_idx, ckt.g_vals[0..ckt.nnz], ckt.c_vals[0..ckt.nnz], knobs);
         }
-
-        return initSparse(allocator, n, ckt);
+        const fs = try initDensePattern(allocator, n, ckt.col_ptr, ckt.row_idx);
+        ckt.denseG(fs.strategy.dense.g_dense);
+        ckt.denseC(fs.strategy.dense.c_mat);
+        return fs;
     }
 
     /// Dense solver over row-major n x n `g` and `c`, allocated with
@@ -507,9 +486,30 @@ pub const FreqSolver = struct {
         sp: Sparse,
     };
 
-    fn initSparse(allocator: Allocator, n: u32, ckt: anytype) !Self {
+    /// `initDense` over G and C planes it allocates and leaves undefined,
+    /// with the borrowed source pattern set: the caller fills both planes.
+    fn initDensePattern(allocator: Allocator, n: u32, src_col_ptr: []const u32, src_row_idx: []const u32) !Self {
+        assert(src_col_ptr.len > n);
+        assert(src_row_idx.len >= src_col_ptr[n]);
+        const nu: usize = n;
+        const g = try allocator.alloc(f64, nu * nu);
+        const c = allocator.alloc(f64, nu * nu) catch |err| {
+            allocator.free(g);
+            return err;
+        };
+        var fs = try initDense(allocator, n, g, c);
+        fs.strategy.dense.src_col_ptr = src_col_ptr;
+        fs.strategy.dense.src_row_idx = src_row_idx;
+        return fs;
+    }
+
+    /// The sparse strategy over the borrowed source pattern and copies of
+    /// the slot planes `g` and `c` (one value per slot).
+    fn initSparse(allocator: Allocator, n: u32, src_col_ptr: []const u32, src_row_idx: []const u32, g: []const f64, c: []const f64, knobs: direct.Knobs) !Self {
+        assert(g.len == src_col_ptr[n]);
+        assert(c.len == g.len);
         const nn: u32 = 2 * n;
-        const src_nnz: usize = ckt.nnz;
+        const src_nnz: usize = g.len;
         const total_nnz: usize = 4 * src_nnz;
 
         const col_ptr = try allocator.alloc(u32, @as(usize, nn) + 1);
@@ -518,19 +518,14 @@ pub const FreqSolver = struct {
         errdefer allocator.free(row_idx);
         const vals = try allocator.alloc(f64, total_nnz);
         errdefer allocator.free(vals);
-        const g_vals = try allocator.dupe(f64, ckt.g_vals[0..src_nnz]);
+        const g_vals = try allocator.dupe(f64, g);
         errdefer allocator.free(g_vals);
-        const c_vals = try allocator.dupe(f64, ckt.c_vals[0..src_nnz]);
+        const c_vals = try allocator.dupe(f64, c);
         errdefer allocator.free(c_vals);
 
-        buildStackedRealPattern(n, ckt.col_ptr, ckt.row_idx, col_ptr, row_idx);
+        buildStackedRealPattern(n, src_col_ptr, src_row_idx, col_ptr, row_idx);
         assert(col_ptr[nn] == total_nnz);
 
-        // The analysis Circuit carries the facade's switches; a bare planes
-        // view takes the defaults.
-        const T = @TypeOf(ckt);
-        const C = if (@typeInfo(T) == .pointer) @typeInfo(T).pointer.child else T;
-        const knobs: direct.Knobs = if (comptime @hasField(C, "knobs")) ckt.knobs.lu else .{};
         var slv = try direct.Solver.init(allocator, nn, col_ptr, row_idx, null, knobs);
         errdefer slv.deinit();
         // A frequency solve is used as is, with no Newton step to correct
@@ -550,8 +545,8 @@ pub const FreqSolver = struct {
             .strategy = .{ .sp = .{
                 .g_vals = g_vals,
                 .c_vals = c_vals,
-                .src_col_ptr = ckt.col_ptr,
-                .src_row_idx = ckt.row_idx,
+                .src_col_ptr = src_col_ptr,
+                .src_row_idx = src_row_idx,
                 .col_ptr = col_ptr,
                 .row_idx = row_idx,
                 .vals = vals,
