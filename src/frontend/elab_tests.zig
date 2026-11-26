@@ -5,7 +5,8 @@
 //! the tests. Run from the top of the worktree: the twins are read from
 //! `tests/lang/examples/`.
 //!
-//! Contents: one test over the 25 twin files.
+//! Contents: one test over the 25 twin files, and one `test` block that
+//! names the test files of `elab/`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -59,4 +60,8 @@ test "every language twin of the docs examples reads with no problem" {
         try testing.expectEqual(0, deck.diags.items.len);
         try testing.expect(deck.stmts.len >= 1);
     }
+}
+
+test {
+    _ = @import("elab/declare_test.zig");
 }
