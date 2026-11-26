@@ -110,7 +110,7 @@ fn measure(init: std.process.Init, text: []const u8) !Split {
         assert(lexed.issues.items.len == 0);
 
         t0 = Clock.awake.now(io);
-        const names = try internAgain(a, &deck);
+        const names = try internAgain(a, &deck, lexed.tokens.items(.tag));
         best.intern = @min(best.intern, t0.durationTo(Clock.awake.now(io)).toNanoseconds());
         assert(names > 0);
 
@@ -123,11 +123,14 @@ fn measure(init: std.process.Init, text: []const u8) !Split {
     return best;
 }
 
-/// Interns, into a fresh pool, every name the deck's rows hold: each
-/// instance's name, its master when it has one, every node, and each
-/// model card's name, family and parameter keys. Returns how many.
-fn internAgain(a: Allocator, deck: *const root.Deck) !usize {
+/// Interns, into a fresh pool reserved as the reader reserves its own
+/// (`statements.nameBound` of the file's token counts), every name the
+/// deck's rows hold: each instance's name, its master when it has one,
+/// every node, and each model card's name, family and parameter keys.
+/// Returns how many.
+fn internAgain(a: Allocator, deck: *const root.Deck, tags: []const lexer.Tag) !usize {
     var pool: core.InternPool = .{};
+    try pool.reserve(a, statements.nameBound(&pool, statements.count(tags)));
     var tape: core.expr.Tape = .{};
     var nums: std.MultiArrayList(expr.Num) = .empty;
     var exprs: std.ArrayList(core.expr.Span) = .empty;

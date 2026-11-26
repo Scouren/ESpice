@@ -13,7 +13,6 @@
 //! - `pub const Deck`
 //! - `pub const Source`
 //! - `pub const files_max`
-//! - `pub const pad`
 //! - `pub fn parse(arena: Allocator, io: Io, source: Source) Allocator.Error!Deck`
 
 const std = @import("std");
@@ -34,7 +33,9 @@ pub const Deck = rows.Deck;
 pub const Source = struct {
     /// The deck's path: files it names are looked for beside it.
     path: []const u8,
-    /// The deck's text when the caller has it; null reads `path`.
+    /// The deck's text when the caller has it; null reads `path`. It is
+    /// not copied: the `Deck`'s rows point into it, so it must live as
+    /// long as the `Deck`.
     bytes: ?[]const u8 = null,
 };
 
@@ -42,16 +43,12 @@ pub const Source = struct {
 /// value is `none`. A file past it is `file_not_found` where it is named.
 pub const files_max: u32 = std.math.maxInt(u16) - 1;
 
-/// Zero bytes that follow every file's bytes in its buffer and are no
-/// part of the file: a lexer that reads whole blocks may read them. A
-/// file is read once, into the one buffer the lexer scans.
-pub const pad = 64;
-
 /// The files read so far by resolved path.
 const Paths = std.StringHashMapUnmanaged(FileId);
 
 /// Reads `source` and every file its statements name, each once. All
-/// memory, the rows' and the files' bytes, is `arena`'s. Fails only with
+/// memory, the rows' and the bytes of the files read, is `arena`'s
+/// (`source.bytes` stays the caller's). Fails only with
 /// `OutOfMemory`: a file that cannot be read is a `file_not_found` row
 /// where it is named (for the deck itself: at its first byte, with no
 /// statements).
@@ -60,7 +57,7 @@ pub fn parse(arena: Allocator, io: Io, source: Source) Allocator.Error!Deck {
     var deck: Deck = .{};
     var once: statements.Once = .empty;
     var paths: Paths = .empty;
-    const bytes = if (source.bytes) |given| try padded(arena, given) else try readFile(arena, io, source.path);
+    const bytes = if (source.bytes) |given| fits(given) else try readFile(arena, io, source.path);
     try deck.files.append(arena, .{ .path = source.path, .bytes = bytes orelse "", .first = 0, .end = 0 });
     try paths.put(arena, try std.fs.path.resolve(arena, &.{source.path}), .top);
     if (bytes == null) try deck.diags.append(arena, .{ .code = .file_not_found, .at = 0 });
@@ -83,33 +80,23 @@ pub fn parse(arena: Allocator, io: Io, source: Source) Allocator.Error!Deck {
 
 // ---- private ----
 
-/// A copy of `bytes` followed by `pad` zero bytes; null when they do not
-/// fit a `u32` offset.
-fn padded(arena: Allocator, bytes: []const u8) Allocator.Error!?[]const u8 {
-    if (bytes.len >= std.math.maxInt(u32)) return null;
-    const buffer = try arena.alloc(u8, bytes.len + pad);
-    @memcpy(buffer[0..bytes.len], bytes);
-    @memset(buffer[bytes.len..], 0);
-    assert(buffer.len == bytes.len + pad);
-    return buffer[0..bytes.len];
+/// `bytes`, or null when they do not fit a `u32` offset.
+fn fits(bytes: []const u8) ?[]const u8 {
+    const ok = bytes.len < std.math.maxInt(u32);
+    assert(ok or bytes.len >= std.math.maxInt(u32));
+    return if (ok) bytes else null;
 }
 
-/// The bytes of the file at `path`, read once into a buffer that holds
-/// `pad` zero bytes after them; null when the file cannot be read, does
-/// not fit a `u32` offset, or grew while it was read.
+/// The bytes of the file at `path`, read once; null when it cannot be
+/// read or does not fit a `u32` offset.
 fn readFile(arena: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
     assert(path.len > 0);
-    const dir = Io.Dir.cwd();
-    // Every failure of the stat and of the read is "cannot be read".
-    const stat = dir.statFile(io, path, .{}) catch return null;
-    if (stat.size >= std.math.maxInt(u32)) return null;
-    const size: usize = @intCast(stat.size);
-    const buffer = try arena.alloc(u8, size + pad);
-    const got = dir.readFile(io, path, buffer) catch return null;
-    if (got.len > size) return null;
-    @memset(buffer[got.len..], 0);
-    assert(got.ptr == buffer.ptr);
-    return got;
+    const bytes = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(std.math.maxInt(u32))) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null, // else: every other failure is "cannot be read"
+    };
+    assert(bytes.len < std.math.maxInt(u32));
+    return bytes;
 }
 
 /// Finds or reads the file include row `k` names and sets the row's

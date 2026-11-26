@@ -1,6 +1,6 @@
 //! Stage 1 of the ESPice reader. In: a file's bytes. Out: `Tokens`, one
-//! SoA row per token (`tag`, `start`), the end re-lexed on demand
-//! (`tokenEnd`), and one `Issue` row for every byte run that is no token.
+//! SoA row per token (`tag`, `start`, `end`), and one `Issue` row for
+//! every byte run that is no token.
 //! Newlines are tokens: a statement ends at one unless a bracket is open
 //! (the reader skips them there). Blanks and `//` comments make no token.
 //! Cites: docs/using/language.md "Files and statements", "Names",
@@ -66,8 +66,10 @@ pub const Tag = enum(u8) {
     eof,
 };
 
-/// One token row: its tag and the byte its text starts at.
-pub const Token = struct { tag: Tag, start: u32 };
+/// One token row: its tag, the byte its text starts at and the byte after
+/// it. The end is stored, not re-lexed: the reader takes the text of most
+/// tokens, and a re-lex per text cost more than the lexing (measured).
+pub const Token = struct { tag: Tag, start: u32, end: u32 };
 
 /// A file's tokens, SoA; the last row is always `eof`.
 pub const Tokens = std.MultiArrayList(Token);
@@ -86,8 +88,8 @@ pub const codes = [_]Code{ .unknown_char, .unterminated_string, .spice_operator,
 
 comptime {
     assert(@sizeOf(Tag) == 1);
-    // A token is 5 bytes in the SoA store.
-    assert(@sizeOf(Tag) + @sizeOf(u32) == 5);
+    // A token is 9 bytes in the SoA store.
+    assert(@sizeOf(Tag) + 2 * @sizeOf(u32) == 9);
     assert(@sizeOf(Issue) == 8);
 }
 
@@ -110,6 +112,8 @@ pub const Cursor = struct {
     src: []const u8,
     tags: []const Tag,
     starts: []const u32,
+    /// The byte after each token's text.
+    ends: []const u32,
     /// The row of the current token.
     pos: u32 = 0,
     /// Open `(`, `[` and settings `{`. While it is above 0 a newline is a
@@ -120,7 +124,7 @@ pub const Cursor = struct {
     pub fn init(src: []const u8, tokens: Tokens.Slice) Cursor {
         assert(tokens.len >= 1);
         assert(tokens.items(.tag)[tokens.len - 1] == .eof);
-        return .{ .src = src, .tags = tokens.items(.tag), .starts = tokens.items(.start) };
+        return .{ .src = src, .tags = tokens.items(.tag), .starts = tokens.items(.start), .ends = tokens.items(.end) };
     }
 
     /// The current token's tag. While `nest` is above 0, newlines are
@@ -147,7 +151,7 @@ pub const Cursor = struct {
     pub fn text(c: *const Cursor) []const u8 {
         assert(c.pos < c.tags.len);
         assert(c.starts[c.pos] <= c.src.len);
-        return lexer_text(c.src, c.tags[c.pos], c.starts[c.pos]);
+        return c.src[c.starts[c.pos]..c.ends[c.pos]];
     }
 
     /// The byte offset of the current token.
@@ -162,7 +166,7 @@ pub const Cursor = struct {
     pub fn glued(c: *const Cursor) bool {
         assert(c.pos < c.tags.len);
         if (c.pos + 1 >= c.tags.len) return false;
-        const end = tokenEnd(c.src, c.tags[c.pos], c.starts[c.pos]);
+        const end = c.ends[c.pos];
         assert(end <= c.starts[c.pos + 1]);
         return end == c.starts[c.pos + 1];
     }
@@ -184,9 +188,6 @@ pub const Cursor = struct {
         return true;
     }
 };
-
-/// `text`, for `Cursor.text`, whose own name hides it.
-const lexer_text = text;
 
 /// Splits `src` into tokens, with one `Issue` per byte run that is no
 /// token; lexing goes on after each. Fails only with `OutOfMemory`.
@@ -248,8 +249,8 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed {
             else => if (isNameStart(c)) .word else null,
         };
         if (tag) |t| {
-            try out.tokens.append(gpa, .{ .tag = t, .start = start });
             i = tokenEnd(src, t, start);
+            try out.tokens.append(gpa, .{ .tag = t, .start = start, .end = @intCast(i) });
             assert(i > start);
             continue;
         }
@@ -258,14 +259,14 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed {
         try out.issues.append(gpa, .{ .code = if (spice) .spice_operator else .unknown_char, .start = start, .len = n });
         i += n;
     }
-    try out.tokens.append(gpa, .{ .tag = .eof, .start = @intCast(src.len) });
+    try out.tokens.append(gpa, .{ .tag = .eof, .start = @intCast(src.len), .end = @intCast(src.len) });
     assert(out.tokens.len >= 1);
     return out;
 }
 
-/// The byte after the token of `tag` that starts at `start`: the re-lex
-/// the rows leave out. Asserts `start` is inside `src` (or at its end for
-/// `eof`).
+/// The byte after the token of `tag` that starts at `start`, found by
+/// lexing it again: what `lex` stores as the row's `end`. Asserts `start`
+/// is inside `src` (or at its end for `eof`).
 pub fn tokenEnd(src: []const u8, tag: Tag, start: u32) u32 {
     assert(start <= src.len);
     var i: usize = start;

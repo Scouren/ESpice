@@ -48,6 +48,7 @@ pub fn main(init: std.process.Init) !void {
             defer got.deinit(gpa);
             if (!std.mem.eql(lexer.Tag, want.tokens.items(.tag), got.tokens.items(.tag))) return error.TagsDiffer;
             if (!std.mem.eql(u32, want.tokens.items(.start), got.tokens.items(.start))) return error.StartsDiffer;
+            if (!std.mem.eql(u32, want.tokens.items(.end), got.tokens.items(.end))) return error.EndsDiffer;
             if (want.issues.items.len != got.issues.items.len) return error.IssuesDiffer;
         }
         const tokens = want.tokens.len;

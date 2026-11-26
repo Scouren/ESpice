@@ -1,5 +1,6 @@
 //! Tests of the vector lexer. Oracle, for every test: the scalar lexer
-//! `lexer.lex`, row for row (tags, starts, issue rows), on the same bytes.
+//! `lexer.lex`, row for row (tags, starts, ends, issue rows), on the same
+//! bytes.
 //! The inputs: the cases of lexer_test.zig at every place in a block;
 //! every length up to three blocks and a byte; a string, a comment, an
 //! operator pair, an exponent and an open string at every place across a
@@ -142,6 +143,7 @@ fn same(gpa: std.mem.Allocator, src: []const u8) !void {
     errdefer std.debug.print("input ({d} bytes), its first 400: {f}\n", .{ src.len, std.zig.fmtString(src[0..@min(src.len, 400)]) });
     try testing.expectEqualSlices(lexer.Tag, want.tokens.items(.tag), got.tokens.items(.tag));
     try testing.expectEqualSlices(u32, want.tokens.items(.start), got.tokens.items(.start));
+    try testing.expectEqualSlices(u32, want.tokens.items(.end), got.tokens.items(.end));
     try testing.expectEqual(want.issues.items.len, got.issues.items.len);
     for (want.issues.items, got.issues.items) |w, g| try testing.expectEqual(w, g);
 }

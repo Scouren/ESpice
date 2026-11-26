@@ -248,7 +248,7 @@ pub fn skipValue(c: *Cursor, end: End) void {
             .l_paren, .l_bracket => {
                 // A bracket after an operand starts a new item, unless it
                 // is a call's (`f(`).
-                if (depth == 0 and after_operand and !(t == .l_paren and c.pos > 0 and c.starts[c.pos] == lexer.tokenEnd(c.src, c.tags[c.pos - 1], c.starts[c.pos - 1]))) return;
+                if (depth == 0 and after_operand and !(t == .l_paren and c.pos > 0 and c.starts[c.pos] == c.ends[c.pos - 1])) return;
                 depth += 1;
                 after_operand = false;
             },

@@ -2,13 +2,14 @@
 //! `Lexed` rows `lexer.lex` gives for the same bytes, row for row: the
 //! scalar lexer stays, as the oracle and as the fallback. A block of 64
 //! bytes becomes one bit mask per byte class (bit k is byte k); shifts and
-//! carry-propagating adds on the masks find where tokens start; a `ctz`
-//! loop writes one row per set bit. The vector path lexes what a deck is
-//! made of: names, numbers, directives, `//` comments, blanks and
-//! `( ) [ ] { } , = * / + -`. A block that holds anything else (a string,
-//! `**`, `==`, a comparison, `%`, a byte the language does not use, a run
-//! that is not one token) is refused, and the scalar lexer lexes the lines
-//! it lies on. So every issue row is the scalar lexer's own.
+//! carry-propagating adds on the masks find where tokens start and where
+//! they end; a `ctz` loop writes the rows, a start and an end a pass. The
+//! vector path lexes what a deck is made of: names, numbers, directives,
+//! `//` comments, blanks and `( ) [ ] { } , = * / + -`. A block that holds
+//! anything else (a string, `**`, `==`, a comparison, `%`, a byte the
+//! language does not use, a run that is not one token) is refused, and the
+//! scalar lexer lexes the lines it lies on. So every issue row is the
+//! scalar lexer's own.
 //! Cites: lexer.zig (the rules, L1 to L12 of its spec); the simd-first
 //! skill (bit k is byte k, a scalar oracle, one refusal mask per block);
 //! Langdale and Lemire, "Parsing Gigabytes of JSON per Second", section 3
@@ -66,11 +67,13 @@ const Classes = struct {
 const Carry = packed struct(u16) {
     /// A comment runs on into the next block.
     comment: u1 = 0,
-    /// The last byte is a name byte, a digit, a letter, a `=` or `*`.
+    /// The last byte is a name byte, a digit, a letter, a `=` or `*`, a
+    /// one-byte token.
     name: u1 = 0,
     digit: u1 = 0,
     letter: u1 = 0,
     op: u1 = 0,
+    single: u1 = 0,
     /// The last byte is a `/` outside a comment. It has no row yet: the
     /// next byte makes it a comment's start or a token.
     slash: u1 = 0,
@@ -89,7 +92,7 @@ const Carry = packed struct(u16) {
     lead: u1 = 0,
     fraction: u1 = 0,
     odd: u1 = 0,
-    _: u2 = 0,
+    _: u1 = 0,
 };
 
 /// `scan`'s result. When `refused` is not 0 the block is the oracle's and
@@ -97,6 +100,10 @@ const Carry = packed struct(u16) {
 const Scan = struct {
     /// The bytes that start a token.
     starts: Mask,
+    /// The bytes tokens end on: for each token, the byte after its last.
+    /// One bit a token, in the order of the rows; a token that reaches the
+    /// block's last byte has its bit in the next block.
+    ends: Mask,
     /// The bytes that make the block one the vector path does not lex.
     refused: Mask,
     /// The `/` the block before ended on is a token: no `/` follows it.
@@ -135,7 +142,7 @@ const first_tag: [256]Tag = blk: {
 
 /// Splits `src` into tokens and issues: the rows `lexer.lex` gives, in the
 /// same order. Fails only with `OutOfMemory`, and then frees what it
-/// built. The token table is allocated once, for `src.len + 1` rows (five
+/// built. The token table is allocated once, for `src.len + 1` rows (nine
 /// bytes each), and keeps that capacity; the caller owns both lists
 /// (`Lexed.deinit`). Asserts `src` fits a `u32` offset.
 pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed {
@@ -148,7 +155,11 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed {
     rows.len = rows.capacity;
     const tags = rows.items(.tag);
     const starts = rows.items(.start);
+    const ends = rows.items(.end);
+    // Rows whose start is written, and rows whose end is: the last row may
+    // be a token that has not ended yet.
     var n: usize = 0;
+    var closed: usize = 0;
     var i: usize = 0;
     // The oracle settled the rows below `kept` and the bytes below `clean`.
     var kept: usize = 0;
@@ -162,21 +173,35 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed {
             const got = kernel(src[i..][0..block], carry);
             if (got.refused != 0) break;
             // The row of a `/` that ended the block before, kept only when
-            // it is a token: written always, counted when so.
+            // it is a token: written always, counted when so. Its end is
+            // the first end bit of this block.
             starts[n] = @intCast(i -| 1);
             tags[n] = .slash;
             n += got.slash_before;
+            // One pass writes a start and an end: the k-th start bit
+            // starts row `n + k`, the k-th end bit ends row `closed + k`.
+            // The two counts differ by one at most; the mask that runs out
+            // first writes a slot that a later pass, the oracle or the
+            // `eof` row overwrites (its byte, `src[i + block]`, exists).
             var m = got.starts;
-            // Bound: one pass per set bit.
-            while (m != 0) : (m &= m - 1) {
+            var e = got.ends;
+            var k: usize = 0;
+            // Bound: one pass per set bit of the mask with more of them.
+            while (m | e != 0) : (k += 1) {
                 const at = i + @ctz(m);
-                starts[n] = @intCast(at);
-                tags[n] = first_tag[src[at]];
-                n += 1;
+                starts[n + k] = @intCast(at);
+                tags[n + k] = first_tag[src[at]];
+                ends[closed + k] = @intCast(i + @ctz(e));
+                m &= m -% 1;
+                e &= e -% 1;
             }
+            n += @popCount(got.starts);
+            closed += @popCount(got.ends);
             carry = got.next;
             i += block;
             assert(n <= i);
+            assert(closed <= n);
+            assert(n - closed <= 1);
         }
         // The oracle: from the last row of the vector path, the newest
         // byte known to start a token, to the end of the line the refused
@@ -187,8 +212,11 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed {
             n -= 1;
             clean = starts[n];
         }
+        // Every row before the dropped one has ended.
+        assert(closed >= n);
         assert(clean <= i);
         n = try relex(gpa, src, clean, end, &out, rows, n);
+        closed = n;
         kept = n;
         clean = end;
         i = end;
@@ -198,6 +226,7 @@ pub fn lex(gpa: Allocator, src: []const u8) Allocator.Error!Lexed {
     assert(n <= src.len);
     tags[n] = .eof;
     starts[n] = @intCast(src.len);
+    ends[n] = @intCast(src.len);
     out.tokens.len = n + 1;
     return out;
 }
@@ -223,6 +252,7 @@ fn relex(gpa: Allocator, src: []const u8, from: usize, to: usize, out: *Lexed, r
     const base: u32 = @intCast(from);
     @memcpy(rows.items(.tag)[n..][0..count], part.tokens.items(.tag)[0..count]);
     for (rows.items(.start)[n..][0..count], part.tokens.items(.start)[0..count]) |*moved, start| moved.* = base + start;
+    for (rows.items(.end)[n..][0..count], part.tokens.items(.end)[0..count]) |*moved, end| moved.* = base + end;
     for (part.issues.items) |issue| try out.issues.append(gpa, .{ .code = issue.code, .start = base + issue.start, .len = issue.len });
     return n + count;
 }
@@ -337,7 +367,13 @@ inline fn scan(c: Classes, carry: Carry) Scan {
     refused |= op & after(op, carry.op);
 
     // The block's last byte, when a `/`, has its row from the next block.
-    const starts = run | (sign & ~exp_sign) | (c.punct & live) | op | (slash & ~top) | c.newline;
+    const single = (sign & ~exp_sign) | (c.punct & live) | op | (slash & ~top) | c.newline;
+    const starts = run | single;
+    // A one-byte token ends on the next byte; a run ends on the first
+    // byte after it that is no name byte; the slash the block before
+    // ended on, when it is a token, ends on this block's first byte.
+    const slash_before = carry.slash & ~cut;
+    const ends = after(single, carry.single) | (~name & after(name, carry.name)) | slash_before;
     assert(first & ~slashes == 0);
     assert(starts & ~live == 0);
     // The two views of a number agree: its point lies in a digit-led run.
@@ -345,14 +381,16 @@ inline fn scan(c: Classes, carry: Carry) Scan {
     assert(odd & ~name == 0);
     return .{
         .starts = starts,
+        .ends = ends,
         .refused = refused,
-        .slash_before = carry.slash & ~cut,
+        .slash_before = slash_before,
         .next = .{
             .comment = commented.carry,
             .name = last(name),
             .digit = last(digit),
             .letter = last(letter),
             .op = last(op),
+            .single = last(single),
             .slash = last(slash),
             .point = last(point),
             .e = last(e_after_digit),

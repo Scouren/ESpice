@@ -47,8 +47,8 @@ pub const Reader = struct {
     file: core.diag.FileId,
     src: []const u8,
     /// The file's token columns, for a problem's length.
-    tags: []const lexer.Tag = &.{},
     starts: []const u32 = &.{},
+    ends: []const u32 = &.{},
     /// Elements of the sequences still open, in word form.
     scratch: std.ArrayList(u32) = .empty,
     /// The expression reader's rows, drained after each expression.
@@ -68,7 +68,7 @@ pub const Reader = struct {
     /// `ctx.slot`.
     pub fn slot(r: *Reader, comptime T: type, c: *Cursor) Error!T {
         assert(c.pos < c.tags.len);
-        assert(r.tags.len == c.tags.len);
+        assert(r.starts.len == c.starts.len);
         if (@typeInfo(T) == .@"enum") return r.word(T, c);
         return switch (comptime std.meta.activeTag(T.slot)) {
             .value => .{ .v = try r.value(T.slot.value, c) },
@@ -243,7 +243,7 @@ pub const Reader = struct {
 
     /// The length of the token that starts at byte `at`, 0 when none does.
     fn lenAt(r: *const Reader, at: u32) u16 {
-        assert(r.tags.len == r.starts.len);
+        assert(r.ends.len == r.starts.len);
         var lo: usize = 0;
         var hi: usize = r.starts.len;
         // Bound: the range halves each pass.
@@ -252,7 +252,7 @@ pub const Reader = struct {
             if (r.starts[mid] < at) lo = mid + 1 else hi = mid;
         }
         if (lo == r.starts.len or r.starts[lo] != at) return 0;
-        const end = lexer.tokenEnd(r.src, r.tags[lo], at);
+        const end = r.ends[lo];
         assert(end >= at);
         return @intCast(@min(end - at, std.math.maxInt(u16)));
     }

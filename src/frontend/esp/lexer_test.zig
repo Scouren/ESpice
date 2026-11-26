@@ -293,3 +293,35 @@ test "the cursor: peek, text, glued, and newlines inside brackets" {
     try testing.expectEqual(Tag.eof, c.peek());
     try testing.expectEqual(Tag.eof, c.peekNext());
 }
+
+test "a token's end is the byte after its text, for every token" {
+    // Oracle: by hand, the columns of one line: each token's first byte
+    // and the byte after its last (a blank, a comment and the line end
+    // are in no token; `eof` starts and ends at the length). Then the
+    // re-lex (`tokenEnd`, which reads the token again from its start) on
+    // a deck that uses every kind of token: the stored end equals it, and
+    // `Cursor.text` is the same bytes as `lexer.text`.
+    const line = "M1 (d g) nch w=1um  // c\n";
+    var got = try lexer.lex(testing.allocator, line);
+    defer got.deinit(testing.allocator);
+    //                                     M1 (  d  g  )  nch w   =   1um \n  eof
+    try testing.expectEqualSlices(u32, &.{ 0, 3, 4, 6, 7, 9, 13, 14, 15, 24, 25 }, got.tokens.items(.start));
+    try testing.expectEqualSlices(u32, &.{ 2, 4, 5, 7, 8, 12, 14, 15, 18, 25, 25 }, got.tokens.items(.end));
+
+    const deck =
+        \\.model nch bsim4 type=n { vth0 = 0.45 }
+        \\B1 (o 0) bsource v=v(a) > 0.5 ? 1mA : -2 ** x && !y || a <= b != c >= d
+        \\X1 ("net<3>" n1) inv file="a \"b\".s2p" list=[1, 2e-3] // end
+        \\.tran stop=1us step=10ns
+        \\
+    ;
+    var all = try lexer.lex(testing.allocator, deck);
+    defer all.deinit(testing.allocator);
+    try testing.expectEqual(0, all.issues.items.len);
+    var c: lexer.Cursor = .init(deck, all.tokens.slice());
+    for (all.tokens.items(.tag), all.tokens.items(.start), all.tokens.items(.end), 0..) |tag, start, end, i| {
+        try testing.expectEqual(lexer.tokenEnd(deck, tag, start), end);
+        c.pos = @intCast(i);
+        try testing.expectEqualStrings(lexer.text(deck, tag, start), c.text());
+    }
+}
