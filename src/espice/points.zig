@@ -20,6 +20,7 @@
 //! - `pub fn variantOf(job: Query) ?u32`
 //! - `pub fn tempOf(job: Query) ?f64`
 //! - `pub fn trialOf(variants: core.Variants, job: Query) ?u64`
+//! - `pub fn opvarCards(deck: *const core.Deck, reads: []bool) void`
 //! - `pub fn block(session: *const Session, id: QueryId, k: usize) !output.Result`
 
 const std = @import("std");
@@ -372,7 +373,11 @@ pub fn pointTangents(self: *const Problem, first: QueryId, count: usize, names: 
         output.measureValues(measures, .tran, try block(session, q, 0), v0);
         for (steps, 0..) |h, k| {
             output.measureValues(measures, .tran, try block(session, q, k + 1), values);
-            for (cards, 0..) |card, c| out[(i * names.len + c) * p + k] = (values[card] - v0[card]) / h;
+            for (cards, 0..) |card, c| {
+                // No slope for a card that reads an operating-point variable.
+                if (self.opvar_cards[card]) continue;
+                out[(i * names.len + c) * p + k] = (values[card] - v0[card]) / h;
+            }
         }
     }
 }
@@ -406,6 +411,31 @@ pub fn trialOf(variants: core.Variants, job: Query) ?u64 {
     assert(axis >= 0);
     assert(axis == @trunc(axis));
     return @intFromFloat(axis);
+}
+
+/// Sets `reads[i]` for each `.meas` card of `deck` that reads a device
+/// operating-point variable (`Deck.opvars`): one of its vectors is an
+/// opvar's label (compared without case, as result columns are), or its
+/// expression reads a card that does. A tangent block holds such a column
+/// at the run's own parameters, without the variable's direct
+/// d/d(parameter) term, so no slope may be read off it. Asserts one entry
+/// of `reads` per card.
+pub fn opvarCards(deck: *const core.Deck, reads: []bool) void {
+    const measures = deck.measures;
+    assert(reads.len == measures.len);
+    for (measures, reads) |m, *r| r.* = readsVector(deck.opvars, m);
+    // A card that reads a marked card reads the variable too. Each pass
+    // marks at least one more card or is the last: `measures.len` at most.
+    var passes: usize = 0;
+    while (passes < measures.len) : (passes += 1) {
+        var grew = false;
+        for (measures, reads) |m, *r| if (!r.* and readsMarked(m, reads)) {
+            r.* = true;
+            grew = true;
+        };
+        if (!grew) break;
+    }
+    assert(passes <= measures.len);
 }
 
 /// Block `k` of query `id`'s result: its own run at 0, else the prediction
@@ -457,6 +487,37 @@ fn tangentRows(self: *Problem, scratch: Allocator, tuning: Tuning, values: []con
     steps.* = dp;
     assert(steps.len == rows.len);
     return rows;
+}
+
+/// Whether a vector `m` reads is the label of one of `opvars`: a clause's
+/// `vec` or `vec2`, or a vector op of a `par()` waveform or of its
+/// expression.
+fn readsVector(opvars: []const core.OpVar, m: core.Measure) bool {
+    for ([_]core.MeasureClause{ m.first, m.second }) |c| {
+        if (isOpvar(opvars, c.vec) or isOpvar(opvars, c.vec2)) return true;
+        for ([_][]const core.MeasureOp{ c.ops, c.ops2 }) |ops| for (ops) |op| {
+            if (op == .vector and isOpvar(opvars, op.vector)) return true;
+        };
+    }
+    for (m.expr) |op| if (op == .vector and isOpvar(opvars, op.vector)) return true;
+    return false;
+}
+
+/// Whether `name` is the label of one of `opvars`; an empty name is none.
+fn isOpvar(opvars: []const core.OpVar, name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (opvars) |v| if (std.ascii.eqlIgnoreCase(v.label, name)) return true;
+    return false;
+}
+
+/// Whether `m` reads the result of a card that `reads` marks: a `measure`
+/// op in its expression or in a clause's `refs`.
+fn readsMarked(m: core.Measure, reads: []const bool) bool {
+    for (m.expr) |op| if (op == .measure and op.measure < reads.len and reads[op.measure]) return true;
+    for ([_]core.MeasureClause{ m.first, m.second }) |c| for (c.refs) |ref| for (ref.expr) |op| {
+        if (op == .measure and op.measure < reads.len and reads[op.measure]) return true;
+    };
+    return false;
 }
 
 /// The index of each of `names` among `measures`, in `scratch`.

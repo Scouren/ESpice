@@ -174,7 +174,9 @@ pub const release_points = points.releasePoints;
 /// row-major): each card over the parameter's tangent prediction minus over
 /// the point's own run, over the step. NaN where either has no value, for a
 /// point that failed or was appended without tangents, for a card of
-/// another analysis, and for a step `set_params` refused. Errors as
+/// another analysis, for a step `set_params` refused, and for a card that
+/// reads a device operating-point variable (`@m1[gm]`): the tangent run
+/// does not carry that variable's own d/d(parameter) term. Errors as
 /// `point_measures`. Asserts that `out.len == count * names.len * live
 /// parameters`.
 pub const point_tangents = points.pointTangents;
@@ -193,7 +195,9 @@ pub const print_measures = report.printMeasures;
 
 /// With `Options.point.tangent_step`, writes d(card)/d(live parameter) of
 /// every `.tran` card at the deck's first transient (`point_tangents`), one
-/// `d(card)/d(param) = value` line each; NaN where a card has no value.
+/// `d(card)/d(param) = value` line each; NaN where a card has no value. A
+/// card that reads a device operating-point variable gets the line
+/// `d(card)/d(param): OpVarTangentUnavailable (...)` instead of a number.
 /// Nothing without tangents.
 pub const print_tangents = report.printTangents;
 
@@ -336,6 +340,10 @@ first_failure: ?anyerror = null,
 emir: bool = false,
 /// `emir_file`'s answer, in `arena`.
 emir_path: ?[]const u8 = null,
+/// Per `.meas` card of the deck, whether it reads a device operating-point
+/// variable (`points.opvarCards`): a tangent block has no slope for such a
+/// card. In `arena`, one entry per `prepared.deck.measures`.
+opvar_cards: []const bool = &.{},
 
 const Problem = @This();
 
@@ -452,6 +460,10 @@ pub fn init(gpa: Allocator, io: std.Io, given: Options) !*Problem {
     // the template, so with live parameters it is never handed to a query
     // to keep.
     if (self.prepared.tuning == null) self.session.markLastTemplateReader();
+
+    const opvar_cards = try arena.alloc(bool, self.prepared.deck.measures.len);
+    points.opvarCards(&self.prepared.deck, opvar_cards);
+    self.opvar_cards = opvar_cards;
 
     // The deck's own queries.
     try points.checkPoint(self, options.point);

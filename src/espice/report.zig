@@ -100,7 +100,13 @@ pub fn printTangents(self: *const Problem, out: *std.Io.Writer) !void {
     } else return;
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(self.gpa);
-    for (self.prepared.deck.measures) |m| if (m.analysis == .tran) try names.append(self.gpa, m.name);
+    // Parallel to `names`: the card reads a device operating-point variable.
+    var opvar: std.ArrayList(bool) = .empty;
+    defer opvar.deinit(self.gpa);
+    for (self.prepared.deck.measures, self.opvar_cards) |m, reads| if (m.analysis == .tran) {
+        try names.append(self.gpa, m.name);
+        try opvar.append(self.gpa, reads);
+    };
     if (names.items.len == 0) return;
     const p = self.live.len;
     assert(p == self.live_names.len);
@@ -108,8 +114,10 @@ pub fn printTangents(self: *const Problem, out: *std.Io.Writer) !void {
     defer self.gpa.free(slopes);
     try points.pointTangents(self, id, 1, names.items, slopes);
     try out.writeAll("\n  Tangents for Transient Analysis\n\n");
-    for (names.items, 0..) |name, c| for (self.live_names, 0..) |param, k| {
-        try out.print("d({s})/d({s}) = {e:.6}\n", .{ name, param, slopes[c * p + k] });
+    for (names.items, opvar.items, 0..) |name, reads, c| for (self.live_names, 0..) |param, k| {
+        if (reads) {
+            try out.print("d({s})/d({s}): OpVarTangentUnavailable ({s} reads a device operating-point variable, whose tangent is not computed)\n", .{ name, param, name });
+        } else try out.print("d({s})/d({s}) = {e:.6}\n", .{ name, param, slopes[c * p + k] });
     };
 }
 
