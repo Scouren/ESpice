@@ -81,7 +81,7 @@ test "generated limiter: failed trial rollback and retry match an untried circui
 }
 
 test "gminFactor: thresholds are the Newton budget's quarters" {
-    const gminFactor = @import("../dc/op.zig").gminFactor;
+    const gminFactor = @import("../dc/op_ladder.zig").gminFactor;
     // The 100-iteration budget: 25 accelerates, 26-75 holds, 76 slows.
     try t.expectEqual(@min(4 * @sqrt(4.0), 10.0), gminFactor(4, 25, 100));
     try t.expectEqual(@as(f64, 4), gminFactor(4, 26, 100));
@@ -99,7 +99,7 @@ test "gminStalled: of the recorded descents only chain_bsim4_100k's stalls, at s
     // after 13 slow solves and reached 1e-12 in 36; the corpus descents
     // reached 1e-12 or wedged. Solve 29 is where a Python replay of the
     // same log first sees 20 slow solves in a row.
-    const op = @import("../dc/op.zig");
+    const op = @import("../dc/op_ladder.zig");
     var steps: [64]op.GminStep = undefined;
     var name: []const u8 = "";
     var n: usize = 0;
