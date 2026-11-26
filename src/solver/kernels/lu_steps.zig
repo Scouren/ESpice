@@ -19,6 +19,7 @@
 //!   - `pub inline fn storedEarly(...) void`
 //!   - `pub inline fn storedRuns(...) void`
 //!   - `pub inline fn copyPanel(t: Tab, x: P(u32), val: P(f64), w: anytype, o: u32, k: u32, nuk: u32, width: u32, tid: u32, nt: u32) void`
+//!   - `pub inline fn step(...) void`
 
 const std = @import("std");
 const klu = @import("lu.zig");
@@ -186,12 +187,11 @@ pub fn Steps(comptime Sy: type) type {
             }
         }
 
-        // ---- private ----
-
         /// One U entry's flops: `len` L values from `l0` times `u` into the
         /// slots `dmap[d..]` names, from entry j on, four loads ahead of
-        /// their stores (the destinations are distinct).
-        inline fn step(comptime D: type, comptime S: type, w: anytype, t: Tab, x: P(u32), val: P(f64), d: u32, l0: u32, len: u32, u: f64, j0: u32, nt: u32, base: u32, width: u32) void {
+        /// their stores (the destinations are distinct, but only we know
+        /// that). `column`'s stored loop and both lever forms run it.
+        pub inline fn step(comptime D: type, comptime S: type, w: anytype, t: Tab, x: P(u32), val: P(f64), d: u32, l0: u32, len: u32, u: f64, j0: u32, nt: u32, base: u32, width: u32) void {
             const U = 4;
             var j = j0;
             while (j + (U - 1) * nt < len) : (j += U * nt) {
@@ -210,6 +210,8 @@ pub fn Steps(comptime Sy: type) type {
                 w[dst] -= val[l0 + j] * u;
             }
         }
+
+        // ---- private ----
 
         /// Whether run ri (of the column's runs, which end at re) starts at
         /// U entry p.

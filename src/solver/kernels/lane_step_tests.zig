@@ -13,6 +13,16 @@ const testing = std.testing;
 const lk = @import("lane.zig");
 const ls = @import("lane_step.zig");
 
+const Out = struct {
+    ops: u8 = 0,
+    accept: u8 = 0,
+    sc: ls.LaneScalars = .{ .t_dev = 0, .dt = 0, .xfact = 0, .ag0 = 0, .ag1 = 0, .ag2 = 0, .method = 0, .flags = 0, .sq = @splat(0xff), .sqt = @splat(0xff) },
+    pq: [4]u8 = .{ 0, 1, 2, 3 },
+    pqt: [4]u8 = .{ 3, 2, 1, 0 },
+};
+
+// ---- private ----
+
 /// A lane mid-run at order `order` about to judge a step of `dt` seconds:
 /// trapezoidal top method, charge states on, one step already accepted.
 fn midRun(order: u8, dt: f64) ls.LaneStep {
@@ -66,14 +76,6 @@ fn midRun(order: u8, dt: f64) ls.LaneStep {
         .sources_at_zero = 0,
     };
 }
-
-const Out = struct {
-    ops: u8 = 0,
-    accept: u8 = 0,
-    sc: ls.LaneScalars = .{ .t_dev = 0, .dt = 0, .xfact = 0, .ag0 = 0, .ag1 = 0, .ag2 = 0, .method = 0, .flags = 0, .sq = @splat(0xff), .sqt = @splat(0xff) },
-    pq: [4]u8 = .{ 0, 1, 2, 3 },
-    pqt: [4]u8 = .{ 3, 2, 1, 0 },
-};
 
 fn gate(bits: u32, iterations: u32) lk.Gate {
     return .{ .limit = 0, .scaled = 0, .iterations = iterations, .bits = bits };
@@ -167,4 +169,23 @@ test "stepEndA: a NaN bound rejects at order 1 with the step cut by 8; a parked 
     var io: Out = .{};
     ls.stepEndA(&idle, gate(lk.gate_active, 4), 0, .{ 1, 1 }, &io.ops, &io.accept, &io.sc, &io.pq, &io.pqt, 4);
     try testing.expectEqual(before, idle);
+}
+
+test "stepBegin: a lane within 100 doubles of t_stop is done, one double further it still steps" {
+    // Oracle: ngspice dctran.c ends the run at AlmostEqualUlps(time, final time, 100), the rule
+    // `Sim.atStop` copies. By hand, with t_stop = 1: the doubles in [0.5, 1) are 2^-53 apart, so
+    // 1 - 100 * 2^-53 is the 100th double below 1 (done) and 1 - 101 * 2^-53 the 101st (it
+    // still steps). Both are exact: 100 and 101 fit in the 53 bits.
+    var sc: ls.LaneScalars = undefined;
+    var sim: lk.SimState = undefined;
+    var lin: ls.LteIn = undefined;
+    var at = midRun(1, 1e-9);
+    at.t = 1 - 100 * 0x1p-53;
+    try testing.expect(!ls.stepBegin(&at, &sc, &sim, &lin));
+    try testing.expectEqual(ls.step_done, at.status);
+    var before = midRun(1, 1e-9);
+    before.t = 1 - 101 * 0x1p-53;
+    try testing.expect(ls.stepBegin(&before, &sc, &sim, &lin));
+    try testing.expectEqual(ls.step_run, before.status);
+    try testing.expectEqual(ls.step_attempt, before.event);
 }

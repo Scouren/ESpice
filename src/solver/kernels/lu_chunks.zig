@@ -14,6 +14,7 @@
 //! - `pub const Census = struct`
 //!   - `pub fn print(c: Census) void`
 //! - `pub fn census(ar: std.mem.Allocator, p: Pattern) !Census`
+//! - `pub fn joins(p: Pattern, mark: []u32, s: u32) bool`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -136,11 +137,11 @@ pub fn census(ar: std.mem.Allocator, p: Pattern) !Census {
     return c;
 }
 
-// ---- private ----
-
-/// `lu_runs.zig`'s chain rule: step s + 1 joins s's chunk when
-/// L[:,s] = {s+1} ∪ L[:,s+1] and neither column is void.
-fn joins(p: Pattern, mark: []u32, s: u32) bool {
+/// The chain rule, `lu_runs.chainHeads`' too: step s + 1 joins s's chunk
+/// when L[:,s] = {s+1} ∪ L[:,s+1] and neither column is void. Rows are
+/// distinct, so equal counts plus inclusion is equality. `mark` (n
+/// entries) holds no stamp s on entry.
+pub fn joins(p: Pattern, mark: []u32, s: u32) bool {
     assert(s + 1 < p.void_col.len);
     assert(mark.len == p.void_col.len);
     if (p.void_col[s] or p.void_col[s + 1]) return false;

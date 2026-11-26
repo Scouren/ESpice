@@ -22,6 +22,7 @@
 
 const std = @import("std");
 const lk = @import("lane.zig");
+const dot16 = @import("gmres.zig").dot16;
 
 /// The batch's dimensions: `points` independent points, `n` nodes, `nf`
 /// real spectral coefficients and `nt` time samples; `charge` nonzero
@@ -85,7 +86,7 @@ pub fn Bodies(comptime P: fn (type) type) type {
             const N: usize = @intCast(t.points);
             const node = row / t.nt;
             const s = row % t.nt;
-            time[row * N + p] = dot(x, node * t.nf * N + p, N, inv, s * t.nf, t.nf);
+            time[row * N + p] = dot16(x, node * t.nf * N + p, N, inv, s * t.nf, 1, t.nf);
         }
 
         /// G(t)v(t), C(t)v(t), with incoming slots in CSC column order.
@@ -114,11 +115,11 @@ pub fn Bodies(comptime P: fn (type) type) type {
             const N: usize = @intCast(t.points);
             const node = row / t.nf;
             const coeff = row % t.nf;
-            var value = dot(gv, node * t.nt * N + p, N, fwd, coeff * t.nt, t.nt);
+            var value = dot16(gv, node * t.nt * N + p, N, fwd, coeff * t.nt, 1, t.nt);
             if (t.charge != 0 and coeff != 0) {
                 const odd = coeff % 2 != 0;
                 const partner = if (odd) coeff + 1 else coeff - 1;
-                const charge = dot(cv, node * t.nt * N + p, N, fwd, partner * t.nt, t.nt);
+                const charge = dot16(cv, node * t.nt * N + p, N, fwd, partner * t.nt, 1, t.nt);
                 const w = omega[((coeff + 1) / 2) * N + p];
                 if (odd) value += w * charge else value -= w * charge;
             }
@@ -165,25 +166,6 @@ pub fn Bodies(comptime P: fn (type) type) type {
             if (active[p] == 0) return;
             const at = i * @as(usize, @intCast(t.points)) + p;
             out[at] = input[at];
-        }
-
-        // ---- private ----
-
-        /// core.numerics.dot's fixed sixteen-accumulator reduction, with
-        /// the left vector strided through independent point lanes.
-        fn dot(left: P(f64), base: usize, stride: usize, right: P(f64), offset: usize, count: usize) f64 {
-            var acc: [16]f64 = @splat(0);
-            var i: usize = 0;
-            while (i + 16 <= count) : (i += 16) {
-                for (&acc, 0..) |*v, j| v.* += left[base + (i + j) * stride] * right[offset + i + j];
-            }
-            var tail: f64 = 0;
-            while (i < count) : (i += 1) tail += left[base + i * stride] * right[offset + i];
-            var width: usize = 8;
-            while (width != 0) : (width /= 2) for (0..width) |j| {
-                acc[j] += acc[j + width];
-            };
-            return acc[0] + tail;
         }
     };
 }

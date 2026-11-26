@@ -472,25 +472,7 @@ pub fn Kernels(comptime Sy: type, comptime cap: u32, comptime lanes: u32) type {
                     const more = p + 1 < up1;
                     const nl0 = if (more) x[t.ul0 + p + 1] else 0;
                     const nlen = if (more) x[t.ulen + p + 1] else 0;
-                    // Four flops' loads go out before their stores: the
-                    // destinations are distinct, but only we know that.
-                    const U = 4;
-                    var j = tid;
-                    while (j + (U - 1) * nt < len) : (j += U * nt) {
-                        var dst: [U]u32 = undefined;
-                        var lv: [U]f64 = undefined;
-                        var wv: [U]f64 = undefined;
-                        inline for (0..U) |m| {
-                            dst[m] = S.at(St.slotAt(D, x, t, d + j + @as(u32, m) * nt, base), base, width);
-                            lv[m] = val[l0 + j + m * nt];
-                        }
-                        inline for (0..U) |m| wv[m] = w[dst[m]];
-                        inline for (0..U) |m| w[dst[m]] = wv[m] - lv[m] * u;
-                    }
-                    while (j < len) : (j += nt) {
-                        const dst = S.at(St.slotAt(D, x, t, d + j, base), base, width);
-                        w[dst] -= val[l0 + j] * u;
-                    }
+                    St.step(D, S, w, t, x, val, d, l0, len, u, tid, nt, base, width);
                     d += len;
                     const poll = more and p + 1 >= ready;
                     if (poll) St.pollWindow(t, x, done, stamp, sh, par, p + 1, up1, tid);
