@@ -96,9 +96,10 @@ pub const TapeShare = struct {
 
     /// Slice 0's tape, a copy the caller owns in `gpa`; null when slice 0
     /// built none. Waits for slice 0.
-    /// ponytail: a yield loop; slice 0 publishes within its
-    /// `GpuLanes.init` (milliseconds), or before running its lanes on the
-    /// CPU (`fail`).
+    /// ponytail: a yield loop; slice 0 publishes or fails within its
+    /// `GpuLanes.init` (milliseconds). A lane driver that leaves the device
+    /// without calling `GpuLanes.init` must `fail` the share itself, or the
+    /// wait lasts until its slice has run on the CPU (`multi.zig`).
     pub fn take(self: *TapeShare, gpa: std.mem.Allocator) std.mem.Allocator.Error!?Tape {
         var state = self.state.load(.acquire);
         while (state == .pending) : (state = self.state.load(.acquire)) std.Thread.yield() catch {};
@@ -418,4 +419,87 @@ test "TapeShare hands one published copy to every taker and none after fail" {
     failed.fail();
     failed.publish(tab, &.{1});
     try std.testing.expect(try failed.take(gpa) == null);
+}
+
+test "multi.runLanes: a pooled thread gets its device ordinal back" {
+    // Oracle: `ordinal`'s contract as its declaration states it (0 unless a
+    // batch leader handed this thread a slice or `place` chose a device),
+    // read on the pooled thread by a task that runs after the slice's task.
+    const worker = @import("../worker.zig");
+    const Ctx = struct { circuit: struct { knobs: struct { gpu_stats: enum { off, on } = .off } = .{} } = .{} };
+    const M = struct {
+        pub fn runGpuLanes(_: []const Ctx, _: void, _: []u64) void {}
+    };
+    const Probe = struct {
+        fn read(raw: *anyopaque) void {
+            const seen: *c_int = @ptrCast(@alignCast(raw));
+            seen.* = ordinal;
+        }
+    };
+    // The device table as it was, put back at the end.
+    const saved_devs = registry.devs;
+    const saved_len = registry.len;
+    const saved_state = registry.state.load(.acquire);
+    var saved_rates: [devices_max]u64 = undefined;
+    for (&saved_rates, &registry.rates) |*s, *r| s.* = r.load(.monotonic);
+    defer {
+        for (saved_rates, &registry.rates) |s, *r| r.store(s, .monotonic);
+        registry.devs = saved_devs;
+        registry.len = saved_len;
+        registry.state.store(saved_state, .release);
+    }
+    // Two stand-in devices, ordinals 0 and 3, equal capacity and no measured
+    // rate: `split` cuts 128 rows into two slices of 64. No driver is touched.
+    registry.devs[0] = .{ .ordinal = 0, .cap = 1 };
+    registry.devs[1] = .{ .ordinal = 3, .cap = 1 };
+    registry.len = 2;
+    for (&registry.rates) |*r| r.store(0, .monotonic);
+    registry.state.store(.read, .release);
+
+    var threads: worker.Threads = .init(std.testing.allocator, std.testing.io);
+    defer threads.deinit();
+    var before: c_int = -1;
+    var after: c_int = -1;
+    threads.join(try threads.spawn(.{ .run = Probe.read, .ctx = &before }));
+    const ctx_rows: [128]Ctx = @splat(.{});
+    var out_rows: [128]u64 = @splat(0);
+    const ctxs: []const Ctx = &ctx_rows;
+    const out: []u64 = &out_rows;
+    @import("multi.zig").runLanes(M, std.testing.allocator, &threads, ctxs, {}, out);
+    threads.join(try threads.spawn(.{ .run = Probe.read, .ctx = &after }));
+    // One pooled thread ran the first probe, slice 1 and the second probe.
+    try std.testing.expectEqual(@as(usize, 1), threads.all.items.len);
+    // The leader's ordinal is restored (it was before this change too).
+    try std.testing.expectEqual(@as(c_int, 0), ordinal);
+    try std.testing.expectEqual(@as(c_int, 0), before);
+    try std.testing.expectEqual(@as(c_int, 0), after);
+}
+
+test "GpuLanes.init: a tape builder that fails frees the waiting slices at once" {
+    // Oracle: `TapeShare`'s protocol, by hand. Once the builder's
+    // `GpuLanes.init` has returned an error the share must not be pending:
+    // while it is, every other slice's `take` waits, and the builder goes on
+    // to run its lanes on the CPU before `multi.zig` fails the share.
+    if (comptime backend != null) return error.SkipZigTest;
+    const GpuLanes = @import("lanes.zig").GpuLanes;
+    const none: []const u8 = &.{};
+    var share: TapeShare = .{ .gpa = std.testing.allocator };
+    defer share.deinit();
+    var other: TapeShare = .{ .gpa = std.testing.allocator };
+    defer other.deinit();
+    defer {
+        tape = null;
+        tape_builds = false;
+    }
+    // The builder: without kernel images `init` refuses before it reads an
+    // argument, so empty lanes stand in.
+    tape = &share;
+    tape_builds = true;
+    try std.testing.expectError(error.NoLaneImage, GpuLanes.init(std.testing.allocator, &.{}, none, &.{}));
+    try std.testing.expect(share.state.load(.acquire) == .failed);
+    // Any other slice leaves the share for the builder to settle.
+    tape = &other;
+    tape_builds = false;
+    try std.testing.expectError(error.NoLaneImage, GpuLanes.init(std.testing.allocator, &.{}, none, &.{}));
+    try std.testing.expect(other.state.load(.acquire) == .pending);
 }

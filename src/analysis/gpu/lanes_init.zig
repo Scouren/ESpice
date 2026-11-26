@@ -92,9 +92,13 @@ const Tables = struct {
 /// batch's packed rows, x_op, the charge rings and histories. `sims[l]` is
 /// lane l's step machine (`tran.Sim`), read for its rings. Fails with
 /// `Error` or a driver or allocation error, with nothing left allocated;
-/// the caller then runs the lanes on the CPU. Caller owns the result
-/// (`deinit`).
+/// the caller then runs the lanes on the CPU. On the thread that builds a
+/// split batch's tape (`devices.tape_builds`) a failure also fails the
+/// share, so the other slices stop waiting for a tape. Caller owns the
+/// result (`deinit`).
 pub fn init(gpa: std.mem.Allocator, ckts: []const *Circuit, sims: anytype, probes: []const u32) !*GpuLanes {
+    // Declared before any return; a no-op once the tape is published.
+    errdefer if (devices.tape_builds) if (devices.tape) |ts| ts.fail();
     if (comptime backend == null) return Error.NoLaneImage;
     if (ckts.len == 0 or ckts.len > std.math.maxInt(u32)) return Error.IncompatibleLanes;
     assert(sims.len == ckts.len);
