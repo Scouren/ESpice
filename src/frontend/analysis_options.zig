@@ -66,6 +66,9 @@ pub const DeckOptions = struct {
     /// `.options em_recovery`, as EM_AVG reads it (`measureOption`), for
     /// `--emir` (#237).
     em_recovery: f64 = 1,
+    /// `.options rcreduce=<fmax>` in hertz: reduce the linear RC networks
+    /// for accuracy up to fmax (rc_reduce.zig); 0, the default, is off.
+    rcreduce: f64 = 0,
 };
 
 /// `trtol` at HSPICE RUNLVL 1..6 [CR .OPTION RUNLVL]. HSPICE scales its
@@ -77,7 +80,7 @@ const runlvl_trtol = [6]f64{ 28, 14, 7, 3.5, 1.75, 0.875 };
 /// Option names outside this list (and the ones `foldOptions` passes on to
 /// other readers) are not simulated, and each draws a warning in every
 /// dialect. `gshunt`, `cshunt` and `rshunt` are read by the netlist.
-const Option = enum(u8) { method, tran_ceiling, reltol, abstol, vntol, gmin, trtol, chgtol, itl1, itl2, itl4, maxord, temp, tnom, delmax, xmu, gshunt, cshunt, rshunt, maxwarns };
+const Option = enum(u8) { method, tran_ceiling, reltol, abstol, vntol, gmin, trtol, chgtol, itl1, itl2, itl4, maxord, temp, tnom, delmax, xmu, gshunt, cshunt, rshunt, maxwarns, rcreduce };
 
 /// Folds the deck's `.options` and `.temp` cards; `InvalidAnalysisArguments`
 /// on a value out of range, logged with its card. The last `.temp` card
@@ -124,14 +127,15 @@ fn foldOptions(config: []const netlist.Config, dialect: netlist.Dialect, line: *
     // HSPICE spellings: ABSV/RELV/ABSI are VNTOL/RELTOL/ABSTOL, GMINDC the DC
     // gmin (ESPice has one gmin), METHOD=BDF its Gear.
     const names = std.StaticStringMap(Option).initComptime(.{
-        .{ "method", .method }, .{ "reltol", .reltol },             .{ "abstol", .abstol },
-        .{ "vntol", .vntol },   .{ "gmin", .gmin },                 .{ "trtol", .trtol },
-        .{ "chgtol", .chgtol }, .{ "itl1", .itl1 },                 .{ "itl2", .itl2 },
-        .{ "itl4", .itl4 },     .{ "maxord", .maxord },             .{ "temp", .temp },
-        .{ "tnom", .tnom },     .{ "absv", .vntol },                .{ "relv", .reltol },
-        .{ "absi", .abstol },   .{ "gmindc", .gmin },               .{ "delmax", .delmax },
-        .{ "gshunt", .gshunt }, .{ "cshunt", .cshunt },             .{ "xmu", .xmu },
-        .{ "rshunt", .rshunt }, .{ "tran_ceiling", .tran_ceiling }, .{ "maxwarns", .maxwarns },
+        .{ "method", .method },     .{ "reltol", .reltol },             .{ "abstol", .abstol },
+        .{ "vntol", .vntol },       .{ "gmin", .gmin },                 .{ "trtol", .trtol },
+        .{ "chgtol", .chgtol },     .{ "itl1", .itl1 },                 .{ "itl2", .itl2 },
+        .{ "itl4", .itl4 },         .{ "maxord", .maxord },             .{ "temp", .temp },
+        .{ "tnom", .tnom },         .{ "absv", .vntol },                .{ "relv", .reltol },
+        .{ "absi", .abstol },       .{ "gmindc", .gmin },               .{ "delmax", .delmax },
+        .{ "gshunt", .gshunt },     .{ "cshunt", .cshunt },             .{ "xmu", .xmu },
+        .{ "rshunt", .rshunt },     .{ "tran_ceiling", .tran_ceiling }, .{ "maxwarns", .maxwarns },
+        .{ "rcreduce", .rcreduce },
     });
     const methods = std.StaticStringMap(requests.Method).initComptime(.{
         .{ "gear", .gear_2 }, .{ "trap", .trapezoidal }, .{ "trapezoidal", .trapezoidal }, .{ "bdf", .gear_2 },
@@ -246,6 +250,12 @@ fn foldOptions(config: []const netlist.Config, dialect: netlist.Dialect, line: *
                     o.xmu = value;
                 },
                 .gshunt, .cshunt, .rshunt => if (value < 0) return error.InvalidAnalysisArguments,
+                // ESPice's own; HSPICE's SIM_LA/LA_FREQ select PACT, another
+                // algorithm, so they are not read as it (rc_reduce.zig).
+                .rcreduce => {
+                    if (!(value >= 0 and std.math.isFinite(value))) return error.InvalidAnalysisArguments;
+                    o.rcreduce = value;
+                },
                 .maxwarns => {
                     if (!(value >= 0 and value <= std.math.maxInt(u32))) return error.InvalidAnalysisArguments;
                     o.max_warns = @intFromFloat(value);

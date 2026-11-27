@@ -299,6 +299,19 @@ fn buildOne(lib: *const device.Library, sim_arena: Allocator, parse_arena: Alloc
 
     if (nl.deck.draw_seed and run.point == null and !variants.any(nl.deck)) try variants.drawOnce(parse_arena, nl);
     var nb = try builder.NetBuilder.init(parse_arena, &b, nl.*);
+    // `.option rcreduce`: the plan lives as long as `nb` reads it.
+    var reduced: builder.rc_reduce.Plan = undefined;
+    if (deck_opts.rcreduce > 0) {
+        const decision = try builder.rc_reduce.decide(parse_arena, nl, deck_opts.rcreduce);
+        var line: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        builder.rc_reduce.writeNote(&w, decision, deck_opts.rcreduce) catch {};
+        if (!@import("builtin").is_test) std.debug.print("{s}", .{w.buffered()});
+        if (decision == .on) {
+            reduced = decision.on;
+            nb.reduce = &reduced;
+        }
+    }
     try nb.build();
 
     // The card table outlives the Builder; its names live on the parse arena.
@@ -441,6 +454,7 @@ test {
     _ = @import("tests/prepared.zig");
     _ = @import("tests/models.zig");
     _ = @import("tests/variants.zig");
+    _ = @import("tests/rcreduce.zig");
     _ = variants;
     _ = analyses;
     _ = mosra;

@@ -13,6 +13,7 @@
 //! Contents:
 //! - `pub const spice`
 //! - `pub const NetBuilder`
+//! - `pub const rc_reduce`
 //! - `pub const test_access`
 //! - `pub const Builder`
 //! - `pub fn init(gpa: std.mem.Allocator, lib: *const Library) !Builder`
@@ -66,11 +67,14 @@ const net_dyn = @import("net_dyn.zig");
 const net_publish = @import("net_publish.zig");
 const net_card = @import("net_card.zig");
 const net_branches = @import("net_branches.zig");
+const reduction = @import("rc_reduce.zig");
 
 /// SPICE letter/LEVEL dispatch, re-exported for the frontend tests.
 pub const spice = devices;
 /// The card pass (net_builder.zig).
 pub const NetBuilder = net_builder.NetBuilder;
+/// `.option rcreduce`: TICER reduction of the RC networks (rc_reduce.zig).
+pub const rc_reduce = reduction;
 
 /// Private helpers the frontend tests reach; empty outside tests.
 pub const test_access = if (@import("builtin").is_test) .{
@@ -455,4 +459,5 @@ test {
     _ = net_filters;
     _ = net_waves;
     _ = net_cards;
+    _ = reduction;
 }

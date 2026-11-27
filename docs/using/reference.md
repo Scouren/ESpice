@@ -204,6 +204,7 @@ against each `.option search='dir'`. Includes nest up to 32 levels.
 | `soa` (`warn`) | 0 | 1 checks every device against its model-card SOA limits ([analyses](analyses.md#soa)) |
 | `maxwarns` | 5 | most SOA excursion lines printed; every excursion is counted |
 | `soalimits` | | `"file.json"`: SOA limits for the models whose cards state none ([analyses](analyses.md#soa)) |
+| `rcreduce` | 0 (off) | fmax in Hz: eliminate internal nodes of the linear RC networks, accurate up to fmax ([analyses](analyses.md#rcreduce)) |
 
 `reltol` and `trtol` must be positive; a zero or negative value fails at its
 card. `abstol`, `vntol` and `chgtol` may be 0, as in ngspice.
