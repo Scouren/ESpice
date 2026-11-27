@@ -412,11 +412,12 @@ test "every lane width gives the bits of one lane, at every place a block can en
     // W+1, 2W+3: whole blocks of W, the four-lane tail and the one-lane
     // tail. Each instance sets its own a, b and m; the tapes read slots,
     // a body parameter, a global, `temper` and library calls (`exp`,
-    // `sqrt`), and the leaf's values read what the cell handed it.
+    // `sqrt`), and the leaf's values read what the cell handed it. The
+    // widths: the one `expand` is called with on this target, and 32.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    inline for (.{ 8, 32 }) |W| {
+    inline for (.{ expand.width, 32 }) |W| {
         for ([_]usize{ 0, 1, W - 1, W, W + 1, 2 * W + 3 }) |n| {
             var src: std.ArrayList(u8) = .empty;
             try src.appendSlice(a,

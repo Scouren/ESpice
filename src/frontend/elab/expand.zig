@@ -20,7 +20,7 @@
 //! replaces with `template.zig`.
 //!
 //! Contents:
-//! - `pub const rows_max`
+//! - `pub const rows_max`, `pub const width`
 //! - `pub const Expanded = struct`
 //! - `pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared: *const Declared, tm: *const Templates, devices: anytype) Allocator.Error!Expanded`
 
@@ -44,6 +44,12 @@ const ParamId = core.design.ParamId;
 /// reaches it with one to spare for a sentinel. A hierarchy that expands
 /// past it is `design_too_large`, before anything is allocated for it.
 pub const rows_max: u64 = std.math.maxInt(u32) - 1;
+
+/// The lane count to call `expand` with on this target: one cache line of
+/// `f64` (8 on x86-64), faster than one lane at x86_64, x86_64_v2 and
+/// x86_64_v3 in each of two runs (src/frontend/elab_bench.zig: 1.13 to
+/// 1.56 times); 1, the scalar path, on a target with no vector of `f64`.
+pub const width: comptime_int = if ((std.simd.suggestVectorLength(f64) orelse 1) >= 2) std.atomic.cache_line / @sizeOf(f64) else 1;
 
 /// What `expand` returns. All memory is the arena's. With an error row
 /// in `diags` the design is not to be read. `design` holds the nodes,
@@ -70,6 +76,7 @@ const device_bit: u8 = 2;
 comptime {
     assert(@sizeOf(Open) == 32);
     assert(rows_max < std.math.maxInt(u32));
+    assert(width >= 1);
 }
 
 /// The expansion's state: the tables `expand` returns while they fill,
