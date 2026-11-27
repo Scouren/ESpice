@@ -3,7 +3,8 @@
 //! src/frontend/Circuit/spice.zig read at test time (build.zig declares
 //! the file an input): every device a LEVEL table or `module_map` selects
 //! is the device of some family, compared as name lists; the spec page's
-//! family table names exactly the table's families; one hand-written
+//! family table (lang_page.md, this front's page: see lang_spec.zig)
+//! names exactly the table's families; one hand-written
 //! legacy `.model` card per family, the polarity as devices.md "Polarity"
 //! and each module's `TYPE` in models/*.va say the legacy card reads it.
 //! For waves: the legacy group written by hand from net_waves.zig
@@ -157,7 +158,7 @@ test "the spec page's family table names exactly the families" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const page = try std.Io.Dir.cwd().readFileAlloc(testing.io, "docs/using/language.md", a, .limited(1 << 20));
+    const page: []const u8 = @embedFile("lang_page.md");
     const head = "| Family | Polarity | Legacy `.model` type |\n|---|---|---|\n";
     var rest = page[(std.mem.indexOf(u8, page, head) orelse return error.NoFamilyTable) + head.len ..];
     var named: std.ArrayList([]const u8) = .empty;

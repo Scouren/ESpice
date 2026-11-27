@@ -1,5 +1,8 @@
-//! The spec page against the front end. Oracle: docs/using/language.md
-//! itself, read at test time (build.zig declares it a file input). Every
+//! The spec page against the front end. Oracle: the page of the language
+//! this front lowers, lang_page.md: docs/using/language.md as of b788538,
+//! byte for byte, before 2353a42 rewrote the page for the new reader
+//! (src/frontend/esp, whose own tests read the page); embedded, so an edit
+//! rebuilds the test. It goes with this front at the swap (E15). Every
 //! ```espice fence lexes, parses and lowers with no row (a fence without
 //! the header gets `.espice 1` prepended). And nothing is lost: the
 //! legacy cards the fences lower to reach every dot-card keyword of the
@@ -16,7 +19,8 @@ const Token = @import("../tokenizer.zig").Token;
 const letterOfKind = @import("../Netlist/reader_instance.zig").letterOfKind;
 const schema = @import("../lang/schema.zig");
 
-const page_path = "docs/using/language.md";
+const page_path = "src/frontend/tests/lang_page.md";
+const page_text: []const u8 = @embedFile("lang_page.md");
 const reference_path = "docs/using/reference.md";
 
 /// Legacy keywords and element letters no fence reaches, each with why.
@@ -85,9 +89,7 @@ fn section(page: []const u8, heading: []const u8) []const u8 {
 
 test "every espice fence of the spec page parses and lowers" {
     const gpa = testing.allocator;
-    const page = try std.Io.Dir.cwd().readFileAlloc(testing.io, page_path, gpa, .limited(1 << 20));
-    defer gpa.free(page);
-    var fences: Fences = .{ .rest = page };
+    var fences: Fences = .{ .rest = page_text };
     while (try fences.next()) |body| {
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
@@ -112,13 +114,12 @@ test "nothing lost: the page's fences reach every legacy keyword and element let
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const page = try std.Io.Dir.cwd().readFileAlloc(testing.io, page_path, a, .limited(1 << 20));
     const reference = try std.Io.Dir.cwd().readFileAlloc(testing.io, reference_path, a, .limited(1 << 20));
 
     // Every fence's legacy cards, and the masters they declare.
     var cards: std.ArrayList(Ast) = .empty;
     var masters: std.StringHashMapUnmanaged(u8) = .empty;
-    var fences: Fences = .{ .rest = page };
+    var fences: Fences = .{ .rest = page_text };
     while (try fences.next()) |body| {
         const text = try lang.lower(gpa, a, try withHeader(a, body), page_path, .top);
         const ast = try Ast.parse(a, text, .deck);
@@ -182,10 +183,9 @@ test "each analysis and reliability statement's keys on the page are its schema 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const page = try std.Io.Dir.cwd().readFileAlloc(testing.io, page_path, a, .limited(1 << 20));
     var documented: std.AutoArrayHashMapUnmanaged(schema.Directive, std.StringArrayHashMapUnmanaged(void)) = .empty;
     for ([_][]const u8{ "## Analyses", "## Reliability" }) |heading| {
-        var lines = std.mem.splitScalar(u8, section(page, heading), '\n');
+        var lines = std.mem.splitScalar(u8, section(page_text, heading), '\n');
         while (lines.next()) |line| {
             if (!std.mem.startsWith(u8, line, "| `.")) continue;
             const span_end = std.mem.indexOfScalarPos(u8, line, 4, '`') orelse continue;
