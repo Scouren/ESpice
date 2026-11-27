@@ -5,8 +5,9 @@
 //! and the number of any value over the scope. A name stands for its last
 //! definition wherever it is read. A value is expanded onto one closed
 //! tape: a constant global is a number, a kept one its tape, a `.func`
-//! call its body with each formal replaced by its argument's rows. The
-//! scope a condition reads bars every name an `.if` arm defines.
+//! call its body with each formal replaced by its argument's rows, a
+//! subcircuit's own parameter the row `slot`. The scope a condition reads
+//! bars every name an `.if` arm defines.
 //! Cites: docs/using/language.md "Parameters and functions" (the later
 //! of two definitions wins; a function is expanded where it is called);
 //! ngspice numparam through src/frontend/Netlist/reader_params.zig and
@@ -16,8 +17,9 @@
 //! Contents:
 //! - `pub const depth_max`, `pub const ops_max`, `pub const barred`
 //! - `pub const State = enum(u8)`, `pub const Site = enum(u1)`
-//! - `pub const Refusal = struct`
-//! - `pub const Scope = struct`: `init`, `define`, `settle`, `number`
+//! - `pub const Refusal = struct`, `pub const Value = struct`
+//! - `pub const Scope = struct`: `init`, `define`, `settle`, `number`, `value`
+//! - `pub fn bitsOf(val: anytype) u32`
 
 const std = @import("std");
 const core = @import("core");
@@ -54,6 +56,12 @@ pub const State = enum(u8) { unseen, open, number, kept };
 /// `arg` (a name's id, 0 for none).
 pub const Refusal = struct { code: core.diag.Code, arg: u32 = 0 };
 
+/// A value once expanded. `number` is its value with every distribution
+/// at its nominal: NaN when it reads a subcircuit's parameter, a swept
+/// name or `temper`. `tape`, rows of `Scope.kept` over `Scope.out.consts`,
+/// is not empty when it reads one of those or draws: a constant has none.
+pub const Value = struct { number: f64, tape: core.expr.Span = .{} };
+
 /// One scope. Every column has one entry per name of `Deck.names`, and
 /// all memory is the arena's `init` was given.
 pub const Scope = struct {
@@ -75,7 +83,7 @@ pub const Scope = struct {
     /// Per name: its number; for a kept name its value with every
     /// distribution at its nominal, NaN when it reads a swept name or
     /// `temper`. NaN until the name is settled.
-    value: []f64,
+    values: []f64,
     /// Per name: its kept tape, rows of `kept` over the constants of
     /// `out`; empty unless `state` is `kept`. Its leaves are `live` rows,
     /// `temper` and distribution calls: what it depends on.
@@ -93,11 +101,11 @@ pub const Scope = struct {
     pub fn init(arena: Allocator, deck: *const Deck, func: []const u32) Allocator.Error!Scope {
         const names = deck.names.offs.items.len -| 1;
         assert(func.len == names);
-        const s: Scope = .{ .arena = arena, .deck = deck, .func = func, .def = try arena.alloc(u32, names), .live = try arena.alloc(u32, names), .state = try arena.alloc(State, names), .value = try arena.alloc(f64, names), .tape = try arena.alloc(core.expr.Span, names) };
+        const s: Scope = .{ .arena = arena, .deck = deck, .func = func, .def = try arena.alloc(u32, names), .live = try arena.alloc(u32, names), .state = try arena.alloc(State, names), .values = try arena.alloc(f64, names), .tape = try arena.alloc(core.expr.Span, names) };
         @memset(s.def, 0);
         @memset(s.live, rows.none);
         @memset(s.state, State.unseen);
-        @memset(s.value, std.math.nan(f64));
+        @memset(s.values, std.math.nan(f64));
         @memset(s.tape, core.expr.Span{});
         assert(s.def.len == s.state.len);
         return s;
@@ -146,51 +154,84 @@ pub const Scope = struct {
     /// read of the circuit, or `not_a_number` (NaN: also every value that
     /// reads a swept name or `temper`). Fails only with `OutOfMemory`.
     pub fn number(s: *Scope, bits: u32) Allocator.Error!?f64 {
+        assert(bits != 0);
+        const v = try s.value(bits, &.{}) orelse return null;
+        if (std.math.isNan(v.number)) s.refusal = .{ .code = .not_a_number };
+        assert(v.tape.len == 0 or v.tape.start < s.kept.items.len);
+        return if (std.math.isNan(v.number)) null else v.number;
+    }
+
+    /// The value-slot bits `bits` expanded over this scope and one
+    /// subcircuit's own parameters: `slots[name]` is the slot of each, a
+    /// name with `rows.none` or past the column is none of them, and an
+    /// empty column means no subcircuit. A name is its slot first, then
+    /// the scope's ("own, then global"); a `.func` body sees no slot.
+    /// Null when the value has none, and `refusal` says why, as for
+    /// `number` but for NaN, which is a `Value`. Fails only with
+    /// `OutOfMemory`.
+    pub fn value(s: *Scope, bits: u32, slots: []const u32) Allocator.Error!?Value {
         const mark = s.out.ops.items.len;
         defer s.out.ops.shrinkRetainingCapacity(mark);
-        const v = s.root(@bitCast(bits), mark) catch |err| switch (err) {
+        assert(bits != 0);
+        assert(slots.len == 0 or slots.len == s.def.len);
+        return s.settled(@bitCast(bits), .{ .slots = slots }, 0, mark) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Refused => return null,
         };
-        if (std.math.isNan(v)) s.refusal = .{ .code = .not_a_number };
-        assert(s.out.ops.items.len >= mark);
-        return if (std.math.isNan(v)) null else v;
     }
 
     // ---- private ----
 
-    fn root(s: *Scope, val: expr.Val, mark: usize) Error!f64 {
-        try s.put(val, &.{}, &.{}, 0);
+    /// Expands `val` under `names` from row `mark` of the output on and
+    /// settles the rows: the nominal value, and the rows kept when they
+    /// read a subcircuit's parameter, a swept name, `temper` or a
+    /// distribution. The caller cuts the output back to `mark`.
+    fn settled(s: *Scope, val: expr.Val, names: Names, depth: u32, mark: usize) Error!Value {
+        assert(mark == s.out.ops.items.len);
+        try s.put(val, names, depth);
         assert(s.out.ops.items.len > mark);
-        return s.nominal(mark);
+        var v: Value = .{ .number = try s.nominal(mark) };
+        const ops = s.out.ops.items[mark..];
+        const reads = core.expr.reads(ops);
+        if (reads.frame or reads.live or reads.temper or reads.draws) {
+            v.tape = .{ .start = @intCast(s.kept.items.len), .len = @intCast(ops.len) };
+            try s.kept.appendSlice(s.arena, ops);
+        }
+        return v;
     }
 
     /// Appends the expansion of value `val`, read `depth` levels below
     /// the value being evaluated.
-    fn put(s: *Scope, val: expr.Val, formals: []const u32, args: []const []const Op, depth: u32) Error!void {
+    fn put(s: *Scope, val: expr.Val, names: Names, depth: u32) Error!void {
         assert(depth <= depth_max);
         if (depth == depth_max) return s.fail(.too_deep, 0);
         switch (val.tag) {
             .num => try s.out.num(s.arena, s.deck.nums.items(.value)[val.ix]),
-            .name => try s.expand(&.{.{ .code = .param, .a = val.ix }}, formals, args, depth),
-            .expr => try s.expand(s.deck.tape.slice(s.deck.exprs.items[val.ix]), formals, args, depth),
+            .name => try s.expand(&.{.{ .code = .param, .a = val.ix }}, names, depth),
+            .expr => try s.expand(s.deck.tape.slice(s.deck.exprs.items[val.ix]), names, depth),
             .none, .call => unreachable, // a value slot holds a number, a name or an expression
         }
     }
 
     /// Appends the expansion of `ops`, rows of the deck's tape: a
     /// constant moves to this scope's pool; a name is its argument when
-    /// it is a formal of the function being expanded, else the global
+    /// it is a formal of the function being expanded, else the row `slot`
+    /// when it is one of the subcircuit's own parameters, else the global
     /// (`read`); a `.func` call is `call`; any other row is copied.
-    fn expand(s: *Scope, ops: []const Op, formals: []const u32, args: []const []const Op, depth: u32) Error!void {
+    fn expand(s: *Scope, ops: []const Op, names: Names, depth: u32) Error!void {
         assert(ops.len >= 1);
-        assert(formals.len == args.len);
+        assert(names.formals.len == names.args.len);
         // Bound: one pass per row of the expression.
         for (ops) |op| {
             if (s.out.ops.items.len > ops_max) return s.fail(.too_deep, 0);
             switch (op.code) {
                 .num => try s.out.num(s.arena, s.deck.tape.consts.items[op.a]),
-                .param => if (std.mem.findScalar(u32, formals, op.a)) |k| try s.out.ops.appendSlice(s.arena, args[k]) else try s.read(op.a, depth),
+                .param => if (std.mem.findScalar(u32, names.formals, op.a)) |k|
+                    try s.out.ops.appendSlice(s.arena, names.args[k])
+                else if (op.a < names.slots.len and names.slots[op.a] != rows.none)
+                    try s.out.append(s.arena, .{ .code = .slot, .a = names.slots[op.a] })
+                else
+                    try s.read(op.a, depth),
                 .ucall => try s.call(op, depth),
                 else => try s.out.append(s.arena, op), // else: an operator, a function or a leaf that is no name
             }
@@ -205,16 +246,17 @@ pub const Scope = struct {
         if (s.state[n] == .unseen) try s.fold(n, depth);
         if (s.live[n] != rows.none) return s.out.append(s.arena, .{ .code = .live, .a = s.live[n] });
         switch (s.state[n]) {
-            .number => try s.out.num(s.arena, s.value[n]),
+            .number => try s.out.num(s.arena, s.values[n]),
             .kept => try s.out.ops.appendSlice(s.arena, s.kept.items[s.tape[n].start..][0..s.tape[n].len]),
             .open => return s.fail(.cyclic_parameter, n),
             .unseen => unreachable, // `fold` settled it or failed
         }
     }
 
-    /// Settles global `n`: expands its definition, takes its nominal
-    /// value, and keeps its rows when they read a swept name, `temper` or
-    /// a distribution. Leaves the output as it found it.
+    /// Settles global `n`: expands its definition, which sees no formal
+    /// and no slot, takes its nominal value, and keeps its rows when they
+    /// read a swept name, `temper` or a distribution. Leaves the output
+    /// as it found it.
     fn fold(s: *Scope, n: u32, depth: u32) Error!void {
         assert(s.state[n] == .unseen);
         if (s.def[n] == 0) return s.fail(.undefined_name, n);
@@ -222,15 +264,10 @@ pub const Scope = struct {
         const mark = s.out.ops.items.len;
         s.state[n] = .open;
         errdefer s.state[n] = .unseen;
-        try s.put(@bitCast(s.def[n]), &.{}, &.{}, depth + 1);
-        s.value[n] = try s.nominal(mark);
-        const ops = s.out.ops.items[mark..];
-        const reads = core.expr.reads(ops);
-        if (reads.live or reads.temper or reads.draws) {
-            s.tape[n] = .{ .start = @intCast(s.kept.items.len), .len = @intCast(ops.len) };
-            try s.kept.appendSlice(s.arena, ops);
-        }
-        s.state[n] = if (s.tape[n].len > 0) .kept else .number;
+        const v = try s.settled(@bitCast(s.def[n]), .{}, depth + 1, mark);
+        s.values[n] = v.number;
+        s.tape[n] = v.tape;
+        s.state[n] = if (v.tape.len > 0) .kept else .number;
         s.out.ops.shrinkRetainingCapacity(mark);
     }
 
@@ -254,7 +291,7 @@ pub const Scope = struct {
             end = start;
         }
         s.out.ops.shrinkRetainingCapacity(end);
-        try s.put(@bitCast(def.body), s.deck.words.items[def.formals_start..][0..def.formals_len], args, depth + 1);
+        try s.put(@bitCast(def.body), .{ .formals = s.deck.words.items[def.formals_start..][0..def.formals_len], .args = args }, depth + 1);
     }
 
     /// The value of the output rows from `mark` on: every distribution at
@@ -280,11 +317,18 @@ pub const Scope = struct {
 /// `Refused`: the value has no number, and `Scope.refusal` says why.
 const Error = error{ OutOfMemory, Refused };
 
-// ---- private ----
+/// What an expansion binds before the scope: the formals of the function
+/// being expanded with their arguments' rows, and one subcircuit's own
+/// parameters by slot (`Scope.value`).
+const Names = struct {
+    formals: []const u32 = &.{},
+    args: []const []const Op = &.{},
+    slots: []const u32 = &.{},
+};
 
 /// The value bits a `.param` definition's value holds: the expression's,
 /// or an `optimize(...)` call's initial value.
-fn bitsOf(val: anytype) u32 {
+pub fn bitsOf(val: anytype) u32 {
     const bits: u32 = switch (val) {
         .a => |c| c.optimize.init.v,
         .b => |e| e.v,

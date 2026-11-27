@@ -18,6 +18,7 @@ const esp = @import("../esp/root.zig");
 const read = @import("../esp/testing.zig").read;
 const globals = @import("globals.zig");
 const declare = @import("declare.zig");
+const words = @import("testing.zig").words;
 const Scope = globals.Scope;
 
 // ---- private ----
@@ -44,27 +45,16 @@ fn settled(a: std.mem.Allocator, deck: *const rows.Deck, swept: []const []const 
 }
 
 fn valueOf(s: *const Scope, name: []const u8) f64 {
-    return s.value[s.deck.names.find(name).?.index()];
+    return s.values[s.deck.names.find(name).?.index()];
 }
 
 fn stateOf(s: *const Scope, name: []const u8) globals.State {
     return s.state[s.deck.names.find(name).?.index()];
 }
 
-/// The kept tape of `name` as words: a constant as its whole number,
-/// `live` with its row, any other row's code.
+/// The kept tape of `name` as words (`testing.zig`).
 fn tapeOf(a: std.mem.Allocator, s: *const Scope, name: []const u8) ![]const u8 {
-    const span = s.tape[s.deck.names.find(name).?.index()];
-    var out: std.ArrayList(u8) = .empty;
-    for (s.kept.items[span.start..][0..span.len], 0..) |op, i| {
-        if (i > 0) try out.append(a, ' ');
-        switch (op.code) {
-            .num => try out.print(a, "{d}", .{@as(i64, @intFromFloat(s.out.consts.items[op.a]))}),
-            .live => try out.print(a, "live{d}", .{op.a}),
-            else => try out.print(a, "{t}", .{op.code}),
-        }
-    }
-    return out.items;
+    return words(a, s, s.tape[s.deck.names.find(name).?.index()]);
 }
 
 /// The names of the instances `d.order` keeps, in order.
@@ -484,4 +474,47 @@ test "a condition that reads a name an `.if` arm defines is refused" {
     try testing.expectEqualStrings(want, try problems(a, &g.deck, d.diags));
     try testing.expectEqual(1, valueOf(&d.scope, "v"));
     try testing.expectEqual(2, valueOf(&d.scope, "t"));
+}
+
+test "a value over a subcircuit's own parameters: a name is its slot first, then the scope's" {
+    // Oracle: language.md:488-489 ("A name is looked up in its own
+    // subcircuit first, then at the top level") and :491 (a function is
+    // expanded where it is called, and its body is the top level's), by
+    // hand. `a` and `b` are own, slots 0 and 1; the top level has g = 3
+    // and a = 5. Then a*b + g is `slot0 slot1 mul 3 add`: the own `a`,
+    // not the global 5. scaled(b) = b*a puts the argument where x stood
+    // and reads the body's `a` at the top level: `slot1 5 mul`. g*2 reads
+    // no slot: the number 6 and no tape. A value that reads a slot has
+    // no number. With no own parameter, a*b + g reads the top level,
+    // where nothing defines b.
+    var g = try read(
+        \\.param g = 3  a = 5
+        \\.func scaled(x) = x*a
+        \\R1 (n 0) resistor r=a*b + g
+        \\R2 (n 0) resistor r=scaled(b)
+        \\R3 (n 0) resistor r=g*2
+        \\
+    );
+    defer g.deinit();
+    try g.expectRows(&.{});
+    const a = g.arena.allocator();
+    var refused: std.ArrayList(u8) = .empty;
+    var s = try settled(a, &g.deck, &.{}, &refused);
+    try testing.expectEqualStrings("", refused.items);
+    const slots = try a.alloc(u32, s.def.len);
+    @memset(slots, rows.none);
+    slots[g.deck.names.find("a").?.index()] = 0;
+    slots[g.deck.names.find("b").?.index()] = 1;
+    const r1 = (try s.value(g.deck.settings(.resistor, 0).r.v, slots)).?;
+    try testing.expectEqualStrings("slot0 slot1 mul 3 add", try words(a, &s, r1.tape));
+    try testing.expect(std.math.isNan(r1.number));
+    const r2 = (try s.value(g.deck.settings(.resistor, 1).r.v, slots)).?;
+    try testing.expectEqualStrings("slot1 5 mul", try words(a, &s, r2.tape));
+    const r3 = (try s.value(g.deck.settings(.resistor, 2).r.v, slots)).?;
+    try testing.expectEqual(6, r3.number);
+    try testing.expectEqual(0, r3.tape.len);
+    try testing.expectEqual(null, try s.value(g.deck.settings(.resistor, 0).r.v, &.{}));
+    try testing.expectEqual(core.diag.Code.undefined_name, s.refusal.code);
+    try testing.expectEqualStrings("b", g.deck.names.str(@fromBackingInt(s.refusal.arg)));
+    try testing.expectEqual(6, (try s.number(g.deck.settings(.resistor, 2).r.v)).?);
 }
