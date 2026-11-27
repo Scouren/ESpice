@@ -301,7 +301,7 @@ with no write (its `dc`, `ac` are E6's). These are E3's hand lines (`E3-template
 1. `cp $SPEC/E4/step2/src/frontend/elab/expand_test.zig src/frontend/elab/` (the differential test runs at
    `expand.width` and 32 instead of 8 and 32).
 2. RED: the command does not compile:
-   `src/frontend/elab/expand_test.zig:419:26: error: root source file struct 'elab.expand' has no member named 'width'`.
+   `src/frontend/elab/expand_test.zig:420:26: error: root source file struct 'elab.expand' has no member named 'width'`.
 3. `cp $SPEC/E4/step2/src/frontend/elab/expand.zig src/frontend/elab/` and `cp $SPEC/E4/step2/src/frontend/elab_bench.zig
    src/frontend/`. GREEN: `All 56 tests passed.`
 4. Measure: `Q_CPU=x86_64 $Q bench src/frontend/elab_bench.zig`, then `x86_64_v2`, then `x86_64_v3` (each about a minute;
