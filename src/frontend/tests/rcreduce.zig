@@ -297,6 +297,19 @@ test "rcreduce: R7 a node touching a MOSFET, diode, source, inductor or controll
     }) |dev| try t.expect(!try goneIn(base, dev, "m"));
 }
 
+test "rcreduce: a net an expression of another card reads stays" {
+    // Oracle: the deck itself. A behavioural source, resistor or capacitor
+    // reads v(m) through its expression, not through a pin, so `m` must keep
+    // its row whatever cards sit on it.
+    const base = "rx\nV1 in 0 1\nR1 in m 1k\nC2 m 0 1f\nR3 m 0 1k\nRl out 0 1k\n.tran 1n 10n\n";
+    try t.expect(try goneIn(base, "", "m"));
+    for ([_][]const u8{
+        "B1 out 0 v=v(m)*2\n",        "B1 out 0 i=v(m,in)*1m\n",
+        "E1 out 0 vol='v(m)*2'\n",    "G1 out 0 cur='v(m)*1m'\n",
+        "R9 out 0 r='1k*(1+v(m))'\n",
+    }) |dev| try t.expect(!try goneIn(base, dev, "m"));
+}
+
 test "rcreduce: R8 .noise, other analyses and swept values run unreduced, with the reason" {
     const base = "r8\nV1 in 0 1 ac 1\nR1 in m 1k\nC2 m 0 1f\nR3 m 0 1k\n";
     for ([_][2][]const u8{
