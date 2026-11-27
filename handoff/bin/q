@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# q: the wrapper the specs call $Q, in a form that runs anywhere (no memory
+# queue, no detached runs: every command runs to its end in the foreground).
+# Run it from anywhere inside the repository. Its last line is `Q_EXIT=<code>`.
+#   q zig                             the Zig in use and the version the project pins
+#   q test core|measure|output|solver [filter]   every test of that root (no device objects)
+#   q test file <f.zig> [filter]      tests of a file whose only module dependency is core
+#   q test lone <f.zig> [filter]      tests of a file that imports std only
+#   q check <root>                    type-check one build root (`q roots` lists them)
+#   q utest <root>                    build and run one test root (`q troots` lists them); heavy
+#   q corpus [-- args]                the deck corpus; heavy
+#   q bench <f.zig> [args]            ReleaseFast run of a leaf file with main(); Q_CPU=x86_64|x86_64_v2|x86_64_v3
+#   q asm <f.zig>                     ReleaseFast assembly of a leaf file; prints the .s path
+#   q fmt|fix|style <file>...         format check, reformat, house style check
+#   q waitcheck|wait <root>           no-ops here (runs are not detached)
+# Zig: $Q_ZIG if set, else `zig` on PATH, else `nix develop .#ci -c zig`.
+set -uo pipefail
+D=$(cd "$(dirname "$0")" && pwd)
+W=$(git rev-parse --show-toplevel) || { echo "q: not in a git repository"; echo "Q_EXIT=2"; exit 2; }
+cd "$W"
+PIN=$(sed -n 's/.*minimum_zig_version = "\(.*\)".*/\1/p' build.zig.zon)
+FLAGS=(-Doptimize="${Q_OPT:-Debug}" -Dgpu=false -Dcuda-arch=none -Dhip-arch=none)
+CACHE=.zig-cache/q
+die() { echo "q: $*" >&2; echo "Q_EXIT=2"; exit 2; }
+finish() { echo "Q_EXIT=$1"; exit "$1"; }
+if [ -n "${Q_ZIG:-}" ]; then Z=($Q_ZIG); elif command -v zig > /dev/null 2>&1; then Z=(zig); else Z=(nix develop "$W#ci" -c zig); fi
+zig() { "${Z[@]}" "$@" 2> >(grep -v '^Using saved setting' >&2); }
+cpu=(); [ -n "${Q_CPU:-}" ] && cpu=("-mcpu=$Q_CPU")
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+  zig) echo "in use: ${Z[*]} -> $(zig version); pinned: $PIN"; [ "$(zig version)" = "$PIN" ]; finish $? ;;
+  test)
+    what=${1:-}; [ $# -gt 0 ] && shift
+    gompute=$(ls -d zig-pkg/gompute-*/src/root.zig 2> /dev/null | head -1)
+    case "$what" in
+      core) args=(-Mroot=src/core/root.zig) ;;
+      measure) args=(-lc --dep core -Mroot=src/output/measure/root.zig -Mcore=src/core/root.zig) ;;
+      output) args=(-lc --dep core --dep measure -Mroot=src/output/root.zig -Mcore=src/core/root.zig --dep core -Mmeasure=src/output/measure/root.zig) ;;
+      solver) [ -n "$gompute" ] || die "zig-pkg/gompute-* is missing: run 'zig build --fetch' once"
+        args=(--dep core --dep build_options --dep gompute -Mroot=src/solver/root.zig -Mcore=src/core/root.zig "-Mbuild_options=$D/build_options.zig" "-Mgompute=$gompute") ;;
+      lone) f=${1:-}; [ $# -gt 0 ] && shift; [ -f "$f" ] || die "no such file: $f"; args=("$f") ;;
+      file) f=${1:-}; [ $# -gt 0 ] && shift; [ -f "$f" ] || die "no such file: $f"; args=(--dep core "-Mroot=$f" -Mcore=src/core/root.zig) ;;
+      *) die "q test core|measure|output|solver|file <path>|lone <path> [filter]" ;;
+    esac
+    [ $# -gt 0 ] && args+=(--test-filter "$1")
+    zig test "${args[@]}" --cache-dir "$CACHE"; finish $? ;;
+  check) zig build "check-${1:?q check <root>}" "${FLAGS[@]}"; finish $? ;;
+  utest) zig build "test-${1:?q utest <root>}" "${FLAGS[@]}" --summary all; finish $? ;;
+  corpus) zig build corpus "${FLAGS[@]}" "$@"; finish $? ;;
+  waitcheck | wait) echo "q: runs are not detached here; the check or utest line already printed its result"; finish 0 ;;
+  bench) f=${1:?q bench <path.zig> [args]}; shift
+    zig run -OReleaseFast "${cpu[@]}" --dep core "-Mroot=$f" -Mcore=src/core/root.zig --cache-dir "$CACHE" -- "$@"; finish $? ;;
+  asm) f=${1:?q asm <path.zig>}; out=$CACHE/asm-$(basename "$f" .zig).s; mkdir -p "$CACHE"
+    zig build-obj -OReleaseFast "${cpu[@]}" -fno-emit-bin "-femit-asm=$out" --dep core "-Mroot=$f" -Mcore=src/core/root.zig --cache-dir "$CACHE"; code=$?
+    [ "$code" -eq 0 ] && echo "asm: $out ($(wc -l < "$out") lines; lines using xmm/ymm/zmm: $(grep -cE 'xmm[0-9]' "$out")/$(grep -cE 'ymm[0-9]' "$out")/$(grep -cE 'zmm[0-9]' "$out"))"
+    finish "$code" ;;
+  fmt) zig fmt --check "$@"; finish $? ;;
+  fix) zig fmt "$@"; finish $? ;;
+  style) python3 -I "$D/check_style.py" "$@"; finish $? ;;
+  roots) zig build --help "${FLAGS[@]}" 2> /dev/null | grep -oE '^  check-[A-Za-z0-9_-]+' | sed 's/^  check-//'; finish 0 ;;
+  troots) zig build --help "${FLAGS[@]}" 2> /dev/null | grep -oE '^  test-[A-Za-z0-9_-]+' | sed 's/^  test-//'; finish 0 ;;
+  *) sed -n '2,17p' "$0"; finish 2 ;;
+esac

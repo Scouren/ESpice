@@ -1,0 +1,176 @@
+f9087cbf	INTERNAL	frontend/esp	-	new reader under src/frontend/esp; no file outside it imports it (git grep 'frontend/esp' src: build.zig test root only)
+64120f1e	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+cc14328f	INTERNAL	core	-	core.expr tape added; no shipped caller at this commit
+fc279734	VISIBLE	tools	already in changelog	part of `zig build goldens` (flat_name.zig named in the goldens line)
+d1ee55e5	VISIBLE	tools	already in changelog	part of `zig build goldens` (prepdump text dump)
+d1740b22	VISIBLE	tools	already in changelog	part of `zig build goldens` (full and semantic hash)
+6621c448	VISIBLE	tools	already in changelog	tools/golden.sh, named in the goldens line
+0f2ee3c2	INTERNAL	tools	-	bench deck generators
+a073a5fd	INTERNAL	core	-	core.expr functions; no shipped caller at this commit
+ee496405	VISIBLE	build	already in changelog	`zig build goldens`; the commit adds its own changelog line
+3210b7f4	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+1e6cb9f7	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+cc4e86c0	VISIBLE	core	34	API-built .dc temperature below 0 K and malformed .hblin refused
+e7dd9ce2	INTERNAL	core	-	Query.header and Kind facts called only by tests in query.zig
+51a00ca3	INTERNAL	core	-	compile-time check of validate's tables
+d3bf1635	INTERNAL	core	-	one gridCount shared by Dc.segments and validate; same counts
+53882260	INTERNAL	core	-	Cholesky kernel, used by the next commit
+1a026506	INTERNAL	core	-	lm and sss on the shared kernel; bit-identical (golden test)
+013da020	INTERNAL	core	-	dead code removed
+2353a425	INTERNAL	docs	-	docs/using/language.md only
+8242e2d5	INTERNAL	device/catalog	-	catalog code; only tests name Builtins (6e4c483a body)
+fda7cf0c	VISIBLE	output	33	.dout expected state outside the run is a violation
+40f9a038	VISIBLE	output	32	level excursion clipped to its window
+5666b395	INTERNAL	device/catalog	-	catalog code, not on the shipped path
+1140ba30	INTERNAL	device/catalog	-	catalog code, not on the shipped path
+bef44822	VISIBLE	output	31	.meas clause reads an earlier PARAM card
+c6bed907	VISIBLE	output	30	Touchstone 3+ port layout
+09e7314a	INTERNAL	device/catalog	-	catalog binder, not on the shipped path
+02f655a0	VISIBLE	output	29	PSF layout as psf_utils 1.11 reads it
+39637895	INTERNAL	output	-	format writers own their rows; metamorphic test against encode
+796fca16	INTERNAL	output	-	measure Wave refactor; the jitter and FFT rules move unchanged
+09cfb5b0	INTERNAL	output	-	exhaustive switches
+c51daeaf	INTERNAL	core	-	Design/Plan/Report/Diag types; no caller outside src/core and src/frontend/esp
+68a2453e	INTERNAL	solver	-	test oracles
+a708de4e	INTERNAL	analysis	-	regression tests and their import line only
+725a9df8	INTERNAL	core	-	core.variants.Builder; no caller outside its tests
+715e497d	INTERNAL	solver	-	names for flag bits
+d6bad791	INTERNAL	solver	-	test oracle
+8a7fe770	INTERNAL	solver	-	tests only
+e009950a	INTERNAL	solver	-	tests only
+50ff3137	VISIBLE	core	28	.qpss static OP start; FloatingNode refusal
+4407f156	INTERNAL	solver	-	void-unknown check reads the row scale; speed only, no measured number
+339bf75a	INTERNAL	solver	-	lane LU replays a void pivot per lane, bitwise the scalar replay; path choice only
+c3c2cc69	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+74d2b63f	INTERNAL	solver	-	index types
+d4017c0f	INTERNAL	solver	-	dead code removed
+2c49c28e	UNSURE	solver	-	Q: does a stale admitted_lanes after Solver.reset change thread use, speed or output a user sees (#253)?
+9c3fbf0d	UNSURE	solver	-	Q: does the complex pivot proxy only order pivots (output equal within rounding), or could the wrong proxy change a published value?
+1f279618	INTERNAL	solver	-	error sets named
+b8d55652	VISIBLE	solver	27	OOM in pinned JFNK reaches the caller (#83)
+e838a347	INTERNAL	solver	-	test move
+b70e85c7	INTERNAL	solver	-	dense LU below crossover, bitwise as before
+61b6219a	INTERNAL	solver	-	shared helpers
+6ffa7087	INTERNAL	analysis	-	refused row stops counting as a reader: the template is moved, not copied; output unchanged
+5a906d29	VISIBLE	analysis	26	periodic small-signal kinds refuse digital devices
+dd88b1eb	VISIBLE	analysis	25	release of a split .mc frees lane rows and OP
+ac43150e	INTERNAL	device/catalog	-	catalog code, not on the shipped path
+861a32f1	INTERNAL	device/catalog	-	catalog code, not on the shipped path
+f73d4447	INTERNAL	device/catalog	-	catalog code, not on the shipped path
+ae800474	INTERNAL	device/catalog	-	catalog code, not on the shipped path
+511f64f1	VISIBLE	core	22	.net form and sp_legs_max checked at validation
+5b5031ec	VISIBLE	device	24	VerA reserved fields are no card keys
+d17356a3	UNSURE	analysis	-	Q: can a lane rescue after a failed OP solve (sweep/lanes.zig rescue) give a different number at base, i.e. is the re-latched initial step user-visible?
+eb1c28a5	VISIBLE	analysis	22	balanced .sp past 16 legs refused before any solve
+04afd740	INTERNAL	device	-	tests only
+69792705	VISIBLE	analysis	23	empty unlabelled variation group is InvalidVariation
+776993ee	INTERNAL	device	-	dead code; bypassable predicate is the same (hasSpiceBreaks implies skipsTimerState)
+69cefc52	VISIBLE	analysis	22	.net outside its form refused (index out of bounds before)
+dc3e12e6	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+196fd291	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+fd70657d	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+6756bfe7	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+20e5b992	VISIBLE	analysis	21	cold .mc/.temp lanes force .nodeset rows
+c8fcb21e	VISIBLE	analysis	20	.acmatch zero response publishes 0, not NaN
+3b47c469	INTERNAL	analysis	-	dead code and assertions
+ae89d102	VISIBLE	analysis	19	.acmatch/.sens ac solve in the AC state (tline was its DC form)
+e9d183b4	INTERNAL	analysis	-	dead branch removed
+0c7a18f6	INTERNAL	analysis	-	AC kinds open their sweep from their plan; noise's plan adds no G-diagonal entry, so the same solve
+ca82eeb1	INTERNAL	core	-	core.expr_lanes; only core/root.zig and its tests name it
+ec351ff8	INTERNAL	core	-	bench
+c21b168b	INTERNAL	build	-	test root for the esp reader
+3f862a65	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+378049ff	INTERNAL	frontend/esp	-	bench
+9d5c95ee	VISIBLE	analysis	18	multi-tone .hbxf ground output gives zero transfers
+d88a5adb	VISIBLE	analysis	17	unreached lane takes leader's error, not QueryCancelled
+33911e3c	VISIBLE	analysis	16	.pac/.pxf name an unconverged orbit
+7a58df44	VISIBLE	analysis	15	.op lane batches only of alike starts
+f0d6a6a3	VISIBLE	analysis	14	harmonic balance starts from the session OP
+7e0d5302	VISIBLE	analysis	13	AC-family CPU lane batch only with one worker
+e36202af	INTERNAL	analysis	-	unused imports, constant parameter
+e4b95217	INTERNAL	analysis	-	ac= isolates one Model row instead of unsharing all; rows equal by metamorphic test; memory only, no number
+99ca4e3e	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+0e7ddf39	INTERNAL	frontend/esp	-	bench
+2a7d1b40	INTERNAL	analysis	-	unused imports
+3aa793b5	INTERNAL	analysis	-	dispatch table refactor
+03b6fcdb	INTERNAL	analysis	-	file order
+d354a1fb	INTERNAL	core	-	InternPool rewrite; ON the shipped path (src/frontend/Netlist/reader.zig uses core.InternPool); no output change stated, no measured speed
+6eb6a959	INTERNAL	core	-	bench; body records no number
+25d54a5d	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+520cea64	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+071afe2f	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+b05f6625	INTERNAL	core	-	InternPool vector probe; on the shipped path as d354a1fb; no measured speed
+8f90ae3c	INTERNAL	core	-	bench
+9dbe2551	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+5c3aea1c	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+51dd2029	INTERNAL	analysis	-	comment
+3876271e	VISIBLE	analysis	12	pooled thread gets its GPU ordinal back
+ff951b41	VISIBLE	analysis	11	$bound_step after every accepted point
+48fd2fe9	INTERNAL	core	-	bench
+4b3ec719	INTERNAL	frontend/esp	-	new reader code, not on the shipped path
+a6848df6	VISIBLE	espice	10	Monte Carlo trial by row kind
+97557a23	UNSURE	output	-	Q: can a deck's PARAM .meas card name a later card? At base PARAM cards ran after every other card; here a later card reads NaN, which would contradict the changelog's "`.meas ... PARAM='expr'` is evaluated after every other card"
+2373e554	INTERNAL	output	-	helper refactor
+54ea4cae	VISIBLE	analysis	9	full echo table reuses a passed slot
+bfc1201d	VISIBLE	analysis	8	failed GPU tape builder releases waiting slices at once
+8a89fc6b	INTERNAL	output	-	alias layers removed
+b308185f	INTERNAL	output	-	measure fold applies core.expr ops (pow_real is std.math.pow); same values; puts core.expr.applyScalar on the shipped path
+cc3738b3	INTERNAL	output	-	dispatcher refactor
+821f1778	INTERNAL	output	-	refactor
+09e490b5	INTERNAL	output	-	test helpers moved
+f800cebb	VISIBLE	espice	7	--emir .step temp document temperature; Options.point.emir on the CPU (#237)
+3596e653	VISIBLE	analysis	6	.matex refuses nonlinear circuits and short marches
+b95d0154	VISIBLE	espice	5	tangent rows and step tables freed with their point
+0dcbcb34	VISIBLE	analysis	4	.trannoise short of t_stop fails
+0eebc8c5	INTERNAL	espice	-	one definition each
+630993fc	VISIBLE	analysis	3	Tangents.init unwinds allocation failure
+de61d4f9	INTERNAL	c_api	-	same values: header tag check, live_count, one result fetch
+7545fa89	INTERNAL	solver	-	test move (body: no behaviour change)
+d7094112	INTERNAL	solver	-	test move (body)
+ab268a75	INTERNAL	solver	-	test move (body)
+a7cdbbe7	INTERNAL	analysis	-	one caller inlined (body)
+60c02edb	INTERNAL	solver	-	test move (body)
+9216cce4	INTERNAL	device/catalog	-	comptime work of the catalog, tables unchanged (body); catalog not on the shipped path
+7056158d	INTERNAL	solver	-	test move (body)
+13108b95	INTERNAL	core	-	fft moved unchanged (body)
+3c8f08a6	INTERNAL	core	-	QZ moved (body)
+006c827d	INTERNAL	solver	-	test move (body)
+821a72c8	INTERNAL	solver	-	test move (body)
+5f387f01	INTERNAL	device/catalog	-	catalog selection columns; not on the shipped path
+77bd36ab	INTERNAL	analysis	-	two mhb_lptv functions are one (body)
+135baf2c	INTERNAL	solver	-	dedupe (body)
+0b75ae88	INTERNAL	solver	-	Arnoldi moved (body)
+c9d34f8f	INTERNAL	solver	-	rename; asm IDENTICAL (body)
+9715319b	INTERNAL	analysis	-	hb rows through mhb.publish; same names and values (body)
+d733385a	INTERNAL	solver	-	test move (body)
+1eac6c42	INTERNAL	device/catalog	-	catalog binder blob size; not on the shipped path; records the su_ok known gap
+5713d1b5	INTERNAL	analysis	-	shared back half; same names (body)
+0c6c6d47	INTERNAL	solver	-	dedupe; asm EQUIVALENT (body)
+96e99d98	INTERNAL	solver	-	dedupe (body)
+c6203b34	INTERNAL	analysis	-	test-only path removed (body)
+cfdad7e8	INTERNAL	solver	-	constructor refactor (body)
+c30d51bc	INTERNAL	analysis	-	shared back half; same bytes (body)
+a9d02d6b	INTERNAL	analysis	-	one arm for laned kinds; no change (body)
+a90eb9cb	INTERNAL	analysis	-	shared back half (body)
+f990fbcd	VISIBLE	analysis	2	[ac-unmodelled] warning, no column, UnmodelledAcSensitivity
+faeb230e	INTERNAL	solver	-	one dot kernel; GPU-side kernels, bench of the host instantiation (body)
+d1c640e9	INTERNAL	core	-	MOSRA moved (body)
+5a9bb9c7	INTERNAL	solver	-	lane stop test same verdict for t >= 0 and t_stop > 0 (body)
+810dda77	INTERNAL	solver	-	dedupe (body)
+163ae12e	INTERNAL	solver	-	dedupe (body)
+91ed6a03	INTERNAL	frontend/esp	-	bench numbers only, no code change (body)
+1bb56193	INTERNAL	analysis	-	test helpers moved (body)
+6026fb9b	INTERNAL	analysis	-	shared result builder (body)
+437d6d36	INTERNAL	analysis	-	wrapper merged, byte for byte (body)
+6e4c483a	INTERNAL	device/catalog	-	catalog over the 88 models and two test roots; only tests name Builtins (body)
+4dd76278	INTERNAL	analysis	-	optional in place of catch; outcome per error unchanged (body)
+e6f7d529	INTERNAL	analysis	-	methods become private functions (body)
+a71ed090	INTERNAL	analysis	-	names; no behaviour change (body)
+541d7bf8	INTERNAL	tests	-	test only
+b00a3e33	INTERNAL	analysis	-	re-exports removed (body)
+7119f4de	INTERNAL	analysis	-	shared lane bookkeeping (body); GPU body not compiled at commit
+2a5b248d	INTERNAL	analysis	-	re-exports removed (body)
+bdf24258	VISIBLE	espice	1	OpVarTangentUnavailable; finite differences for op-variable goals
+fc73584a	INTERNAL	analysis	-	test only (body)
+fb8182ad	INTERNAL	analysis	-	re-exports removed (body)
+f866f3ac	INTERNAL	solver	-	re-export removed; not built at commit (body)

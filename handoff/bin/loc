@@ -1,0 +1,36 @@
+#!/usr/bin/env python3
+"""loc: production and test code lines (non-blank, non-comment) of Zig files.
+Usage: loc <dir or file>...   (run from the top of a worktree)
+A line inside a `test` block, or in a file that is tests, a bench or a test reference,
+counts as test; everything else is production. One line per argument, then a total."""
+import os, re, sys
+def files(arg):
+    if os.path.isfile(arg): yield arg; return
+    for dp, _, fn in os.walk(arg):
+        for f in fn:
+            if f.endswith(".zig"): yield os.path.join(dp, f)
+def count(path):
+    f = os.path.basename(path)
+    test_file = ("/tests/" in path + "/") or f.endswith(("_test.zig", "_tests.zig")) or f.startswith("test_") \
+        or f in ("tests.zig", "testing.zig") or "bench" in f or "reference" in f or f.startswith("fakes")
+    prod = test = 0; in_test = False; depth = 0
+    for line in open(path, errors="replace"):
+        s = line.strip()
+        if not s or s.startswith("//"): continue
+        if not in_test and re.match(r"^test\b", line):
+            in_test, depth = True, 0
+        if in_test:
+            depth += line.count("{") - line.count("}"); test += 1
+            if depth <= 0 and ("{" in line or s == "}"): in_test = False
+            continue
+        if test_file: test += 1
+        else: prod += 1
+    return prod, test
+tp = tt = 0
+for arg in sys.argv[1:]:
+    p = t = 0
+    for fp in sorted(files(arg)):
+        a, b = count(fp); p += a; t += b
+    tp += p; tt += t
+    print(f"{arg:44} production {p:6}  test {t:6}")
+print(f"{'total':44} production {tp:6}  test {tt:6}")

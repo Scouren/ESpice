@@ -1,0 +1,197 @@
+# GOLDENS (section G, part 2) 2026-11-16T03:39Z
+
+- Worktree `../ESPice-fe-goldens`, branch `dev/fe-goldens`, HEAD `ee4964054d6542e488562a474b88c56ac0956b5a`; corpus `tests/conformance` at `ca18ac9d1e44132f7b25a911ba0947356a3d74a6`, 1097 decks.
+- Build: `zig build nldump prepdump -Doptimize=Debug -Dgpu=false -Dcuda-arch=none -Dhip-arch=none`, 320 s. Hashes compare only between builds with these flags.
+
+| File under `handoff/step0` | Rows | sha256 | Made by | Seconds |
+|---|---:|---|---|---:|
+| `golden-bound.tsv` | 1097 | `a4289db1095b08693c64bde78f330199f26f402b9af7cf0d2e9bfb327485ee08` | L4, `zig build goldens` | 525 |
+| `golden-plan.tsv` | 1097 | `c440d28aaddc0e9f9287d1ed5e0f748222dd30fbdd0efac9404d8fe871ff2eac` | L4 | |
+| `golden-report.tsv` | 1097 | `7b45240b53a509eddd2f1d690ed9f5858402659abc5951a0fa5bfd747ab68626` | L4 | |
+| `golden-rows.tsv` | 1097 | `3079b055ce60318f69679478042818a5b34b9521423eeb9e837ebc35f11d2f23` | L4 | |
+| `det/*.j1.tsv`, `det/*.j8.tsv` | 1097, 1097 | | L5, `tools/golden.sh run --jobs 1` and `--jobs 8` | 863, 117 |
+| `golden-netlist.tsv` (legacy reader only: valid while `tools/nldump.zig` has a `Netlist` to dump) | 1097 | `c6c545dcc4a09427615d802a4358f409d29e64dc5916622a47d20ab5c4dbed1f` | L6 | 7 |
+| `golden-netlist-mutants.tsv` (the same limit; reread from `handoff/step0/mutants/netlist`) | 3291 | `134602da06bb02c6eb4d9ab9da17ebfd405464273b652916cf9e2375f45e21f1` | L6 | 12 |
+
+## Determinism
+
+| Dump | 1 job against 8 jobs | `zig build goldens` against 1 job |
+|---|---|---|
+| bound | IDENTICAL | IDENTICAL |
+| plan | IDENTICAL | IDENTICAL |
+| report | IDENTICAL | IDENTICAL |
+| rows | IDENTICAL | IDENTICAL |
+
+## Legacy and language twins of docs/examples (semantic hash, L3)
+
+- bound: IDENTICAL
+- plan: IDENTICAL
+- report: IDENTICAL
+- rows: IDENTICAL
+
+## Decks exempt from the dump comparison (markers of the legacy text)
+
+19 decks:
+- `tests/conformance/tests/netlist/ac/behavioural_capacitor_gf180_mim.sp`: rcl
+- `tests/conformance/tests/netlist/dc/behavioural_resistor.sp`: rcl
+- `tests/conformance/tests/netlist/dc/behavioural_resistor_gf180.sp`: rcl
+- `tests/conformance/tests/netlist/dc/bsource_split.sp`: rcl
+- `tests/conformance/tests/netlist/hspice/behavioural_capacitor_ctype0.sp`: rcl
+- `tests/conformance/tests/netlist/hspice/behavioural_capacitor_ctype1.sp`: rcl
+- `tests/conformance/tests/netlist/hspice/behavioural_inductor_ltype.sp`: rcl
+- `tests/conformance/tests/netlist/hspice/behavioural_resistor.sp`: rcl
+- `tests/conformance/tests/netlist/hspice/behavioural_sources.sp`: poly
+- `tests/conformance/tests/netlist/hspice/pattern_source.sp`: pat
+- `tests/conformance/tests/netlist/hspice/pattern_source_ngspice.sp`: pat
+- `tests/conformance/tests/netlist/hspice/vec_stim.sp`: vec
+- `tests/conformance/tests/netlist/hspice/vec_stim_ngspice.sp`: vec
+- `tests/conformance/tests/netlist/noise/behavioural_resistor_noiseless.sp`: rcl
+- `tests/conformance/tests/netlist/noise/behavioural_resistor_noisy.sp`: rcl
+- `tests/conformance/tests/netlist/phasenoise/varactor_flicker.sp`: rcl
+- `tests/conformance/tests/netlist/regression/asrc_tc_2.sp`: rcl
+- `tests/conformance/tests/netlist/tran/behavioural_capacitor.sp`: rcl
+- `tests/conformance/tests/netlist/tran/behavioural_inductor.sp`: rcl
+
+## Decks whose front end fails (status column of golden-plan.tsv)
+
+86 of 1097 decks are not `ok`: 86 return an error, 0 crash or time out.
+- `ok`: 1011
+- `error.UnsupportedCard`: 39
+- `error.InvalidAnalysisArguments`: 13
+- `error.UnsupportedCoupledLineDimension`: 5
+- `error.UnmodelledParameter`: 4
+- `error.AnalysisSourceNotFound`: 4
+- `error.UnregisteredSystf`: 3
+- `error.UnknownParameter`: 3
+- `error.ParseError`: 3
+- `error.VoltageSourceLoop`: 2
+- `error.FloatingNode`: 2
+- `error.WrongNodeCount`: 1
+- `error.UnsupportedDevice`: 1
+- `error.UnresolvedParameter`: 1
+- `error.OsdiUnsupported`: 1
+- `error.NonuniqueOperatingPoint`: 1
+- `error.InvalidParameterValue`: 1
+- `error.FileNotFound`: 1
+- `error.AnalysisNodeNotFound`: 1
+
+- `tests/conformance/tests/netlist/aliases/acphasenoise.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/envlp.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/hbosc.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/jitter.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/montecarlo.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/power.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/sn.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/snac.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/snnoise.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/snosc.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/snxf.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/stimuli.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/tran_noise.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/aliases/value_scale.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/dc/device_b3soipd_output.sp`: `error.UnmodelledParameter`
+- `tests/conformance/tests/netlist/dc/device_b4soi_output.sp`: `error.UnmodelledParameter`
+- `tests/conformance/tests/netlist/hdl/veriloga_pre_osdi_va.sp`: `error.OsdiUnsupported`
+- `tests/conformance/tests/netlist/hdl/veriloga_unknown_param.sp`: `error.UnknownParameter`
+- `tests/conformance/tests/netlist/hdl/veriloga_vpi_app.sp`: `error.UnregisteredSystf`
+- `tests/conformance/tests/netlist/hdl/veriloga_vpi_callbacks.sp`: `error.UnregisteredSystf`
+- `tests/conformance/tests/netlist/hdl/veriloga_wrong_node_count.sp`: `error.WrongNodeCount`
+- `tests/conformance/tests/netlist/hspice/dc_start_stop.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/hspice/dcvolt_uic.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/hblin_mixer.sp`: `error.ParseError`
+- `tests/conformance/tests/netlist/hspice/hblin_noise.sp`: `error.ParseError`
+- `tests/conformance/tests/netlist/hspice/hspice_expressions.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/lin_line.sp`: `error.UnsupportedCoupledLineDimension`
+- `tests/conformance/tests/netlist/hspice/lin_mixed_mode.sp`: `error.UnsupportedCoupledLineDimension`
+- `tests/conformance/tests/netlist/hspice/lin_pad.sp`: `error.UnsupportedCoupledLineDimension`
+- `tests/conformance/tests/netlist/hspice/lin_rc_noise.sp`: `error.UnsupportedCoupledLineDimension`
+- `tests/conformance/tests/netlist/hspice/meas_forms.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/meas_ptdnoise.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/noise_ac_sweep.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/hspice/port_series_z0.sp`: `error.UnsupportedCoupledLineDimension`
+- `tests/conformance/tests/netlist/hspice/power.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/ptdnoise_diode.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/ptdnoise_time_sweep.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/pz_source.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/hspice/sample_rc.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/hspice/search_lib.sp`: `error.FileNotFound`
+- `tests/conformance/tests/netlist/hspice/sn_rc.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/snac_rc.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/snnoise_rc.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/snxf_rc.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/hspice/value_modifier.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/ac_negative_frequency.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/ac_zero_density.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/cccs_word_on_e_refused.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/contradictory_voltage_loop.sp`: `error.VoltageSourceLoop`
+- `tests/conformance/tests/netlist/invalid/contradictory_voltage_sources.sp`: `error.VoltageSourceLoop`
+- `tests/conformance/tests/netlist/invalid/dc_missing_source.sp`: `error.AnalysisSourceNotFound`
+- `tests/conformance/tests/netlist/invalid/disto_f2_without_source.sp`: `error.AnalysisSourceNotFound`
+- `tests/conformance/tests/netlist/invalid/floating_sense_node_hb.sp`: `error.FloatingNode`
+- `tests/conformance/tests/netlist/invalid/floating_sense_node_op.sp`: `error.FloatingNode`
+- `tests/conformance/tests/netlist/invalid/hb_negative_frequency.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/limit_three_args.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/ltra_card_len.sp`: `error.UnknownParameter`
+- `tests/conformance/tests/netlist/invalid/model_kind_mismatch_refused.sp`: `error.UnsupportedDevice`
+- `tests/conformance/tests/netlist/invalid/netlist_swept_param_on_analysis.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/netlist_swept_param_on_analysis_order.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/noise_missing_output.sp`: `error.AnalysisNodeNotFound`
+- `tests/conformance/tests/netlist/invalid/noise_missing_source.sp`: `error.AnalysisSourceNotFound`
+- `tests/conformance/tests/netlist/invalid/noise_zero_frequency.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/optimize_bisection_ngspice.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/positional_operator_field.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/probe_current_refused.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/source_lfsr_refused_ngspice.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/source_pwl_file_refused.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/invalid/source_pwl_repeat_unmatched.sp`: `error.InvalidParameterValue`
+- `tests/conformance/tests/netlist/invalid/temp_below_absolute_zero.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/temp_zero_step.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/tf_missing_source.sp`: `error.AnalysisSourceNotFound`
+- `tests/conformance/tests/netlist/invalid/topology_parallel_voltage_sources.sp`: `error.NonuniqueOperatingPoint`
+- `tests/conformance/tests/netlist/invalid/tran_negative_maxstep.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/tran_negative_stop.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/tran_zero_step.sp`: `error.InvalidAnalysisArguments`
+- `tests/conformance/tests/netlist/invalid/unknown_instance_parameter.sp`: `error.UnknownParameter`
+- `tests/conformance/tests/netlist/invalid/unresolved_parameter.sp`: `error.UnresolvedParameter`
+- `tests/conformance/tests/netlist/invalid/veriloga_systf_value_refused.sp`: `error.UnregisteredSystf`
+- `tests/conformance/tests/netlist/op/device_b3soipd.sp`: `error.UnmodelledParameter`
+- `tests/conformance/tests/netlist/op/device_b4soi.sp`: `error.UnmodelledParameter`
+- `tests/conformance/tests/netlist/phasenoise/acphasenoise_rc.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/tran/ltra_tran_uic_initial_conditions.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/tran/source_t0_trnoise.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/tran/source_t0_trrandom.sp`: `error.UnsupportedCard`
+- `tests/conformance/tests/netlist/tran/spectre_skipdc_euler.sp`: `error.ParseError`
+
+Netlist dumps that name the checkout (each hashes differently from another checkout): 0
+
+# PROFILE (section G, part 2)
+
+## Baseline timings (L7)
+
+Binary `handoff/step0/fast/bin/espice` (espice 0.20.0 (VerA 0.23.0 0bc0092b345e7b87977e7240660ce6767ea78367; backends: cpu)), `zig build exe -Doptimize=ReleaseFast -Dgpu=false -Dcuda-arch=none -Dhip-arch=none` in 1364 s. `espice --plan --timing-in-depth DECK`, 21 runs after 3 warm-ups, `taskset -c 0-15`; load when the runs started: 14.04, 15.45, 19.89. `prepare` is the lap `frontend (source, parsing, HDL)`, `build` the lap `Problem creation (expansion, binding, topology)`: median (fastest-slowest). The two language rows are today's two-pass path: the baseline the one-pass reader must beat. Failed decks: none.
+
+| Deck | File bytes | Cards | prepare ms | build ms | wall s | user s | sys s | peak RSS KB | prepare ns/card | build ns/card | both ns/card | bytes/card |
+|---|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| divider | 99 | 6 | 0.230629 (0.202711-0.299671) | 0.155957 (0.142670-0.169020) | 0.00 | 0.00 | 0.00 | 11812 | 38438 | 25993 | 64431 | 2015915 |
+| ladder_100k_legacy | 4244694 | 200003 | 77.161149 (61.835180-128.751916) | 66.541988 (53.033125-108.585874) | 0.14 | 0.09 | 0.04 | 94692 | 386 | 333 | 719 | 424 |
+| ladder_100k_language | 6644759 | 200003 | 309.042551 (296.385318-462.053574) | 62.240674 (58.235896-80.488078) | 0.38 | 0.27 | 0.11 | 266852 | 1545 | 311 | 1856 | 1306 |
+| pdk_synth_language | 9536 | 60370 | 293.122050 (263.110574-413.333517) | 13.894994 (12.019206-23.727662) | 0.31 | 0.24 | 0.07 | 96572 | 4855 | 230 | 5086 | 1438 |
+
+## Where the samples are (L8)
+
+Binary `handoff/step0/prof/bin/espice` (the same flags and `-Ddebug-info=true`, not measured s); user-space cycles only; load: not measured; failed decks: not measured. Per deck: samples by stage, the 25 hottest functions, the call-graph samples by nearest project frame, the five hottest call paths. The other decks' tables are in `handoff/step0/prof-data/<deck>.stages.txt`.
+
+### ladder_100k_legacy
+
+not measured
+
+### ladder_100k_language
+
+not measured
+
+### pdk_synth_language
+
+not measured
+
+L9 OK
+exit=0
