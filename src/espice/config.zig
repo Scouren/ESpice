@@ -131,6 +131,8 @@ pub fn execution(options: Options, prepared: *const frontend.Prepared, shared: S
     config.knobs = knobsFromEnv();
     // A test whose oracle is the plain scalar run turns the bypass off.
     config.knobs.bypass = options.backend.knobs.bypass;
+    // A test sweeping the soft breakpoint cut sets it without the environment.
+    if (options.backend.knobs.tran_soft_bp) |f| config.knobs.tran_soft_bp = f;
     config.gpu_driver = shared.gpu_driver;
     config.threads = shared.threads;
     config.ws_pool = shared.ws_pool;
@@ -343,6 +345,7 @@ fn knobsFromEnv() analysis.Knobs {
     k.no_qtape = isSet("ZP_NO_QTAPE");
     k.tran_stats = isSet("ZP_TRAN_STATS");
     k.tran_lte_trace = isSet("ZP_TRAN_LTE_TRACE");
+    if (env("ZP_TRAN_SOFT_BP")) |v| k.tran_soft_bp = softCut(v);
     k.no_tangents = isSet("ZP_NO_TANGENTS");
     if (env("ESPICE_GPU_LU")) |v| k.gpu_lu = std.mem.eql(u8, v, "1");
     k.gpu_lu_check = isSet("ESPICE_GPU_LU_CHECK");
@@ -369,6 +372,12 @@ fn knobsFromEnv() analysis.Knobs {
 fn env(name: [*:0]const u8) ?[]const u8 {
     if (comptime builtin.cpu.arch.isWasm()) return null;
     return std.mem.span(std.c.getenv(name) orelse return null);
+}
+
+/// `ZP_TRAN_SOFT_BP`'s cut, or null when it is not a number in (0, 1].
+fn softCut(v: []const u8) ?f64 {
+    const f = std.fmt.parseFloat(f64, v) catch return null;
+    return if (f > 0 and f <= 1) f else null;
 }
 
 fn isSet(name: [*:0]const u8) bool {

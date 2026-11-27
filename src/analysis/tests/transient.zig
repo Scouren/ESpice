@@ -1654,7 +1654,119 @@ const LaneKernelTests = struct {
     }
 };
 
+/// The step machine's breakpoint classes and integrators. Oracles: the same
+/// deck with the soft cut forced to the hard one (bitwise), and the same
+/// circuit with its PULSE source flagged digital (the positive control that
+/// shows the test sees a soft landing at all).
+const StepMachineTests = struct {
+    const std = @import("std");
+    const testing = std.testing;
+    const root = @import("../types.zig");
+    const Sim = @import("../tran/Sim.zig");
+    const Waveform = @import("../tran/types.zig").Waveform;
+
+    /// PULSE(0 1 1n 0.1n 0.1n 2n 5n) behind 1 kOhm into 1 pF: 40 source
+    /// corners in 50 ns. Node 1 is the source, 2 its branch, 3 the cap.
+    fn pulseRc(gpa: std.mem.Allocator) !root.Circuit {
+        const models = @import("models");
+        const evaluator = @import("device_eval");
+        const VStore = evaluator.ProtoStore(models.vsource);
+        const vstore = try gpa.create(VStore);
+        vstore.* = .{};
+        try vstore.append(&.{ .waveform = 1, .pulse_v1 = 0, .pulse_v2 = 1, .pulse_td = 1e-9, .pulse_tr = 1e-10, .pulse_tf = 1e-10, .pulse_pw = 2e-9, .pulse_per = 5e-9 }, &.{}, .{ 1, 0, 2 });
+        const RStore = evaluator.ProtoStore(models.resistor);
+        const rstore = try gpa.create(RStore);
+        rstore.* = .{};
+        try rstore.append(&.{ .r = 1e3 }, &.{}, .{ 1, 3 });
+        const CStore = evaluator.ProtoStore(models.capacitor);
+        const cstore = try gpa.create(CStore);
+        cstore.* = .{};
+        try cstore.append(&.{ .c = 1e-12 }, &.{}, .{ 3, 0 });
+        const protos = [_]evaluator.Proto{
+            .{ .ctx = vstore, .type_name = @typeName(models.vsource), .pattern = VStore.addPattern, .finalize = VStore.finalize, .destroy = VStore.destroy, .apply_perm = VStore.applyPerm },
+            .{ .ctx = rstore, .type_name = @typeName(models.resistor), .pattern = RStore.addPattern, .finalize = RStore.finalize, .destroy = RStore.destroy, .apply_perm = RStore.applyPerm },
+            .{ .ctx = cstore, .type_name = @typeName(models.capacitor), .pattern = CStore.addPattern, .finalize = CStore.finalize, .destroy = CStore.destroy, .apply_perm = CStore.applyPerm },
+        };
+        const intern_bytes = try gpa.dupe(u8, "0000");
+        const intern_offs = try gpa.dupe(u32, &.{ 0, 1, 2, 3, 4 });
+        return root.freeze(gpa, 4, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null);
+    }
+
+    const Landings = struct { bp: u64, soft: u64 };
+
+    /// One trapezoidal run of `pulseRc` to 50 ns under the soft cut `cut`
+    /// (null: the shipped one), its PULSE batch flagged digital when
+    /// `digital`; v(3) at every accepted point lands in `wf`.
+    fn runPulse(gpa: std.mem.Allocator, wf: *Waveform, cut: ?f64, digital: bool) !Landings {
+        var ckt = try pulseRc(gpa);
+        defer ckt.deinit();
+        ckt.knobs.tran_soft_bp = cut;
+        var flagged: u32 = 0;
+        for (ckt.batches) |*b| if (b.hooks.next_breakpoint != null) {
+            b.digital = digital;
+            flagged += 1;
+        };
+        try testing.expectEqual(@as(u32, 1), flagged); // only the PULSE sets breakpoints
+        const x = try gpa.alloc(f64, ckt.n);
+        defer gpa.free(x);
+        @memset(x, 0);
+        var s: Sim = undefined;
+        try s.init(&ckt, x, &.{3}, wf, .{ .t_stop = 50e-9, .dt_init = 1e-10, .method = .trapezoidal }, gpa, null, null);
+        defer s.deinit();
+        try testing.expect(try s.drive());
+        return .{ .bp = s.st.bp_landings, .soft = s.st.soft_landings };
+    }
+
+    test "stepmachine: an analog-only deck never lands soft and runs bitwise as with the soft path off" {
+        const gpa = testing.allocator;
+        var base = try Waveform.init(gpa, 1, 512);
+        defer base.deinit();
+        const l0 = try runPulse(gpa, &base, Sim.hard_bp_cut, false);
+        try testing.expect(l0.bp >= 40);
+        try testing.expectEqual(@as(u64, 0), l0.soft);
+        for ([_]?f64{ null, 1.0, 0.25 }) |cut| {
+            var wf = try Waveform.init(gpa, 1, 512);
+            defer wf.deinit();
+            const l = try runPulse(gpa, &wf, cut, false);
+            try testing.expectEqual(l0, l);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base.data()), std.mem.sliceAsBytes(wf.data()));
+        }
+        // Positive control: the same source flagged digital lands soft at
+        // every corner, and the full cut takes fewer accepted points.
+        var soft = try Waveform.init(gpa, 1, 512);
+        defer soft.deinit();
+        const ls = try runPulse(gpa, &soft, 1.0, true);
+        try testing.expectEqual(ls.bp, ls.soft);
+        try testing.expect(ls.soft >= 40);
+        try testing.expect(soft.len < base.len);
+    }
+
+    test "stepmachine: nextBp is soft only when no hard contributor is within min_break" {
+        const gpa = testing.allocator;
+        var ckt = try pulseRc(gpa);
+        defer ckt.deinit();
+        for (ckt.batches) |*b| b.digital = b.hooks.next_breakpoint != null;
+        const mb = 1e-15;
+        // The first PULSE corner (td = 1 ns): digital alone is soft.
+        const d = Sim.nextBp(&ckt, &.{}, null, 0.5e-9, mb).?;
+        try testing.expectApproxEqAbs(@as(f64, 1e-9), d.t, 1e-18);
+        try testing.expect(d.soft);
+        // An echo or the uic breakpoint at it, or within min_break, is hard.
+        try testing.expect(!Sim.nextBp(&ckt, &.{d.t}, null, 0.5e-9, mb).?.soft);
+        try testing.expect(!Sim.nextBp(&ckt, &.{}, d.t + 0.5 * mb, 0.5e-9, mb).?.soft);
+        // A hard one past min_break leaves it soft; an earlier one wins hard.
+        try testing.expect(Sim.nextBp(&ckt, &.{d.t + 2 * mb}, null, 0.5e-9, mb).?.soft);
+        const e = Sim.nextBp(&ckt, &.{0.7e-9}, null, 0.5e-9, mb).?;
+        try testing.expectEqual(@as(f64, 0.7e-9), e.t);
+        try testing.expect(!e.soft);
+        // Unflagged, the same source is hard.
+        for (ckt.batches) |*b| b.digital = false;
+        try testing.expect(!Sim.nextBp(&ckt, &.{}, null, 0.5e-9, mb).?.soft);
+    }
+};
+
 test {
+    _ = StepMachineTests;
     _ = LaneKernelTests;
     _ = GearOrderTests;
     _ = EnvelopeTests;
