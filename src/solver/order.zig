@@ -1,32 +1,68 @@
 //! Fill-reducing column ordering for the sparse LU: a CSC pattern in, the
 //! column order q out. Block triangular form by Tarjan SCC, then AMD
 //! (`amd.zig`) inside each block, or the natural order where that fills less
-//! (#46). All scratch comes from one caller-owned u32 slab (`order_ws.zig`),
+//! (#46). On request, nested dissection (`nd.zig`) is a third candidate in
+//! large blocks, kept only where it predicts fewer flops and no more fill.
+//! All scratch comes from one caller-owned u32 slab (`order_ws.zig`),
 //! with no allocator, so the same code also runs at comptime.
 //! Cites: Tarjan, "Depth-first search and linear graph algorithms", SIAM J.
 //! Comput. 1(2), 1972; Liu, "The role of elimination trees in sparse
 //! factorization", SIAM J. Matrix Anal. Appl. 11(1), 1990 (`cholCount`);
-//! dev/solvers/btf-permutation.md.
+//! dev/solvers/btf-permutation.md. The flop count is derived: step k of an
+//! LU with diagonal pivots on a symmetric pattern divides r_k entries and
+//! updates r_k x r_k (one multiply, one subtract each).
 //!
 //! Contents:
 //! - `pub const Error = order_ws.Error`
 //! - `pub const Ws = order_ws.Ws`
+//! - `pub const Options = struct`
+//! - `pub const Prediction = struct`
 //! - `pub const test_access = ...` (test builds only)
 //! - `pub fn wsSize(n: usize, nnz: usize) usize`
 //! - `pub fn order(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws) Error!void`
+//! - `pub fn orderWith(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws, opts: Options) Error!void`
 //! - `pub fn blocks(n: u32, col_ptr: []const u32, row_idx: []const u32, emit: []u32, block_ptr: []u32, ws: *Ws) Error!u32`
 //! - `pub fn diagFill(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []const u32, ws: *Ws) Error!u64`
+//! - `pub fn predict(col_ptr: []const u32, row_idx: []const u32, q: []const u32, ws: *Ws) Error!Prediction`
 
 const std = @import("std");
 const assert = std.debug.assert;
 const order_ws = @import("order_ws.zig");
 const amd = @import("amd.zig").amd;
+const nd_mod = @import("nd.zig");
 
 /// Every way an ordering fails; `ws` is restored after it.
 pub const Error = order_ws.Error;
 
 /// The slab allocator every ordering pass takes.
 pub const Ws = order_ws.Ws;
+
+/// Which candidates `orderWith` weighs inside each block.
+pub const Options = struct {
+    /// Nested dissection as a third candidate in blocks of at least
+    /// `nd_min_block` columns: `.select` keeps it where `ndWins`,
+    /// `.force` always (for tests and A/B runs), `.off` never.
+    nd: enum { off, select, force } = .off,
+    /// Smallest block that tries dissection: below it AMD's own trees are
+    /// short and the extra ordering pass is not worth its cost.
+    nd_min_block: u32 = 512,
+    /// Parts at or below this many vertices are ordered by AMD.
+    nd_leaf: u32 = nd_mod.default_leaf,
+};
+
+/// What an elimination order costs, from the pattern alone (`predict`).
+pub const Prediction = struct {
+    /// Entries of the Cholesky factor L of A + A^T, diagonal included.
+    l_entries: u64 = 0,
+    /// Flops of an LU with diagonal pivots: the sum over steps of
+    /// r + 2 r^2, r the off-diagonal entries of L's column.
+    flops: u64 = 0,
+    /// Columns on the longest leaf-to-root path of the elimination tree.
+    height: u32 = 0,
+    /// Flops on the costliest leaf-to-root path: the factor's critical
+    /// path, since every column waits only for its tree descendants.
+    span: u64 = 0,
+};
 
 /// Private functions for tests.zig; void outside test builds.
 pub const test_access = if (@import("builtin").is_test) .{
@@ -36,10 +72,15 @@ pub const test_access = if (@import("builtin").is_test) .{
 
 const NONE: u32 = std.math.maxInt(u32);
 
-/// Slab length for `order` on an n x n pattern with nnz entries.
+// Dissection must save at least 1/nd_margin of the flops: a near tie
+// keeps the order the corpus already runs on.
+const nd_margin = 8;
+
+/// Slab length for `order` or `orderWith` on an n x n pattern with nnz
+/// entries: `nd.wsSize` plus the 8n + nnz words held while it runs.
 /// A pathological fill can still exceed it (`error.OutOfWorkspace`).
 pub fn wsSize(n: usize, nnz: usize) usize {
-    return 48 * n + 8 * nnz + 64;
+    return 8 * n + nnz + 32 + nd_mod.wsSize(n, nnz);
 }
 
 /// Writes q[k] = the column factored at step k: strongly connected blocks of
@@ -50,6 +91,14 @@ pub fn wsSize(n: usize, nnz: usize) usize {
 /// matching step is needed. Restores `ws` on return.
 /// Asserts that `q` has n entries and `col_ptr` n + 1.
 pub fn order(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws) Error!void {
+    return orderWith(n, col_ptr, row_idx, q, ws, .{});
+}
+
+/// `order`, with nested dissection weighed as `opts` asks. With
+/// `.select`, a block's order is never predicted to fill more or take
+/// more flops than `order`'s. Restores `ws` on return.
+/// Asserts as `order` does.
+pub fn orderWith(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws, opts: Options) Error!void {
     if (n == 0) return;
     assert(q.len == n);
     assert(col_ptr.len == @as(usize, n) + 1);
@@ -115,7 +164,12 @@ pub fn order(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *
         // fills densely (chain_bsim4_100k: tens of seconds) costs no more
         // than AMD's own count.
         const amd_count = try cholCount(sub_cp, sub_ri, sub_q, ws, std.math.maxInt(u64));
-        const ord = if (try cholCount(sub_cp, sub_ri, nat, ws, amd_count) < amd_count) nat else sub_q;
+        var ord = if (try cholCount(sub_cp, sub_ri, nat, ws, amd_count) < amd_count) nat else sub_q;
+        if (opts.nd != .off and bs >= opts.nd_min_block) {
+            const nd_q = try ws.alloc(bs);
+            try nd_mod.nd(@intCast(bs), sub_cp, sub_ri, nd_q, ws, opts.nd_leaf);
+            if (opts.nd == .force or try ndWins(sub_cp, sub_ri, ord, nd_q, ws)) ord = nd_q;
+        }
         for (ord, 0..) |lq, i| q[lo + i] = verts[lq];
     }
 }
@@ -217,7 +271,59 @@ pub fn diagFill(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []const u
     return 2 * (try cholCount(col_ptr, row_idx, q, ws, std.math.maxInt(u64)) - n);
 }
 
+/// Fill, flops, tree height and critical path of eliminating the
+/// pattern's A + A^T in order `q` (q[k] = column at step k). O(|L|).
+/// Restores `ws` on return; `wsSize(n, nnz)` words suffice.
+pub fn predict(col_ptr: []const u32, row_idx: []const u32, q: []const u32, ws: *Ws) Error!Prediction {
+    const n = q.len;
+    assert(col_ptr.len == n + 1);
+    if (n == 0) return .{};
+    const base = ws.mark();
+    defer ws.release(base);
+    const tree = try ws.alloc(2 * n); // column counts, then parents
+    const cc = tree[0..n];
+    const parent = tree[n..];
+    // Per step, the costliest path below it, as two halves of a u64.
+    const span_lo = try ws.allocSet(n, 0);
+    const span_hi = try ws.allocSet(n, 0);
+    const hgt = try ws.allocSet(n, 0);
+    var p: Prediction = .{ .l_entries = try cholWalk(col_ptr, row_idx, q, ws, std.math.maxInt(u64), tree) };
+    var sum: u64 = 0;
+    // Parents come later, so one ascending pass sees every child first.
+    for (0..n) |k| {
+        sum += cc[k];
+        const r: u64 = cc[k] - 1;
+        const f = r + 2 * r * r;
+        p.flops += f;
+        const s = (@as(u64, span_hi[k]) << 32 | span_lo[k]) + f;
+        const h = hgt[k] + 1;
+        p.span = @max(p.span, s);
+        p.height = @max(p.height, h);
+        const up = parent[k];
+        if (up == NONE) continue;
+        assert(up > k);
+        if (s > (@as(u64, span_hi[up]) << 32 | span_lo[up])) {
+            span_lo[up] = @truncate(s);
+            span_hi[up] = @intCast(s >> 32);
+        }
+        hgt[up] = @max(hgt[up], h);
+    }
+    assert(sum == p.l_entries);
+    return p;
+}
+
 // ---- private ----
+
+// Dissection's order replaces `cur` only when it predicts no more fill
+// and at least 1/`nd_margin` fewer flops. Restores `ws` on return.
+fn ndWins(col_ptr: []const u32, row_idx: []const u32, cur: []const u32, cand: []const u32, ws: *Ws) Error!bool {
+    const c = try predict(col_ptr, row_idx, cur, ws);
+    // Capped: a chain's dissection count stops at the current fill.
+    if (try cholCount(col_ptr, row_idx, cand, ws, c.l_entries + 1) > c.l_entries) return false;
+    const d = try predict(col_ptr, row_idx, cand, ws);
+    assert(d.l_entries <= c.l_entries);
+    return d.flops * nd_margin <= c.flops * (nd_margin - 1);
+}
 
 // Entries of the Cholesky factor L, diagonal included, of the symmetrized
 // pattern A + A^T eliminated in the order `perm` (perm[k] = column at step
@@ -225,6 +331,13 @@ pub fn diagFill(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []const u
 // subtree walked once, so O(|L|). Stops once the count reaches `cap`
 // and returns a value of at least `cap`. Restores `ws` on return.
 fn cholCount(col_ptr: []const u32, row_idx: []const u32, perm: []const u32, ws: *Ws, cap: u64) Error!u64 {
+    return cholWalk(col_ptr, row_idx, perm, ws, cap, null);
+}
+
+// `cholCount`; with `tree` (2n words, outside the restored region), also
+// L's column counts in tree[0..n] and the elimination tree's parents
+// (NONE at a root) in tree[n..], both by step.
+fn cholWalk(col_ptr: []const u32, row_idx: []const u32, perm: []const u32, ws: *Ws, cap: u64, tree: ?[]u32) Error!u64 {
     const n = perm.len;
     const nnz = col_ptr[n];
     const base = ws.mark();
@@ -271,6 +384,7 @@ fn cholCount(col_ptr: []const u32, row_idx: []const u32, perm: []const u32, ws: 
     for (0..n) |k| {
         flag[k] = @intCast(k);
         count += 1;
+        if (tree) |t| t[k] = 1;
         for (lst[ptr[k]..ptr[k + 1]]) |first| {
             var i = first;
             // k is an ancestor of every i < k with A(i, k) != 0, so the
@@ -278,13 +392,17 @@ fn cholCount(col_ptr: []const u32, row_idx: []const u32, perm: []const u32, ws: 
             while (flag[i] != k) : (i = parent[i]) {
                 flag[i] = @intCast(k);
                 count += 1;
+                if (tree) |t| t[i] += 1; // L(k, i) != 0
             }
         }
         if (count >= cap) return count;
     }
     assert(count >= n);
+    if (tree) |t| @memcpy(t[n..][0..n], parent);
     return count;
 }
+
+// ---- tests ----
 
 test "order and amd return permutations and restore the workspace on random patterns" {
     var prng = std.Random.DefaultPrng.init(0x0de7);
@@ -392,4 +510,8 @@ test "order and amd on every slab too short fail with OutOfWorkspace, restore th
         }
         try std.testing.expect(passed);
     }
+}
+
+test {
+    _ = @import("nd.zig"); // its tests: the nested-dissection candidate (`nd-order:`)
 }

@@ -127,6 +127,7 @@ pub fn amd(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws
         }
     }
     @memcpy(va_len, deg);
+    ws.ops += 4 * @as(u64, nnz);
     for (0..n) |i| {
         era += 1;
         var wp: u32 = 0;
@@ -206,6 +207,7 @@ pub fn amd(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws
         mark_arr[p] = era;
         var nlp: u32 = 0;
 
+        ws.ops += va_len[p] + ea_len[p];
         for (va[va_pe[p]..][0..va_len[p]]) |v| {
             if (nv[v] != 0 and mark_arr[v] != era) {
                 mark_arr[v] = era;
@@ -215,6 +217,7 @@ pub fn amd(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws
         }
         for (ea[ea_pe[p]..][0..ea_len[p]]) |e| {
             if (elem_alive[e] == 0) continue;
+            ws.ops += va_len[e];
             for (va[va_pe[e]..][0..va_len[e]]) |v| {
                 if (nv[v] != 0 and mark_arr[v] != era) {
                     mark_arr[v] = era;
@@ -250,6 +253,7 @@ pub fn amd(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws
         erw += 1;
         var ntouched: u32 = 0;
         for (lp_buf[0..nlp]) |i| {
+            ws.ops += ea_len[i];
             for (ea[ea_pe[i]..][0..ea_len[i]]) |e| {
                 if (elem_alive[e] == 0) continue;
                 if (wmark_arr[e] != erw) {
@@ -270,6 +274,7 @@ pub fn amd(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws
             // E_i = live(E_i) + p, esum = sum of w[e].
             var esum: u32 = 0;
             var ewp: u32 = 0;
+            ws.ops += ea_len[i] + va_len[i];
             for (ea[ea_pe[i]..][0..ea_len[i]]) |e| {
                 if (elem_alive[e] != 0 and e != p) {
                     ea[ea_pe[i] + ewp] = e;
@@ -317,6 +322,7 @@ pub fn amd(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws
         for (lp_buf[0..nlp]) |i| {
             if (nv[i] == 0) continue;
             var h: u32 = 0;
+            ws.ops += va_len[i] + ea_len[i];
             for (va[va_pe[i]..][0..va_len[i]]) |v| h +%= v;
             for (ea[ea_pe[i]..][0..ea_len[i]]) |v| h +%= v;
             hkey[i] = h;
