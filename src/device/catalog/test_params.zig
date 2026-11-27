@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const core = @import("core");
 const fakes = @import("fakes.zig");
 const params = @import("params.zig");
 const descriptor = @import("descriptor.zig");
@@ -208,4 +209,13 @@ test "the catalog selects a model by family or primitive name, and by nothing el
     try testing.expectEqual(@as(?Cat.Device, null), Cat.byPrimitive("gummel_poon"));
     try testing.expectEqual(@as(?Cat.Device, null), Cat.byPrimitive(""));
     try testing.expectEqual(@as(?Cat.Device, null), Cat.byPrimitive("odd"));
+}
+
+test "a Design write is a binder write: the ordinal is the contract's type" {
+    // Oracle: spec A2 (`core.design.ParamId`) and spec D 2.2 item 1, which
+    // name one type, so `Design.param` rows reach `binder.Card` uncopied.
+    try testing.expect(ParamId == core.design.ParamId);
+    const rows = [_]core.design.ParamId{ @fromBackingInt(0), .none };
+    const card: @import("binder.zig").Card = .{ .param = &rows, .value = &.{ 1, 2 }, .pins = 2 };
+    try testing.expectEqual(@as(usize, 2), card.param.len);
 }

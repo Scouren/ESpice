@@ -9,7 +9,7 @@
 //! `$param_given` bit.
 //!
 //! Contents:
-//! - `pub const ParamId = enum(u16)`
+//! - `pub const ParamId` (`core.design.ParamId`)
 //! - `pub const Kind = enum(u8)`, `pub const Owner = enum(u8)`
 //! - `pub const no_given: u16`
 //! - `pub const Flags = packed struct(u8)`
@@ -27,17 +27,15 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const core = @import("core");
 const finite = @import("finite.zig");
 
-/// A parameter's ordinal in its device type's `Table.params`. u16: the
-/// largest generated struct (BSIMSOI's Model) has about 1,600 scalar fields,
-/// and a host setting takes an ordinal past the last field
-/// (`Descriptor.resolve`), so 65,534 ordinals are enough.
-pub const ParamId = enum(u16) {
-    /// No parameter.
-    none = std.math.maxInt(u16),
-    _,
-};
+/// A parameter's ordinal in its device type's `Table.params`, or past the
+/// last field for a host setting (`Descriptor.resolve`): the contract's own
+/// type (spec A2), so a `Design.param` row is a binder write with no copy.
+/// u16, `none` at 65535: BSIMSOI's Model, the largest, has about 1,600
+/// scalar fields.
+pub const ParamId = core.design.ParamId;
 
 /// The scalar type of a parameter's field: every type VerA emits for a
 /// parameter or a host-written field, and `f32`, `i32`, `u32`, which
