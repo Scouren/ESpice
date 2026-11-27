@@ -44,7 +44,8 @@ pub fn boxLines(spec: mhb.Spectrum, f1: f64, f2: f64, k1: u16, k2: u16, lines: [
 /// +-(k, l) conjugate pair and its amplitude is twice one line's magnitude
 /// (DC excepted). Non-convergence, and a singular collocation transform, are
 /// error.QpssDidNotConverge; a box of one line (k1 = k2 = 0) is
-/// error.InvalidQueryOptions.
+/// error.InvalidQueryOptions; a digital device is
+/// error.DigitalDeviceUnsupported (`circuit_life.digitalReason`).
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     try ctx.circuit.refuseDigital("qpss");
     const a = ctx.allocator;

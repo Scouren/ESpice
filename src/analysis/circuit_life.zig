@@ -19,6 +19,7 @@
 //! - `pub fn storeState(self: *const Circuit, saved: SavedState) void`
 //! - `pub fn restoreState(self: *Circuit, saved: SavedState) void`
 //! - `pub fn refuseDigital(self: *const Circuit, analysis: []const u8) error{DigitalDeviceUnsupported}!void`
+//! - `pub fn digitalReason(analysis: []const u8) []const u8`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -193,14 +194,30 @@ pub fn restoreState(self: *Circuit, saved: SavedState) void {
 }
 
 /// Fails with `error.DigitalDeviceUnsupported` when a device type runs a
-/// digital engine (`Batch.digital`), for an analysis that rewinds time (pss,
-/// qpss, hb, envelope): a committed digital time cannot move back. A warning
-/// names the analysis and the type.
+/// digital engine (`Batch.digital`), for an analysis that cannot advance
+/// one in time order. A warning names the analysis, the type and
+/// `digitalReason(analysis)`. Shooting `.pss` (driven) and `.envelope`
+/// accept digital devices: they rewind by restoring saved device state.
 pub fn refuseDigital(self: *const Circuit, analysis: []const u8) error{DigitalDeviceUnsupported}!void {
     for (self.batches) |b| if (b.digital) {
-        std.log.warn("{s}: device type '{s}' holds digital state, whose time cannot rewind", .{ analysis, b.type_name });
+        std.log.warn("{s}: device type '{s}' runs a digital engine, refused: {s}", .{ analysis, b.type_name, digitalReason(analysis) });
         return error.DigitalDeviceUnsupported;
     };
+}
+
+/// Why `analysis` refuses a digital engine, one sentence: harmonic balance
+/// ("hb") and its small-signal analyses evaluate unordered time samples,
+/// multi-tone HB and `.qpss` have two time axes, and an autonomous `.pss`
+/// starts up over periods that each restart at t = 0. Any other name gets
+/// the general reason.
+pub fn digitalReason(analysis: []const u8) []const u8 {
+    const reasons = std.StaticStringMap([]const u8).initComptime(.{
+        .{ "hb", "harmonic balance evaluates every time sample of the period from one device state, and a digital engine advances only in time order" },
+        .{ "multi-tone hb", "a quasi-periodic solution has two time axes, so there is no single time order to advance a digital engine along" },
+        .{ "qpss", "a quasi-periodic solution has two time axes, so there is no single time order to advance a digital engine along" },
+        .{ "pss oscillator", "an oscillator's start-up integrates its guess periods each from t = 0, which a committed digital time cannot follow" },
+    });
+    return reasons.get(analysis) orelse "the analysis rewinds time, and a committed digital time cannot move back";
 }
 
 // ---- private ----

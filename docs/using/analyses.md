@@ -438,7 +438,9 @@ Plot `Transient Noise Analysis`.
 
 Envelope-following transient (also `.envlp`): full carrier periods
 integrated, the envelope stepped across them. Plot `Envelope Analysis`
-with per-output `peak(...)` and `rms(...)` columns.
+with per-output `peak(...)` and `rms(...)` columns. Accepts Verilog `.v`
+devices: a rejected outer step restores their state with the rest
+([digital devices](#digital)).
 
 ```text
 .envelope 1m 5m
@@ -472,6 +474,14 @@ Periodic steady state by shooting Newton at fundamental `f0` (default 256
 points). With an oscillator node, `f0` is a first guess and the period is
 solved for. Plot `Periodic Steady State`: one period of every waveform,
 first column `time`.
+
+A driven `.pss` accepts Verilog `.v` devices ([digital devices](#digital)):
+every period starts from the digital state of the operating point, and a
+converged solve integrates one more period from its end state, which must
+repeat the first. If it does not, the digital state is not periodic at
+`f0` (a toggle flip-flop clocked at `f0` repeats only at `f0/2`), and the
+run fails with `DigitalStateNotPeriodic`, naming the device type. An
+oscillator `.pss` refuses `.v` devices.
 
 ```text
 .pss 1k 256
@@ -524,7 +534,9 @@ Time-Dependent Noise Analysis (time=t)`, `ptdnoise_density`).
 
 Harmonic balance (default 8 harmonics). The multitone `TONES=` form gives
 quasi-periodic solutions and reports phasors. Plot `Harmonic Balance`, first
-column `frequency`, one row per harmonic.
+column `frequency`, one row per harmonic. Refuses Verilog `.v` devices, as
+do `.hbac`, `.hbxf`, `.hbnoise`, `.hblin` and `.phasenoise` ([digital
+devices](#digital)).
 
 ```text
 .hb 1k 8
@@ -572,11 +584,31 @@ Oscillator phase noise about the autonomous HB solution of the deck's
 ```
 
 Two-tone quasi-periodic steady state, keeping `k1` and `k2` harmonics of
-each tone (default 5). Plot `Quasi-Periodic Steady State`.
+each tone (default 5). Plot `Quasi-Periodic Steady State`. Refuses Verilog
+`.v` devices ([digital devices](#digital)).
 
 ```text
 .qpss 1000 1414.2 2 2
 ```
+
+### Digital devices { #digital }
+
+A Verilog `.v` module loaded with `.hdl` (or `.verilog`) runs an event
+engine whose committed time only moves forward. Analyses that step time
+forward (`.op`, `.dc`, `.tran` and the rest) accept it. Of the analyses
+that rewind time:
+
+| Analysis | `.v` devices | Why |
+|---|---|---|
+| `.pss` (driven) | accepted | every period restarts from saved device state; the solve checks that the digital state repeats |
+| `.pac`, `.pxf`, `.pnoise` | run | they shoot as `.pss` does, with its restart and check, then linearize a `.v` output as its output conductance |
+| `.envelope` | accepted | a rejected outer step restores saved device state |
+| `.pss` with an oscillator node | refused | its start-up integrates guess periods each from t = 0 |
+| `.hb`, `.hbac`, `.hbxf`, `.hbnoise`, `.hblin`, `.phasenoise` | refused | harmonic balance evaluates every time sample of the period from one device state, and the engine advances only in time order |
+| multi-tone `.hb`, `.qpss` | refused | two time axes leave no single time order to advance the engine along |
+
+A refusal fails the query with `DigitalDeviceUnsupported` and a warning
+naming the device type and the reason.
 
 ## Safe operating area { #soa }
 

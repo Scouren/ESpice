@@ -466,9 +466,10 @@ pub fn orbit(
 
 /// Contract entry: harmonic magnitudes per probe as point-major rows
 /// (frequency = k*f0, probes...) for k = 0 .. n_harmonics; the DC row keeps
-/// its sign. Non-convergence is error.HbDidNotConverge.
+/// its sign. Non-convergence is error.HbDidNotConverge; a digital device is
+/// error.DigitalDeviceUnsupported (`circuit_life.digitalReason`).
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    try ctx.circuit.refuseDigital("hb");
+    try ctx.circuit.refuseDigital(if (opts.extra_tones.len != 0) "multi-tone hb" else "hb");
     if (opts.extra_tones.len != 0 or opts.phasors) return mhb.run(ctx, opts);
     const a = ctx.allocator;
     const nf: usize = 2 * @as(usize, opts.n_harmonics) + 1;
