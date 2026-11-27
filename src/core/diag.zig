@@ -95,6 +95,7 @@ pub const Code = enum(u16) {
     unknown_op_variable = 5015,
     unknown_node = 5016,
     conditional_name = 5017,
+    design_too_large = 5018,
     // 6: binding.
     out_of_range = 6001,
     prepare_refused = 6002,
@@ -176,6 +177,7 @@ const table = std.EnumArray(Code, Info).init(.{
     .unknown_op_variable = e("an operating-point variable the device does not list"),
     .unknown_node = e("a node nothing connects to"),
     .conditional_name = e("a condition reads a name an .if arm defines"),
+    .design_too_large = e("a hierarchy that expands to more rows than a design holds"),
     .out_of_range = e("a value the parameter's type cannot hold"),
     .prepare_refused = e("the device refused its settings or a data file"),
 });

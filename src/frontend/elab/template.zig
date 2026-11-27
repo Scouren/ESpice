@@ -21,6 +21,7 @@
 //! - `pub const Template = struct`, `pub const TInst = struct`, `pub const Key = struct`
 //! - `pub const Templates = struct`
 //! - `pub fn compile(arena: Allocator, deck: *const Deck, declared: *Declared, devices: anytype) Allocator.Error!Templates`
+//! - `pub fn diagAt(deck: *const Deck, code: core.diag.Code, stmt: u32, arg: u32) core.Diag`
 
 const std = @import("std");
 const core = @import("core");
@@ -445,18 +446,11 @@ const Compiler = struct {
         return null;
     }
 
-    /// Appends one problem at statement `stmt`, in the file whose run of
-    /// statements holds it (esp/root.zig: each file's statements are one
-    /// run of rows).
+    /// Appends one problem at statement `stmt` (`diagAt`).
     fn report(c: *Compiler, code: core.diag.Code, stmt: u32, arg: u32) Allocator.Error!void {
-        const files = c.deck.files;
-        assert(core.diag.info(code).severity == .err);
-        assert(stmt < c.deck.stmts.len);
-        // Bound: one pass per file.
-        const file = for (files.items(.first), files.items(.end), 0..) |first, end, f| {
-            if (first <= stmt and stmt < end) break f;
-        } else unreachable; // every statement row is in one file's run
-        try c.out.diags.append(c.arena, .{ .code = code, .file = @fromBackingInt(@as(u16, @intCast(file))), .at = c.deck.stmts.items(.at)[stmt], .arg = arg });
+        const before = c.out.diags.items.len;
+        try c.out.diags.append(c.arena, diagAt(c.deck, code, stmt, arg));
+        assert(c.out.diags.items.len == before + 1);
     }
 };
 
@@ -490,6 +484,21 @@ pub fn compile(arena: Allocator, deck: *const Deck, declared: *Declared, devices
     try c.template(devices, 0, 0);
     assert(c.out.list.items(.height)[0] <= depth_max);
     return c.out;
+}
+
+/// The row of problem `code` at statement `stmt` of `deck`, with `arg`:
+/// in the file whose run of statements holds it (esp/root.zig: each
+/// file's statements are one run of rows). The expansion reports through
+/// it too.
+pub fn diagAt(deck: *const Deck, code: core.diag.Code, stmt: u32, arg: u32) core.Diag {
+    const files = deck.files;
+    assert(core.diag.info(code).severity == .err);
+    assert(stmt < deck.stmts.len);
+    // Bound: one pass per file.
+    const file = for (files.items(.first), files.items(.end), 0..) |first, end, f| {
+        if (first <= stmt and stmt < end) break f;
+    } else unreachable; // every statement row is in one file's run
+    return .{ .code = code, .file = @fromBackingInt(@as(u16, @intCast(file))), .at = deck.stmts.items(.at)[stmt], .arg = arg };
 }
 
 // ---- private ----
