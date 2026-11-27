@@ -335,6 +335,7 @@ fn knobsFromEnv() analysis.Knobs {
     if (env("ESPICE_SOLVER")) |s| k.newton.pin = @TypeOf(k.newton.pin).names.get(s) orelse .auto;
     k.newton.opdbg = isSet("ZP_OPDBG");
     k.newton.newton_debug = isSet("ZP_NEWTON_DEBUG");
+    k.newton.reuse_stats = isSet("ZP_REUSE_STATS");
     k.lu.no_bbd = isSet("ESPICE_NO_BBD");
     if (env("ESPICE_LU_PAR")) |v| k.lu.par = v.len > 0 and v[0] == '1';
     k.lu.par_stats = isSet("ESPICE_LU_PAR_STATS");

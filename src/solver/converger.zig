@@ -43,6 +43,7 @@
 //! - `pub fn ResultOf(comptime W: usize) type`
 //! - `pub fn LaneResult(comptime W: usize) type`
 //! - `pub fn newtonLanes(comptime W: usize, sys: anytype, ws: *WorkspaceOf(W), x: []Lanes(W).V, t: Lanes(W).V, opts: Options, hook: anytype) !ResultOf(W)`
+//! - `pub fn newtonWith(comptime W: usize, comptime stale: bool, sys: anytype, ws: *WorkspaceOf(W), x: []Lanes(W).V, t: Lanes(W).V, opts: Options, hook: anytype) !ResultOf(W)`
 //! - `pub fn loadExtras(sys: anytype, v: anytype, x: anytype, opts: Options) void`
 //! - `pub fn residualGate(opts: Options, diag: anytype, xi: @TypeOf(diag)) @TypeOf(diag)`
 //! - `pub fn plausibleLimit(sys: anytype, x: anytype, f: anytype, vals: anytype) @TypeOf(x[0])`
@@ -62,18 +63,22 @@ const LaneSolver = @import("lane/solver.zig").LaneSolver;
 const newton_sys = @import("newton_sys.zig");
 const newton_workspace = @import("newton_workspace.zig");
 const jfnk_mod = @import("jfnk.zig");
+const reuse = @import("reuse.zig");
 
 /// `ESPICE_SOLVER` overrides `run`'s choice: direct, jfnk (LU-preconditioned
-/// GMRES) or jfnk-nolu (Jacobi-preconditioned, no factorization at all).
+/// GMRES) or jfnk-nolu (Jacobi-preconditioned, no factorization at all), or
+/// reuse: direct Newton whose linear solves run GMRES on the assembled
+/// matrix with the newest LU, however stale, as preconditioner (`reuse.zig`).
 pub const SolverPin = enum {
     auto,
     direct,
     jfnk,
     jfnk_nolu,
+    reuse,
 
     /// The `ESPICE_SOLVER` spellings; anything else is `.auto`.
     pub const names = std.StaticStringMap(SolverPin).initComptime(.{
-        .{ "direct", .direct }, .{ "jfnk", .jfnk }, .{ "jfnk-nolu", .jfnk_nolu },
+        .{ "direct", .direct }, .{ "jfnk", .jfnk }, .{ "jfnk-nolu", .jfnk_nolu }, .{ "reuse", .reuse },
     });
 };
 
@@ -86,6 +91,8 @@ pub const Knobs = struct {
     opdbg: bool = false,
     /// `ZP_NEWTON_DEBUG`: trace every Newton iterate.
     newton_debug: bool = false,
+    /// `ZP_REUSE_STATS`: print the `reuse` pin's counters per workspace use.
+    reuse_stats: bool = false,
 };
 
 /// Per-circuit Newton scratch (`newton_workspace.zig`).
@@ -257,6 +264,23 @@ pub fn newtonLanes(
     opts: Options,
     hook: anytype,
 ) !ResultOf(W) {
+    return newtonWith(W, false, sys, ws, x, t, opts, hook);
+}
+
+/// `newtonLanes`, its W = 1 linear solve taken by `reuse.Reuse.step` when
+/// `stale` (the `ESPICE_SOLVER=reuse` pin, entered only from `run`):
+/// comptime, so `newton` itself carries none of it (the `gen_newton` probe).
+pub fn newtonWith(
+    comptime W: usize,
+    comptime stale: bool,
+    sys: anytype,
+    ws: *WorkspaceOf(W),
+    x: []Lanes(W).V,
+    t: Lanes(W).V,
+    opts: Options,
+    hook: anytype,
+) !ResultOf(W) {
+    comptime assert(W == 1 or !stale);
     const L = Lanes(W);
     const S = newton_sys.Deref(@TypeOf(sys));
     assert(ws.slv.n == sys.n);
@@ -301,7 +325,12 @@ pub fn newtonLanes(
         // Before the factor and solve, which may overwrite `v` and `rhs`.
         const load_ok: L.Mask = if (comptime @hasDecl(S, "loadCheck")) sys.loadCheck(x, v, sys.rhs[0..sys.n], opts.reltol, opts.abstol) else L.every;
         prof.lap(.load);
-        if (W == 1) {
+        if (stale) {
+            // Stale-factor GMRES or a direct solve (`reuse.zig`), never the
+            // device LU; a factor failure returns as below.
+            const r = try ws.ensureReuse();
+            try r.step(slv, v, sys.rhs, dx, newton_sys.executionOf(sys), reuse.alphaOf(hook));
+        } else if (W == 1) {
             // The device LU (dev/solvers/gpu-lu.md) is bitwise this factor and
             // solve; false leaves both to the host.
             const on_device = if (comptime @hasDecl(S, "deviceSolve")) sys.deviceSolve(slv, v, dx) orelse false else false;
@@ -456,6 +485,7 @@ pub fn run(
     // ensemble/pvt_corners, because `run` is called per rung and per
     // timestep. ponytail: the pin is the interface until the op ladder itself
     // learns to restart under JFNK.
+    if (pin == .reuse and sys.n > 0) return newtonWith(1, true, sys, ws, x, t, opts, hook);
     return newton(sys, ws, x, t, opts, hook);
 }
 

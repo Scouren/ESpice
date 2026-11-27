@@ -56,6 +56,7 @@ test {
     _ = @import("tests/session.zig");
     _ = @import("tests/sweep.zig");
     _ = @import("tests/transient.zig");
+    _ = @import("tests/reuse_lu.zig");
     _ = @import("tests/integration.zig");
     _ = @import("tests/jacobian.zig");
     _ = @import("tests/certify.zig");
