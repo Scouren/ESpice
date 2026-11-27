@@ -94,6 +94,7 @@ pub const Code = enum(u16) {
     bin_not_found = 5014,
     unknown_op_variable = 5015,
     unknown_node = 5016,
+    conditional_name = 5017,
     // 6: binding.
     out_of_range = 6001,
     prepare_refused = 6002,
@@ -174,6 +175,7 @@ const table = std.EnumArray(Code, Info).init(.{
     .bin_not_found = e("no model bin holds the instance's length and width"),
     .unknown_op_variable = e("an operating-point variable the device does not list"),
     .unknown_node = e("a node nothing connects to"),
+    .conditional_name = e("a condition reads a name an .if arm defines"),
     .out_of_range = e("a value the parameter's type cannot hold"),
     .prepare_refused = e("the device refused its settings or a data file"),
 });
