@@ -441,6 +441,7 @@ test {
     _ = prepared_opvars;
     _ = prepared_soa;
     _ = prepared_temper;
+    _ = @import("tests/build_agree.zig");
     _ = @import("tests/builder.zig");
     _ = @import("tests/prepared.zig");
     _ = @import("tests/models.zig");

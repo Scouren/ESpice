@@ -6,6 +6,7 @@
 //! Contents:
 //! - `pub const abi`
 //! - `pub const Builder`
+//! - `pub const build`, `pub const Refusal`
 //! - `pub const Circuit`
 //! - `pub const hdl_gpu`
 //! - `pub const Library`
@@ -17,6 +18,7 @@
 //! - `pub const has`
 //! - `pub const Builtins`, `pub const Device`, `pub const select`
 
+const build_design = @import("build.zig");
 const cat = @import("catalog.zig");
 
 /// The neutral device ABI (abi.zig), shared with every device object.
@@ -33,6 +35,10 @@ pub const Library = @import("Library.zig");
 pub const select = @import("select.zig");
 /// A dense device-type id into a `Library`.
 pub const DeviceType = abi.DeviceType;
+/// Binds a `core.Design` and freezes it into a `Circuit` (build.zig).
+pub const build = build_design.build;
+/// Why `build` refused a design, and where.
+pub const Refusal = build_design.Refusal;
 /// Every decl of `models`, in declaration order.
 pub const catalog = cat.catalog;
 /// Returns the binding name of a device type, or null.
@@ -50,6 +56,7 @@ pub const has = cat.has;
 
 test {
     _ = cat;
+    _ = @import("tests/build.zig");
     _ = @import("tests/catalog.zig");
     _ = @import("tests/jacobian_fd.zig");
     _ = Circuit;

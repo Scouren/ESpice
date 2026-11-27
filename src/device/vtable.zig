@@ -99,6 +99,7 @@ fn Impl(comptime D: type, comptime device_name: []const u8) type {
             .bind_model = bindFn(D.Model),
             .bind_instance = bindFn(D.Instance),
             .derive = if (@hasDecl(D, "derive")) deriveFn else null,
+            .mark_given = if (@hasDecl(D.Model, "given_params")) markGivenFn else null,
             .collapse = if (@hasDecl(D, "collapse")) collapseFn else null,
             .proto_create = protoCreate,
             .proto_add = protoAdd,
@@ -142,6 +143,12 @@ fn Impl(comptime D: type, comptime device_name: []const u8) type {
         fn deriveFn(model: [*]u8) void {
             const m: *D.Model = @ptrCast(@alignCast(model));
             D.derive(Real, m);
+        }
+
+        fn markGivenFn(model: [*]u8, bit: u16) void {
+            const m: *D.Model = @ptrCast(@alignCast(model));
+            std.debug.assert(bit < D.Model.given_params.len);
+            m.given__.set(bit);
         }
 
         fn collapseFn(model: [*]const u8, instance: [*]const u8, out: [*]i32) void {
