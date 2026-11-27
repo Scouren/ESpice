@@ -282,6 +282,12 @@ pub fn build(b: *Build) void {
     const run_esp_tests = t.run(M.make(b.path("src/frontend/esp/tests.zig"), &.{.{ .name = "core", .module = g.core }}), &.{}, false);
     run_esp_tests.addFileInput(b.path("docs/using/language.md"));
 
+    // The elaborator (src/frontend/elab) over the reader: one root beside
+    // both, because a file of elab/ imports the reader's by path. Its
+    // twin tests read tests/lang/examples at run time.
+    const run_elab_tests = t.run(M.make(b.path("src/frontend/elab_tests.zig"), &.{.{ .name = "core", .module = g.core }}), &.{}, false);
+    for (treeFiles(b, &.{"tests/lang/examples"})) |f| run_elab_tests.addFileInput(f);
+
     for ([_]*Build.Step.Run{
         run_espice_tests,
         run_c_api_tests,
@@ -291,6 +297,7 @@ pub fn build(b: *Build) void {
         t.run(g.wfit, &.{}, false),
         run_lang_tests,
         run_esp_tests,
+        run_elab_tests,
         t.run(g.tests.frontend, &.{.{ .name = "build_options", .module = bo }}, true),
         // spice.zig and Circuit.zig's own tests live only in the builder module.
         t.run(g.tests.builder, &.{}, true),
