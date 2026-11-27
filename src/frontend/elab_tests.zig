@@ -66,4 +66,5 @@ test {
     _ = @import("elab/declare_test.zig");
     _ = @import("elab/root_test.zig");
     _ = @import("elab/globals_test.zig");
+    _ = @import("elab/template_test.zig");
 }
