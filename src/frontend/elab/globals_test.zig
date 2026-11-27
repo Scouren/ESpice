@@ -1,10 +1,12 @@
 //! Tests of the elaborator's global scope, `globals.Scope`, over decks
-//! read by the reader's `parse`. Oracles: docs/using/language.md
+//! read by the reader's `parse`, and of what `declare` does with it: the
+//! two walks, the conditions, the options. Oracles: docs/using/language.md
 //! "Parameters and functions" and its examples, each value worked out by
 //! hand in the test's comment; the titles of the codes in core/diag.zig;
 //! named caps (`globals.depth_max`, `globals.ops_max`), both sides; the
 //! twins `expressions` and `step_param` of tests/lang/examples, their
-//! values by exact arithmetic. A tolerance of 1e-15 is the reader's own
+//! values by exact arithmetic; a recorded measurement of ngspice-45
+//! (src/frontend/tests/netlist.zig:716-721). A tolerance of 1e-15 is the reader's own
 //! accuracy for a literal with a decimal fraction (its mantissa times ten
 //! to a power, esp/number.zig); whole-number results are compared exactly.
 
@@ -15,6 +17,7 @@ const rows = @import("../esp/rows.zig");
 const esp = @import("../esp/root.zig");
 const read = @import("../esp/testing.zig").read;
 const globals = @import("globals.zig");
+const declare = @import("declare.zig");
 const Scope = globals.Scope;
 
 // ---- private ----
@@ -61,6 +64,25 @@ fn tapeOf(a: std.mem.Allocator, s: *const Scope, name: []const u8) ![]const u8 {
             else => try out.print(a, "{t}", .{op.code}),
         }
     }
+    return out.items;
+}
+
+/// The names of the instances `d.order` keeps, in order.
+fn instances(a: std.mem.Allocator, deck: *const rows.Deck, d: declare.Declared) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (d.order) |s| {
+        if (deck.stmts.items(.kind)[s] != .instance) continue;
+        if (out.items.len > 0) try out.append(a, ' ');
+        try out.appendSlice(a, deck.names.str(deck.instances.items(.name)[deck.stmts.items(.row)[s]]));
+    }
+    return out.items;
+}
+
+/// The problems as `code@offset:name`, one per line; the name is the
+/// row's `arg`, empty for 0.
+fn problems(a: std.mem.Allocator, deck: *const rows.Deck, diags: []const core.Diag) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (diags) |x| try out.print(a, "{t}@{d}:{s}\n", .{ x.code, x.at, if (x.arg == 0) "" else deck.names.str(@fromBackingInt(x.arg)) });
     return out.items;
 }
 
@@ -320,4 +342,146 @@ test "the docs twins `expressions` and `step_param`: the values of their paramet
     try testing.expectEqual(1000, valueOf(&p, "rval"));
     try testing.expectEqual(globals.State.number, stateOf(&p, "rval"));
     try testing.expectEqualStrings("", refused.items);
+}
+
+test "a condition reads the parameters outside every `.if` chain, wherever they stand" {
+    // Oracle: a recorded measurement of ngspice-45, the decks re-spelled
+    // (src/frontend/tests/netlist.zig:716-721, `ngspice -n -b`): with
+    // `a=1` above an `.if (a==1)` and `a=2` below it, the `.else` arm is
+    // the one read; a parameter defined only below the `.if` that reads
+    // it is read. So `sel` is 2 at its `.if` (R2, not R1), and `late`,
+    // defined below, is 2 at its (R3).
+    var g = try read(
+        \\R0 (a 0) resistor r=1
+        \\.param sel = 1
+        \\.if sel == 1 { R1 (a 0) resistor r=1 }
+        \\.else { R2 (a 0) resistor r=1 }
+        \\.param sel = 2
+        \\.if late == 2 { R3 (a 0) resistor r=1 }
+        \\.param late = 2
+        \\
+    );
+    defer g.deinit();
+    try g.expectRows(&.{});
+    const a = g.arena.allocator();
+    const d = try declare.declare(a, &g.deck);
+    try testing.expectEqualStrings("r0 r2 r3", try instances(a, &g.deck, d));
+    try testing.expectEqualStrings("", try problems(a, &g.deck, d.diags));
+    try testing.expectEqual(2, valueOf(&d.scope, "sel"));
+}
+
+test "a parameter of a kept arm is global; a condition does not read it" {
+    // Oracle: language.md:502-504 and :490, by hand, and the rule of
+    // this section: a condition reads only what stands outside every
+    // `.if` chain (ngspice's manual, section 2.15, allows no `.param`
+    // inside an `.if`: tests/conformance/tests/netlist/syntax/
+    // ngspice_expressions.sp:20). corner is 1, so w = 2 is kept and
+    // w = 3 is not: x = w * 10 = 20. `never` stands in an arm that is
+    // not kept: nothing defines it, so y is `undefined_name` at its
+    // statement. The last `.if` reads w, which arms define:
+    // `conditional_name` there, and R1 is not kept. The walk's row comes
+    // first, then the parameters' in statement order.
+    const src =
+        \\R0 (a 0) resistor r=1
+        \\.param corner = 1
+        \\.if corner == 1 { .param w = 2 }
+        \\.else { .param w = 3 }
+        \\.if 0 { .param never = 1 }
+        \\.param x = w * 10
+        \\.param y = never + 1
+        \\.if w == 2 { R1 (a 0) resistor r=1 }
+        \\
+    ;
+    var g = try read(src);
+    defer g.deinit();
+    try g.expectRows(&.{});
+    const a = g.arena.allocator();
+    const d = try declare.declare(a, &g.deck);
+    try testing.expectEqualStrings("r0", try instances(a, &g.deck, d));
+    try testing.expectEqual(2, valueOf(&d.scope, "w"));
+    try testing.expectEqual(20, valueOf(&d.scope, "x"));
+    try testing.expectEqual(globals.State.unseen, stateOf(&d.scope, "y"));
+    const want = try std.fmt.allocPrint(a, "conditional_name@{d}:w\nundefined_name@{d}:never\n", .{ std.mem.find(u8, src, ".if w == 2").?, std.mem.find(u8, src, ".param y").? });
+    try testing.expectEqualStrings(want, try problems(a, &g.deck, d.diags));
+}
+
+test "an option reads the global scope: a parameter and a function defined below it" {
+    // Oracle: language.md:490 and "Options", by hand: rt = 2e-4 and
+    // tc = 85 are read by the `.option` above them; n2(60) = 2*60 = 120.
+    var g = try read(
+        \\.option reltol=rt temp=tc itl1=n2(60)
+        \\.func n2(x) = 2*x
+        \\.param rt = 2e-4  tc = 85
+        \\
+    );
+    defer g.deinit();
+    try g.expectRows(&.{});
+    const a = g.arena.allocator();
+    const d = try declare.declare(a, &g.deck);
+    try testing.expectEqualStrings("", try problems(a, &g.deck, d.diags));
+    try testing.expectEqual(2e-4, d.options.defaults.tol.reltol);
+    try testing.expectEqual(85, d.options.defaults.temp_c.?);
+    try testing.expectEqual(120, d.options.defaults.tol.itl1);
+}
+
+test "an allocation failure while the scope settles is OutOfMemory, with nothing leaked" {
+    // Oracle: std.testing.checkAllAllocationFailures over a deck that
+    // takes every path: a condition over a parameter, a call inside a
+    // call, a kept tape read by another, an option over the scope, a row.
+    const S = struct {
+        fn run(gpa: std.mem.Allocator, src: []const u8) !void {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const deck = try esp.parse(arena.allocator(), testing.io, .{ .path = "deck.esp", .bytes = src });
+            try testing.expectEqual(0, deck.diags.items.len);
+            const d = try declare.declare(arena.allocator(), &deck);
+            try testing.expectEqual(1, d.diags.len);
+        }
+    };
+    const src =
+        \\.func sq(x) = x*x
+        \\.func q(x) = sq(sq(x))
+        \\.param n = q(2)  t2 = 2*temper  sum = t2 + n
+        \\.if n == 16 { .param w = 1 }
+        \\.option reltol=1/n
+        \\.param bad = nosuch
+        \\
+    ;
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{src});
+}
+
+test "a condition that reads a name an `.if` arm defines is refused" {
+    // Oracle: the rule (section 2, rule 5 of the E2 spec; ngspice's manual
+    // allows no `.param` in an `.if`), by hand. The arm is not kept, and
+    // still it defines v and twice: so no condition may read them. The
+    // row is `conditional_name` (5017) at the condition, with the name:
+    // v for `.if v == 1`; v again for `.if t == 2`, since t = v + 1
+    // reads it; twice for the call. `free` is defined in no arm: its
+    // condition holds and R4 is kept. For every other reader the arm
+    // changes nothing: v = 1 and t = 2.
+    const src =
+        \\R0 (a 0) resistor r=1
+        \\.param v = 1  t = v + 1
+        \\.func twice(x) = 2*x
+        \\.if 0 {
+        \\    .param v = 2
+        \\    .func twice(x) = 3*x
+        \\}
+        \\.if v == 1 { R1 (a 0) resistor r=1 }
+        \\.if t == 2 { R2 (a 0) resistor r=1 }
+        \\.if twice(1) == 2 { R3 (a 0) resistor r=1 }
+        \\.param free = 5
+        \\.if free == 5 { R4 (a 0) resistor r=1 }
+        \\
+    ;
+    var g = try read(src);
+    defer g.deinit();
+    try g.expectRows(&.{});
+    const a = g.arena.allocator();
+    const d = try declare.declare(a, &g.deck);
+    try testing.expectEqualStrings("r0 r4", try instances(a, &g.deck, d));
+    const want = try std.fmt.allocPrint(a, "conditional_name@{d}:v\nconditional_name@{d}:v\nconditional_name@{d}:twice\n", .{ std.mem.find(u8, src, ".if v == 1").?, std.mem.find(u8, src, ".if t == 2").?, std.mem.find(u8, src, ".if twice(1)").? });
+    try testing.expectEqualStrings(want, try problems(a, &g.deck, d.diags));
+    try testing.expectEqual(1, valueOf(&d.scope, "v"));
+    try testing.expectEqual(2, valueOf(&d.scope, "t"));
 }

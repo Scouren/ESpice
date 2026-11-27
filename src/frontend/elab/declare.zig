@@ -3,9 +3,14 @@
 //! statements in include order (an `.include`d file in place, the section
 //! a `.lib` selects in place, the kept arm of each `.if` chain in place),
 //! the statement that defines each master and each function, the
-//! `.global` nets, the title, the `.option` statements folded into one
+//! `.global` nets, the title, the global scope (`globals.zig`) with
+//! every parameter settled, the `.option` statements folded into one
 //! `Options`, and one `core.Diag` row per problem. Files, sections and
-//! arms are frames of one explicit stack: nothing here recurses.
+//! arms are frames of one explicit stack: nothing here recurses. The
+//! deck is walked twice: first for the parameters and functions outside
+//! every `.if` chain, which a condition reads wherever they stand, and
+//! for the names an arm defines, which no condition may read; then in
+//! full.
 //! Cites: docs/using/language.md "Structure", "Files", "Options"; the
 //! option ranges and the `maxord` rule of
 //! src/frontend/Jobs/analysis_options.zig (ngspice cktsopt.c,
@@ -21,9 +26,9 @@ const std = @import("std");
 const core = @import("core");
 const lexer = @import("../esp/lexer.zig");
 const rows = @import("../esp/rows.zig");
-const expr = @import("../esp/expr.zig");
 const schema = @import("../esp/schema.zig");
 const statements = @import("../esp/statements.zig");
+const globals = @import("globals.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const FileId = core.diag.FileId;
@@ -74,7 +79,11 @@ pub const Declared = struct {
     /// The `.title` text, its escapes read; "" without one.
     title: []const u8 = "",
     options: Options = .{},
-    /// Every problem, in the order the walk met them.
+    /// The global scope: the last kept top-level definition of every
+    /// parameter, each settled (`globals.Scope.state`).
+    scope: globals.Scope,
+    /// Every problem: the walk's in the order it met them, then the
+    /// parameters' and the options' in statement order.
     diags: []const core.Diag = &.{},
 };
 
@@ -82,8 +91,8 @@ pub const Declared = struct {
 /// every block the reader lets nest in it.
 const frames_max = (include_depth_max + 1) * (statements.block_depth_max + 1);
 
-/// A run of sibling statements being walked: a file, a section or a kept
-/// arm. 16 bytes; at most `frames_max` rows.
+/// A run of sibling statements being walked: a file, a section or an
+/// arm. 20 bytes; at most `frames_max` rows.
 const Frame = struct {
     /// Its first statement: with `file`, what it is.
     first: u32,
@@ -95,6 +104,8 @@ const Frame = struct {
     depth: u8,
     /// An arm of the `.if` chain being read at this level was kept.
     taken: bool = false,
+    /// The first walk: these statements stand inside an `.if` arm.
+    armed: bool = false,
 };
 
 /// A statement and the file it stands in: where a row is reported.
@@ -123,6 +134,31 @@ const Walk = struct {
     options: Options = .{},
     /// The last `maxord` given, rounded.
     maxord: ?f64 = null,
+    /// The first walk: only `.param` and `.func` are read, every arm of
+    /// every `.if` chain is entered, and no row is reported.
+    scan: bool = true,
+    /// The scope a condition reads: what the first walk defined outside
+    /// every `.if` chain, and barred, what an arm defines.
+    u: globals.Scope,
+    /// The scope everything else reads: what the second walk kept.
+    f: globals.Scope,
+    /// Per name: the `.func` statement the first walk met last outside
+    /// every `.if` chain; `globals.barred` for one an arm defines.
+    func_u: []u32,
+
+    /// Walks the deck from its own file until every frame is closed.
+    fn walk(w: *Walk) Allocator.Error!void {
+        assert(w.stack.items.len == 0);
+        const first = w.deck.files.items(.first)[0];
+        w.stack.appendAssumeCapacity(.{ .first = first, .at = first, .end = w.deck.files.items(.end)[0], .file = .top, .depth = 0 });
+        // Bound: a pass closes a frame or steps one frame over one statement,
+        // and no file or section is open twice at once, so the stack stays
+        // within `frames_max` and every frame ends.
+        while (w.stack.items.len > 0) {
+            assert(w.stack.items.len <= frames_max);
+            try w.step();
+        }
+    }
 
     /// Visits the next statement of the innermost frame, or closes the
     /// frame when it has none left.
@@ -139,12 +175,25 @@ const Walk = struct {
         const s = at.stmt;
         top.at = deck.stmts.items(.end)[s];
         assert(top.at > s);
-        if (deck.stmts.items(.kind)[s].directive()) |d| switch (d) {
+        const kind = deck.stmts.items(.kind)[s];
+        if (w.scan) {
+            // Walk 1 enters every arm, kept or not: what an arm defines,
+            // no condition may read.
+            if (kind == rows.Kind.of(.@"if") or kind == rows.Kind.of(.elseif) or kind == rows.Kind.of(.@"else")) w.stack.appendAssumeCapacity(.{ .first = s + 1, .at = s + 1, .end = top.at, .file = top.file, .depth = top.depth, .armed = true });
+            if (kind == rows.Kind.of(.param)) w.u.define(s, if (top.armed) .arm else .outside);
+            if (kind == rows.Kind.of(.func)) {
+                const slot = &w.func_u[@backingInt(deck.row(.func, s).def.name)];
+                if (top.armed) slot.* = globals.barred else if (slot.* != globals.barred) slot.* = s;
+            }
+            if (kind == rows.Kind.of(.include) or kind == rows.Kind.of(.lib)) try w.enter(kind.directive().?, at, top.depth);
+            return;
+        }
+        if (kind.directive()) |d| switch (d) {
             .@"if", .elseif, .@"else" => {
                 if (d == .@"if") top.taken = false;
                 if (top.taken) return;
                 const cond: ?u32 = if (d == .@"if") deck.row(.@"if", s).cond.v else if (d == .elseif) deck.row(.elseif, s).cond.v else null;
-                top.taken = if (cond) |bits| (try w.constant(bits, at) orelse 0) != 0 else true;
+                top.taken = if (cond) |bits| (try w.constant(&w.u, bits, at) orelse 0) != 0 else true;
                 if (top.taken) w.stack.appendAssumeCapacity(.{ .first = s + 1, .at = s + 1, .end = top.at, .file = top.file, .depth = top.depth });
                 return;
             },
@@ -153,12 +202,12 @@ const Walk = struct {
             .subckt => try w.define(w.master, deck.row(.subckt, s).name.n, at),
             .model => try w.define(w.master, deck.row(.model, s).name.n, at),
             .func => try w.define(w.func, deck.row(.func, s).def.name, at),
+            .param => w.f.define(s, .outside),
             .global => {
                 const nodes = deck.row(.global, s).nodes;
                 for (0..nodes.len) |i| w.global[@backingInt(deck.item(@TypeOf(nodes), nodes, @intCast(i)).n)] = true;
             },
             .title => w.title = try w.arena.dupe(u8, try lexer.unescape(w.arena, deck.text(at.file, deck.row(.title, s).text))),
-            .option => try w.option(at),
             else => {}, // else: a statement a later walk reads from `order`
         };
         try w.order.append(w.arena, s);
@@ -188,7 +237,7 @@ const Walk = struct {
         var refused = depth == include_depth_max;
         for (w.stack.items) |f| refused = refused or (f.first == first and f.file == file);
         if (refused) return w.report(.include_too_deep, at, 0);
-        w.stack.appendAssumeCapacity(.{ .first = first, .at = first, .end = end, .file = file, .depth = depth + 1 });
+        w.stack.appendAssumeCapacity(.{ .first = first, .at = first, .end = end, .file = file, .depth = depth + 1, .armed = w.stack.items[w.stack.items.len - 1].armed });
     }
 
     /// The first `.section` named `want` among the sibling statements
@@ -250,7 +299,7 @@ const Walk = struct {
     fn ranged(w: *Walk, slot: anytype, at: At, r: Range) Allocator.Error!?f64 {
         assert(r.lo <= r.hi);
         const bits: u32 = (slot orelse return null).v;
-        const raw = try w.constant(bits, at) orelse return null;
+        const raw = try w.constant(&w.f, bits, at) orelse return null;
         assert(!std.math.isNan(raw));
         const v = if (r.whole) @floor(0.5 + raw) else raw;
         const ok = v <= r.hi and (v > r.lo or (!r.open and v == r.lo));
@@ -258,44 +307,23 @@ const Walk = struct {
         return if (ok) v else null;
     }
 
-    /// The number the value slot bits `bits` hold when the value reads
-    /// nothing: a literal, or an expression of literals (a distribution
-    /// call gives its nominal). Any other value is null and one row at
-    /// `at`: `undefined_name`, its `arg` the first name the value reads
-    /// (0 when it reads none: `temper`, a function call); or, for a value
-    /// that is NaN, `not_a_number`.
-    fn constant(w: *Walk, bits: u32, at: At) Allocator.Error!?f64 {
-        const deck = w.deck;
-        const val: expr.Val = @bitCast(bits);
-        var name: u32 = 0;
-        var value: ?f64 = null;
-        switch (val.tag) {
-            .num => value = deck.nums.items(.value)[val.ix],
-            .name => name = val.ix,
-            .expr => {
-                const ops = deck.tape.slice(deck.exprs.items[val.ix]);
-                var reads = core.expr.reads(ops);
-                reads.draws = false;
-                if (@as(u8, @bitCast(reads)) == 0) {
-                    value = core.expr.eval(.ieee, ops, deck.tape.consts.items, core.expr.Nominal{}, try w.arena.alloc(f64, core.expr.depth(ops).?));
-                } else for (ops) |op| {
-                    if (op.code != .param) continue;
-                    name = op.a;
-                    break;
-                }
-            },
-            .none, .call => unreachable, // a value slot holds a number, a name or an expression
-        }
-        if (value) |v| if (!std.math.isNan(v)) return v;
-        try w.report(if (value == null) .undefined_name else .not_a_number, at, name);
+    /// The number of the value slot bits `bits` over `scope`
+    /// (`globals.Scope.number`); null, with the scope's refusal as one
+    /// row at `at`, when it has none.
+    fn constant(w: *Walk, scope: *globals.Scope, bits: u32, at: At) Allocator.Error!?f64 {
+        assert(at.stmt < w.deck.stmts.len);
+        if (try scope.number(bits)) |v| return v;
+        try w.report(scope.refusal.code, at, scope.refusal.arg);
         assert(w.diags.items.len > 0);
         return null;
     }
 
-    /// Appends one error row for `code` at statement `at`.
+    /// Appends one error row for `code` at statement `at`; nothing during
+    /// the first walk, whose rows the second one reports.
     fn report(w: *Walk, code: core.diag.Code, at: At, arg: u32) Allocator.Error!void {
         assert(core.diag.info(code).severity == .err);
         assert(at.stmt < w.deck.stmts.len);
+        if (w.scan) return;
         try w.diags.append(w.arena, .{ .code = code, .file = at.file, .at = w.deck.stmts.items(.at)[at.stmt], .arg = arg });
     }
 };
@@ -309,25 +337,31 @@ pub fn declare(arena: Allocator, deck: *const Deck) Allocator.Error!Declared {
     assert(deck.files.len >= 1);
     assert(!core.diag.hasError(deck.diags.items));
     const names = deck.names.offs.items.len -| 1;
-    var w: Walk = .{ .arena = arena, .deck = deck, .master = try arena.alloc(u32, names), .func = try arena.alloc(u32, names), .global = try arena.alloc(bool, names) };
+    const func = try arena.alloc(u32, names);
+    const func_u = try arena.alloc(u32, names);
+    @memset(func, rows.none);
+    @memset(func_u, rows.none);
+    var w: Walk = .{ .arena = arena, .deck = deck, .master = try arena.alloc(u32, names), .func = func, .global = try arena.alloc(bool, names), .func_u = func_u, .u = try globals.Scope.init(arena, deck, func_u), .f = try globals.Scope.init(arena, deck, func) };
     @memset(w.master, rows.none);
-    @memset(w.func, rows.none);
     @memset(w.global, false);
     try w.stack.ensureTotalCapacityPrecise(arena, frames_max);
     // A deck that reads no file twice keeps at most its statements.
     try w.order.ensureTotalCapacity(arena, deck.stmts.len);
     try w.order_file.ensureTotalCapacity(arena, deck.stmts.len);
-    w.stack.appendAssumeCapacity(.{ .first = deck.files.items(.first)[0], .at = deck.files.items(.first)[0], .end = deck.files.items(.end)[0], .file = .top, .depth = 0 });
-    // Bound: a pass closes a frame or steps one frame over one statement,
-    // and no file or section is open twice at once, so the stack stays
-    // within `frames_max` and every frame ends.
-    while (w.stack.items.len > 0) {
-        assert(w.stack.items.len <= frames_max);
-        try w.step();
+    try w.walk();
+    w.scan = false;
+    try w.walk();
+    // One pass over the kept statements: each parameter settled where it
+    // is defined, each option folded over the settled scope.
+    for (w.order.items, w.order_file.items) |s, file| {
+        const at: At = .{ .stmt = s, .file = file };
+        const kind = deck.stmts.items(.kind)[s];
+        if (kind == rows.Kind.of(.param) and !try w.f.settle(s)) try w.report(w.f.refusal.code, at, w.f.refusal.arg);
+        if (kind == rows.Kind.of(.option)) try w.option(at);
     }
     // After every statement, as the old reader did: a `method` given
     // later does not undo it.
     if (w.maxord != null and w.maxord.? < 2) w.options.defaults.method = .backward_euler;
     assert(w.order.items.len == w.order_file.items.len);
-    return .{ .order = w.order.items, .order_file = w.order_file.items, .master = w.master, .func = w.func, .global = w.global, .title = w.title, .options = w.options, .diags = w.diags.items };
+    return .{ .order = w.order.items, .order_file = w.order_file.items, .master = w.master, .func = w.func, .global = w.global, .title = w.title, .options = w.options, .scope = w.f, .diags = w.diags.items };
 }
