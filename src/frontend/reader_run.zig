@@ -249,6 +249,7 @@ pub fn Methods(comptime S: type) type {
                     .saves = if (r.save_all) &.{} else r.saves.items,
                     .opvar_saves = r.opvar_saves.items,
                     .probe_op = r.probe_op,
+                    .request_lines = r.request_lines.items,
                     .foreign = r.foreign.items,
                     .vpi_apps = r.vpi_apps.items,
                     .soa_file = r.soa_file,

@@ -417,6 +417,11 @@ pub const Deck = struct {
     opvar_saves: []const []const u8 = &.{},
     /// HSPICE `.probe op`: every device's operating-point variables.
     probe_op: bool = false,
+    /// The lowered lines of the output cards ESPice does not act on
+    /// (`.print`, `.plot`, `.probe`, `.graph` and the rest of `Card.ignored`)
+    /// and of the `.meas`-class cards, for the nets and cards they name:
+    /// `.option rcreduce` keeps those (rc_reduce.zig).
+    request_lines: []const []const u8 = &.{},
     foreign: []const Foreign,
     /// `.options vpi="app.so"` paths as written (relative to the deck): VPI
     /// applications to load (LRM 12.33, #197).

@@ -637,6 +637,63 @@ own); it has no value where a limit was not checked. Under
 `--measures` ([output](output.md#measurements-as-json)) each excursion is
 also an object under `soa`.
 
+## RC reduction { #rcreduce }
+
+`.option rcreduce=<fmax>` (hertz; absent or 0 is off) shrinks the linear RC
+networks of a deck, a post-layout netlist's extracted parasitics above all,
+before the circuit is built, in the style of TICER (Sheehan, ICCAD 1999):
+
+1. Exact merges first: parallel resistors and parallel capacitors, and every
+   node with no capacitance (a resistor chain, a star, a dangling resistor)
+   by the star-mesh transform, exact at every frequency.
+2. Then quick nodes, whose time constant C/G (its capacitance over its
+   conductance) is below 0.1 / (2 pi fmax): star-mesh on the conductances,
+   and the node's capacitance shared out to its neighbours in proportion to
+   their conductances. DC is exact; with one driver the Elmore delay to every
+   kept node is exact; above that the error grows as fmax is approached, so
+   keep input edges slower than 0.35 / fmax.
+
+A node is eliminated only when it is not ground, every card on it is a plain
+`R` or `C` with a constant value (two nets, one number: no model, no
+`key=value`, no expression), no `.print`, `.plot`, `.probe`, `.graph`,
+`.save`, `.meas`, `.ic`, `.nodeset` or analysis card names it or a card on
+it, it has at most 8 neighbours, and eliminating it adds no element and no
+matrix entry. Nodes go in a fixed order, so a deck always reduces the same
+way. One line reports the result; for the 1000-section ladder of
+`src/tests/rcreduce.zig` (10 ohm, 1 fF per section) it reads:
+
+```
+note: rcreduce: fmax 8e10 Hz: nodes 1002 -> 126, elements 2002 -> 252 (1 merged exactly, 875 quick)
+```
+
+Only `.op`, `.dc` (of a source), `.ac` and `.tran` see the reduced circuit.
+A deck with any other analysis (`.noise`, whose per-resistor contributions
+the reduction changes, among them), with `.step`, `.alter`, a `SWEEP`, Monte
+Carlo, a live or swept `.param`, `.probe op` or HSPICE's `.save`, or a `.dc`
+of an R or C card runs unreduced, and the note says why. Eliminated nodes
+have no output column, and a reduced resistor or capacitor has no card
+name, so `--emir` reports the reduced network's elements. HSPICE's
+`.option sim_la`/`la_freq` are not read as this option: they select its PACT
+or PI algorithm, and `la_freq=0` drops every capacitor.
+
+```spice
+RC ladder, reduced
+.option rcreduce=8e10
+V1 drv 0 pulse(0 1 0 100p 100p 1u 2u)
+Rd drv n0 50
+R1 n0 n1 10
+C1 n1 0 1f
+R2 n1 n2 10
+C2 n2 0 1f
+R3 n2 n3 10
+C3 n3 0 1f
+R4 n3 n4 10
+C4 n4 0 1f
+.save v(n4)
+.tran 10p 1n
+.end
+```
+
 ## Runs over variants
 
 These wrap other analyses rather than being analyses themselves; see the

@@ -164,6 +164,7 @@ pub fn Methods(comptime S: type) type {
             const card = cardOf(f.next().?[1..]);
             // Read once every analysis card is: HSPICE's untyped `.meas`
             // takes the last one.
+            if (card != null and (card.? == .meas or card.? == .ignored)) try r.request_lines.append(r.arena, line);
             if (card != null and card.? == .meas) return r.meas_lines.append(r.arena, line);
             const c = card orelse return r.unsupported(line, "unsupported card");
             if (c == .wcd) {
