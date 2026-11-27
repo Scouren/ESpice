@@ -1,0 +1,23 @@
+--- a/src/device/vtable.zig
++++ b/src/device/vtable.zig
+@@ -99,6 +99,7 @@
+             .bind_model = bindFn(D.Model),
+             .bind_instance = bindFn(D.Instance),
+             .derive = if (@hasDecl(D, "derive")) deriveFn else null,
++            .mark_given = if (@hasDecl(D.Model, "given_params")) markGivenFn else null,
+             .collapse = if (@hasDecl(D, "collapse")) collapseFn else null,
+             .proto_create = protoCreate,
+             .proto_add = protoAdd,
+@@ -144,6 +145,12 @@
+             D.derive(Real, m);
+         }
+ 
++        fn markGivenFn(model: [*]u8, bit: u16) void {
++            const m: *D.Model = @ptrCast(@alignCast(model));
++            std.debug.assert(bit < D.Model.given_params.len);
++            m.given__.set(bit);
++        }
++
+         fn collapseFn(model: [*]const u8, instance: [*]const u8, out: [*]i32) void {
+             const m: *const D.Model = @ptrCast(@alignCast(model));
+             const i: *const D.Instance = @ptrCast(@alignCast(instance));

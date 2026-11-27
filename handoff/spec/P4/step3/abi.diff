@@ -1,0 +1,33 @@
+--- a/src/device/abi.zig
++++ b/src/device/abi.zig
+@@ -22,7 +22,7 @@
+ //! - `pub const Planes = struct`, `pub const StampMode = enum(u8)`
+ //! - `pub const ScatterTapes = struct`, `pub const LocalEval = struct`, `pub const ChargeIdentity = struct`
+ //! - `pub const DerivativeCounts = struct`, `pub const CensusCounts = struct`,
+-//!   `pub const Batch = struct` (`publishSim`)
++//!   `pub const Batch = struct` (`publishSim`, `sim_none`)
+ //! - `pub const StatusHit = struct`, `pub const DeviceStatus = enum(u8)`
+ //! - `pub const Hooks = struct`, `pub const Proto = struct`
+ //! - `pub const PatternView = struct` (`findSlot`)
+@@ -872,7 +872,9 @@
+ // 43: `Hooks.census_accept`; the limit census counts against the last
+ // accepted point.
+ // 44: `BypassTol.hold`, the `c4h` measurement bit.
+-pub const abi_version: u32 = 44;
++// 45: `DeviceVtable.mark_given`, a §9.19 `$param_given` bit by number, which
++//     the catalog's binder sets (`device.build`).
++pub const abi_version: u32 = 45;
+ 
+ /// A device type's construction entry points, exported by each device object
+ /// and by runtime-loaded `.so` devices. Every blob pointer it takes must be
+@@ -898,6 +900,10 @@
+     /// `bind_model` and before anything reads the model. Null when the module
+     /// has none.
+     derive: ?*const fn (model: [*]u8) void,
++    /// Sets bit `bit` of the Model's §9.19 `$param_given` set (`given__`):
++    /// the bit `catalog/params.zig` gives a parameter (`Param.given`). Null
++    /// when the Model has no given set.
++    mark_given: ?*const fn (model: [*]u8, bit: u16) void = null,
+     /// Writes, for each internal unknown in `[num_ports, n_u)`, the unknown
+     /// it aliases, or -1.
+     collapse: ?*const fn (model: [*]const u8, instance: [*]const u8, out: [*]i32) void,
