@@ -5,6 +5,7 @@
 //!
 //! Contents:
 //! - `pub const abi`
+//! - `pub const Builder`
 //! - `pub const Circuit`
 //! - `pub const hdl_gpu`
 //! - `pub const Library`
@@ -20,6 +21,8 @@ const cat = @import("catalog.zig");
 
 /// The neutral device ABI (abi.zig), shared with every device object.
 pub const abi = @import("device_abi");
+/// The circuit under construction, which `compilePerm` freezes.
+pub const Builder = @import("Builder.zig");
 /// The frozen circuit `Circuit.freeze` builds from the protos.
 pub const Circuit = @import("Circuit.zig");
 /// Device kernels for runtime `.hdl` models.
