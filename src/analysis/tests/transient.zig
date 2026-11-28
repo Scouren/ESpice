@@ -1070,13 +1070,15 @@ const TranTests = struct {
         try testing.expectEqual(@as(f64, 6), ckt.g_vals[ckt.diag_slots[1]]);
     }
 
-    test "circuit: analyses that rewind time refuse a digital device type" {
+    // Shooting pss and envelope restore saved device state instead
+    // (src/analysis/tests/periodic_digital.zig).
+    test "circuit: analyses that cannot advance a digital engine in time order refuse it" {
         const gpa = testing.allocator;
         var ckt = try oneDevice(Latch, gpa);
         defer ckt.deinit();
-        try ckt.refuseDigital("pss");
+        try ckt.refuseDigital("hb");
         ckt.batches[0].digital = true;
-        try testing.expectError(error.DigitalDeviceUnsupported, ckt.refuseDigital("pss"));
+        try testing.expectError(error.DigitalDeviceUnsupported, ckt.refuseDigital("hb"));
     }
 
     // A device that locates an event inside a step asks for the step to end

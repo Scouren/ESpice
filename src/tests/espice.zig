@@ -475,6 +475,7 @@ test "Problem: an .sp written as Touchstone records each port's reference impeda
 test {
     _ = @import("analyses.zig");
     _ = @import("rcreduce.zig");
+    _ = @import("periodic_digital.zig");
 }
 
 test "Problem: .lin format=touchstone writes <deck>.s2p beside the deck with the noise block" {
