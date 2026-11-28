@@ -1656,7 +1656,235 @@ const LaneKernelTests = struct {
     }
 };
 
+/// The step machine's breakpoint classes and integrators. Oracles: the same
+/// deck with the soft cut forced to the hard one (bitwise), and the same
+/// circuit with its PULSE source flagged digital (the positive control that
+/// shows the test sees a soft landing at all).
+const StepMachineTests = struct {
+    const std = @import("std");
+    const testing = std.testing;
+    const root = @import("../types.zig");
+    const Sim = @import("../tran/Sim.zig");
+    const Waveform = @import("../tran/types.zig").Waveform;
+
+    /// PULSE(0 1 1n 0.1n 0.1n 2n 5n) behind 1 kOhm into 1 pF: 40 source
+    /// corners in 50 ns. Node 1 is the source, 2 its branch, 3 the cap.
+    fn pulseRc(gpa: std.mem.Allocator) !root.Circuit {
+        const models = @import("models");
+        const evaluator = @import("device_eval");
+        const VStore = evaluator.ProtoStore(models.vsource);
+        const vstore = try gpa.create(VStore);
+        vstore.* = .{};
+        try vstore.append(&.{ .waveform = 1, .pulse_v1 = 0, .pulse_v2 = 1, .pulse_td = 1e-9, .pulse_tr = 1e-10, .pulse_tf = 1e-10, .pulse_pw = 2e-9, .pulse_per = 5e-9 }, &.{}, .{ 1, 0, 2 });
+        const RStore = evaluator.ProtoStore(models.resistor);
+        const rstore = try gpa.create(RStore);
+        rstore.* = .{};
+        try rstore.append(&.{ .r = 1e3 }, &.{}, .{ 1, 3 });
+        const CStore = evaluator.ProtoStore(models.capacitor);
+        const cstore = try gpa.create(CStore);
+        cstore.* = .{};
+        try cstore.append(&.{ .c = 1e-12 }, &.{}, .{ 3, 0 });
+        const protos = [_]evaluator.Proto{
+            .{ .ctx = vstore, .type_name = @typeName(models.vsource), .pattern = VStore.addPattern, .finalize = VStore.finalize, .destroy = VStore.destroy, .apply_perm = VStore.applyPerm },
+            .{ .ctx = rstore, .type_name = @typeName(models.resistor), .pattern = RStore.addPattern, .finalize = RStore.finalize, .destroy = RStore.destroy, .apply_perm = RStore.applyPerm },
+            .{ .ctx = cstore, .type_name = @typeName(models.capacitor), .pattern = CStore.addPattern, .finalize = CStore.finalize, .destroy = CStore.destroy, .apply_perm = CStore.applyPerm },
+        };
+        const intern_bytes = try gpa.dupe(u8, "0000");
+        const intern_offs = try gpa.dupe(u32, &.{ 0, 1, 2, 3, 4 });
+        return root.freeze(gpa, 4, intern_bytes, intern_offs, &protos, &@as([protos.len]@import("device").DeviceType, @splat(.unset)), null);
+    }
+
+    const Landings = struct { bp: u64, soft: u64 };
+
+    /// One trapezoidal run of `pulseRc` to 50 ns under the soft cut `cut`
+    /// (null: the shipped one), its PULSE batch flagged digital when
+    /// `digital`; v(3) at every accepted point lands in `wf`.
+    fn runPulse(gpa: std.mem.Allocator, wf: *Waveform, cut: ?f64, digital: bool) !Landings {
+        var ckt = try pulseRc(gpa);
+        defer ckt.deinit();
+        ckt.knobs.tran_soft_bp = cut;
+        var flagged: u32 = 0;
+        for (ckt.batches) |*b| if (b.hooks.next_breakpoint != null) {
+            b.digital = digital;
+            flagged += 1;
+        };
+        try testing.expectEqual(@as(u32, 1), flagged); // only the PULSE sets breakpoints
+        const x = try gpa.alloc(f64, ckt.n);
+        defer gpa.free(x);
+        @memset(x, 0);
+        var s: Sim = undefined;
+        try s.init(&ckt, x, &.{3}, wf, .{ .t_stop = 50e-9, .dt_init = 1e-10, .method = .trapezoidal }, gpa, null, null);
+        defer s.deinit();
+        try testing.expect(try s.drive());
+        return .{ .bp = s.st.bp_landings, .soft = s.st.soft_landings };
+    }
+
+    test "stepmachine: an analog-only deck never lands soft and runs bitwise as with the soft path off" {
+        const gpa = testing.allocator;
+        var base = try Waveform.init(gpa, 1, 512);
+        defer base.deinit();
+        const l0 = try runPulse(gpa, &base, Sim.hard_bp_cut, false);
+        try testing.expect(l0.bp >= 40);
+        try testing.expectEqual(@as(u64, 0), l0.soft);
+        for ([_]?f64{ null, 1.0, 0.25 }) |cut| {
+            var wf = try Waveform.init(gpa, 1, 512);
+            defer wf.deinit();
+            const l = try runPulse(gpa, &wf, cut, false);
+            try testing.expectEqual(l0, l);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(base.data()), std.mem.sliceAsBytes(wf.data()));
+        }
+        // Positive control: the same source flagged digital lands soft at
+        // every corner, and the full cut takes fewer accepted points.
+        var soft = try Waveform.init(gpa, 1, 512);
+        defer soft.deinit();
+        const ls = try runPulse(gpa, &soft, 1.0, true);
+        try testing.expectEqual(ls.bp, ls.soft);
+        try testing.expect(ls.soft >= 40);
+        try testing.expect(soft.len < base.len);
+    }
+
+    test "stepmachine: nextBp is soft only when no hard contributor is within min_break" {
+        const gpa = testing.allocator;
+        var ckt = try pulseRc(gpa);
+        defer ckt.deinit();
+        for (ckt.batches) |*b| b.digital = b.hooks.next_breakpoint != null;
+        const mb = 1e-15;
+        // The first PULSE corner (td = 1 ns): digital alone is soft.
+        const d = Sim.nextBp(&ckt, &.{}, null, 0.5e-9, mb).?;
+        try testing.expectApproxEqAbs(@as(f64, 1e-9), d.t, 1e-18);
+        try testing.expect(d.soft);
+        // An echo or the uic breakpoint at it, or within min_break, is hard.
+        try testing.expect(!Sim.nextBp(&ckt, &.{d.t}, null, 0.5e-9, mb).?.soft);
+        try testing.expect(!Sim.nextBp(&ckt, &.{}, d.t + 0.5 * mb, 0.5e-9, mb).?.soft);
+        // A hard one past min_break leaves it soft; an earlier one wins hard.
+        try testing.expect(Sim.nextBp(&ckt, &.{d.t + 2 * mb}, null, 0.5e-9, mb).?.soft);
+        const e = Sim.nextBp(&ckt, &.{0.7e-9}, null, 0.5e-9, mb).?;
+        try testing.expectEqual(@as(f64, 0.7e-9), e.t);
+        try testing.expect(!e.soft);
+        // Unflagged, the same source is hard.
+        for (ckt.batches) |*b| b.digital = false;
+        try testing.expect(!Sim.nextBp(&ckt, &.{}, null, 0.5e-9, mb).?.soft);
+    }
+    // ---- method=trbdf2 ----
+    const trbdf2 = @import("../tran/trbdf2.zig");
+
+    // T1: the harness of "integrators converge at their theoretical order".
+    test "stepmachine: trbdf2 converges at order 2 on RC and RLC" {
+        const Library = @import("device").Library;
+        var lib = try Library.init(testing.allocator);
+        defer lib.deinit();
+        for ([_]struct { OrderTests.Kind, f64 }{ .{ .rc, 2e-3 }, .{ .rlc, 2e-4 } }) |case| {
+            const kind, const t_stop = case;
+            const h0 = t_stop / if (kind == .rc) @as(f64, 100) else 200;
+            var errs: [3]f64 = undefined;
+            for (&errs, 0..) |*e, k| e.* = try OrderTests.maxError(&lib, kind, .trbdf2, t_stop, h0 / std.math.pow(f64, 2, @floatFromInt(k)), 1e30);
+            for (0..2) |k| {
+                const observed = std.math.log2(errs[k] / errs[k + 1]);
+                std.debug.print("trbdf2 order {t}: e {e:.4} -> {e:.4}, observed {d:.4}\n", .{ kind, errs[k], errs[k + 1], observed });
+                if (!(@abs(observed - 2) <= 0.2)) return error.TestUnexpectedOrder;
+            }
+        }
+    }
+
+    // T4. The oracle is the closed form: on i(t) = e^(-t/tau) the estimate
+    // is err_k h^3 q''' = err_k h^3 i'' + O(h^4), and q''' scales out, so
+    // halving h divides it by 8.
+    test "stepmachine: the trbdf2 estimate is err_k h^3 q''' and scales as h^3" {
+        const tau_rc: f64 = 1e-3;
+        var prev: f64 = 0;
+        for (0..6) |k| {
+            const h = tau_rc / 10 / std.math.pow(f64, 2, @floatFromInt(k));
+            const i = struct {
+                fn f(time: f64) f64 {
+                    return @exp(-time / 1e-3);
+                }
+            }.f;
+            var est: [1]f64 = undefined;
+            trbdf2.estimate(&est, &.{i(0)}, &.{i(trbdf2.gamma * h)}, &.{i(h)}, h);
+            const exact = trbdf2.err_k * h * h * h * (1 / (tau_rc * tau_rc));
+            try testing.expectApproxEqRel(exact, est[0], 0.1);
+            if (k > 0) try testing.expectApproxEqRel(@as(f64, 8), prev / est[0], 0.2 * 8);
+            prev = est[0];
+        }
+        // The constant itself, Hosea and Shampine's -0.0404.
+        try testing.expectApproxEqAbs(@as(f64, -0.04044), trbdf2.err_k, 1e-5);
+        // Both stages lead with (2 + sqrt 2) / h.
+        const h: f64 = 1e-9;
+        const c1 = @import("../tran/integrator.zig").coeffs(.trapezoidal, trbdf2.gamma * h, h, 0.5);
+        const c2 = @import("../tran/integrator.zig").coeffs(.gear_2, (1 - trbdf2.gamma) * h, trbdf2.gamma * h, 0.5);
+        try testing.expectApproxEqRel((2 + std.math.sqrt2) / h, c1.ag0, 1e-14);
+        try testing.expectApproxEqRel((2 + std.math.sqrt2) / h, c2.ag0, 1e-14);
+    }
+
+    fn sliceBits(a: []const f64) u64 {
+        var hsh = std.hash.Wyhash.init(0);
+        hsh.update(std.mem.sliceAsBytes(a));
+        return hsh.final();
+    }
+
+    /// Every buffer a rejected trbdf2 step must leave alone, hashed.
+    fn stateBits(s: *Sim) [8]u64 {
+        var ring = std.hash.Wyhash.init(1);
+        for (s.qHist()) |q| ring.update(std.mem.sliceAsBytes(q));
+        var tape = std.hash.Wyhash.init(2);
+        for (s.qtHist()) |q| tape.update(std.mem.sliceAsBytes(q));
+        return .{ sliceBits(s.cur), sliceBits(s.prev), @intFromPtr(s.cur.ptr), ring.final(), tape.final(), sliceBits(s.i_prev), sliceBits(s.qt_i_prev), @bitCast(s.t) };
+    }
+
+    // T5: a step 100x too long fails the estimate; everything it could
+    // have written is bitwise as before. The circuit holds no device state
+    // (`trbdf2.refusal` would name it), so there is none to compare.
+    test "stepmachine: a rejected trbdf2 step leaves every history bitwise as it was" {
+        const gpa = testing.allocator;
+        var ckt = try pulseRc(gpa);
+        defer ckt.deinit();
+        const x = try gpa.alloc(f64, ckt.n);
+        defer gpa.free(x);
+        @memset(x, 0);
+        var wf = try Waveform.init(gpa, 1, 512);
+        defer wf.deinit();
+        var s: Sim = undefined;
+        try s.init(&ckt, x, &.{3}, &wf, .{ .t_stop = 50e-9, .dt_init = 1e-10, .method = .trbdf2 }, gpa, null, null);
+        defer s.deinit();
+        try testing.expectEqual(@as(?[]const u8, null), trbdf2.refusal(&s));
+        var sc = try trbdf2.Scratch.init(&s);
+        defer sc.deinit(&s);
+        var budget: u32 = 0;
+        while (s.t < 1.5e-9) : (budget += 1) {
+            try testing.expect(budget < 10_000);
+            try testing.expectEqual(Sim.Verdict.go, try trbdf2.step(&s, &sc));
+        }
+        const before = stateBits(&s);
+        const steps = s.steps;
+        const rej = s.st.rej_lte;
+        s.dt = 100 * s.dt_old[0];
+        try testing.expectEqual(Sim.Verdict.go, try trbdf2.step(&s, &sc));
+        try testing.expectEqual(rej + 1, s.st.rej_lte);
+        try testing.expectEqual(steps, s.steps);
+        try testing.expectEqual(before, stateBits(&s));
+        // And the retry from that state is accepted.
+        while (s.steps == steps) try testing.expectEqual(Sim.Verdict.go, try trbdf2.step(&s, &sc));
+    }
+
+    test "stepmachine: trbdf2 refuses a circuit with committed device state by name" {
+        const gpa = testing.allocator;
+        var ckt = try TranTests.oneDevice(TranTests.Latch, gpa);
+        defer ckt.deinit();
+        const x = try gpa.alloc(f64, 2);
+        defer gpa.free(x);
+        @memset(x, 0);
+        var wf = try Waveform.init(gpa, 1, 64);
+        defer wf.deinit();
+        try testing.expectError(error.IntegratorUnsupported, TranTests.simulate(&ckt, x, &.{1}, &wf, .{ .t_stop = 1, .dt_init = 0.1, .uic = true, .method = .trbdf2 }, gpa));
+        // The same circuit under trap runs.
+        var wf2 = try Waveform.init(gpa, 1, 64);
+        defer wf2.deinit();
+        try testing.expect(try TranTests.simulate(&ckt, x, &.{1}, &wf2, .{ .t_stop = 1, .dt_init = 0.1, .uic = true, .method = .trapezoidal }, gpa));
+    }
+};
+
 test {
+    _ = StepMachineTests;
     _ = LaneKernelTests;
     _ = GearOrderTests;
     _ = EnvelopeTests;

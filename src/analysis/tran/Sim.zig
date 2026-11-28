@@ -28,7 +28,9 @@
 //! - `pub fn event(s: *const Sim, next_step: f64) worker.Event`
 //! - `pub fn newtonOptions(options: Options) converger.Options`
 //! - `pub fn predict(trial: []f64, cur: []const f64, prev: []const f64, xfact: f64) void`
-//! - `pub fn nextBp(c: *root.Circuit, echo: []const f64, extra: ?f64, after: f64) ?f64`
+//! - `pub const soft_bp_cut: f64`, `pub const hard_bp_cut: f64`
+//! - `pub const Breakpoint = struct { t: f64, soft: bool }`
+//! - `pub fn nextBp(c: *root.Circuit, echo: []const f64, extra: ?f64, after: f64, min_break: f64) ?Breakpoint`
 //! - `pub fn methodAt(top: Method, k: u8) Method`
 //! - `pub fn atStop(t: f64, t_stop: f64) bool`
 //! - `pub fn almostEqualUlps(a: f64, b: f64, max_ulps: i64) bool`
@@ -42,9 +44,11 @@ const root = @import("../types.zig");
 const host_ops = @import("host_ops.zig");
 const integrator = @import("integrator.zig");
 const sim_init = @import("sim_init.zig");
+const trbdf2 = @import("trbdf2.zig");
 const Tangents = @import("Tangents.zig");
 const tran_types = @import("types.zig");
 const Emir = @import("emir.zig").Emir;
+const circuit_devices = @import("../circuit_devices.zig");
 
 const HostOps = host_ops.HostOps;
 const Method = tran_types.Method;
@@ -122,8 +126,10 @@ order: u8,
 run_order: u8,
 order_run: u32,
 /// The breakpoint the last accepted step clamped toward, whether it
-/// clamped, and the step it would have taken (`bp_save_dt`).
+/// clamped, and the step it would have taken (`bp_save_dt`). `bp_soft`:
+/// only digital batches set `bp_next` (`nextBp`).
 bp_next: ?f64,
+bp_soft: bool,
 bp_clamped: bool,
 bp_save_dt: f64,
 attempted_dt: f64,
@@ -133,6 +139,22 @@ vpi_again: u32,
 resolved: bool,
 /// `point.emir`'s terminal currents, read at every accepted point.
 emir: ?*Emir,
+
+/// The step cut after landing on a hard breakpoint: the next step is at
+/// most this times min(saved step, gap to the next breakpoint), spice3
+/// dctran's rule, which resolves paired source edges.
+pub const hard_bp_cut: f64 = 0.1;
+
+/// The cut after landing on a soft breakpoint (one only digital batches
+/// set: an event tick or a D2A ramp's end, where the bridge's output is
+/// continuous and only its slope changes). Measured over {0.1, 0.25, 0.5,
+/// 1.0} on hdl/verilog_d2a_rc, hdl/verilog_tff_hysteresis and the clock of
+/// `src/tests/stepmachine.zig` (its header holds the table): every larger
+/// cut grows backward Euler's error at the ramp corner past 1.5x its error
+/// at 0.1 on some deck (verilog_d2a_rc 1.63x at 0.25), so it stays 0.1 and
+/// that test fails once a larger one passes. `Knobs.tran_soft_bp`
+/// overrides it for the sweep.
+pub const soft_bp_cut: f64 = 0.1;
 
 /// Newton hook: companion RHS from the q plane, matrix G + ag0*C.
 pub const TranHook = integrator.Hook(null);
@@ -150,6 +172,10 @@ pub const Attempt = struct {
     hook: TranHook,
     nr_opts: converger.Options,
 };
+
+/// A breakpoint time in seconds, and whether it is soft: every
+/// contributor within `min_break` of it is a digital batch.
+pub const Breakpoint = struct { t: f64, soft: bool };
 
 /// How `Sim.end` left the run: `.go` attempts again (a retry or the next
 /// step), `.stop` ends it early with every card resolved, `.underflow` ends
@@ -172,6 +198,8 @@ const Stats = struct {
     rej_lte: u64 = 0,
     order_drops: u64 = 0,
     bp_landings: u64 = 0,
+    /// The landings among `bp_landings` on a soft breakpoint.
+    soft_landings: u64 = 0,
     first_dt: f64 = 0,
     max_dt: f64 = 0,
     /// Accepted steps per integration order 1..6.
@@ -212,8 +240,8 @@ pub fn deinit(s: *Sim) void {
     if (s.stats_on) {
         const st = s.st;
         std.debug.print(
-            "tran-stats: complete={} resolved={} t={e:.17} stop={e:.17} samples={d} n_qt={d} accepted={d} attempts={d} nr_iters={d} rej[newton={d} lte={d} state={d} vpi={d}] order_drops={d} bp_landings={d} by_order={any} first_dt={e:.17} max_dt={e:.17} avg_dt={e:.17}\n",
-            .{ s.t >= s.options.t_stop or atStop(s.t, s.options.t_stop), s.resolved, s.t, s.options.t_stop, s.waveform.len, s.n_qt, s.steps, st.attempts, st.nr_iters, st.rej_newton, st.rej_lte, st.rej_state, st.rej_vpi, st.order_drops, st.bp_landings, st.by_order, st.first_dt, st.max_dt, if (s.steps > 0) s.t / @as(f64, @floatFromInt(s.steps)) else 0 },
+            "tran-stats: complete={} resolved={} t={e:.17} stop={e:.17} samples={d} n_qt={d} accepted={d} attempts={d} nr_iters={d} rej[newton={d} lte={d} state={d} vpi={d}] order_drops={d} bp_landings={d} soft_landings={d} by_order={any} first_dt={e:.17} max_dt={e:.17} avg_dt={e:.17}\n",
+            .{ s.t >= s.options.t_stop or atStop(s.t, s.options.t_stop), s.resolved, s.t, s.options.t_stop, s.waveform.len, s.n_qt, s.steps, st.attempts, st.nr_iters, st.rej_newton, st.rej_lte, st.rej_state, st.rej_vpi, st.order_drops, st.bp_landings, st.soft_landings, st.by_order, st.first_dt, st.max_dt, if (s.steps > 0) s.t / @as(f64, @floatFromInt(s.steps)) else 0 },
         );
     }
     const a = s.allocator;
@@ -228,9 +256,15 @@ pub fn deinit(s: *Sim) void {
 }
 
 /// The scalar loop: each attempt's Newton through `converger.run`, a
-/// numerical failure retrying the step. Returns `finish`'s value, or
+/// numerical failure retrying the step; under trbdf2, `trbdf2.drive`. Returns `finish`'s value, or
 /// false when the run ended short of t_stop.
 pub fn drive(s: *Sim) !bool {
+    // TR-BDF2 has its own step machine; the OPtran fallback, which holds
+    // every source at t = 0, integrates with the trapezoid instead.
+    if (s.options.method == .trbdf2) {
+        if (!s.options.sources_at_zero) return trbdf2.drive(s);
+        s.options.method = .trapezoidal;
+    }
     while (try s.begin(HostOps{})) |a| {
         const nr = converger.run(s.ckt, s.ws, s.trial, a.t_dev, a.nr_opts, a.hook) catch |err| switch (err) {
             error.QueryCancelled, error.OutOfMemory => return err,
@@ -516,6 +550,7 @@ pub fn end(s: *Sim, a: *const Attempt, nr: converger.Result, ops: anytype) !Verd
                 std.mem.indexOfScalar(f64, s.echo_bps[0..s.n_echo], bp) == null;
         if (landed) {
             s.st.bp_landings += 1;
+            s.st.soft_landings += @intFromBool(s.bp_soft);
             s.order = 1;
             // Re-emit one line delay later; dedupe within min_break and
             // drop when the table is full.
@@ -532,10 +567,15 @@ pub fn end(s: *Sim, a: *const Attempt, nr: converger.Result, ops: anytype) !Verd
                 }
             }
             var shrink = s.bp_save_dt;
-            if (nextBp(ckt, s.echo_bps[0..s.n_echo], s.uic_bp, t_new + s.min_break)) |nb| shrink = @min(shrink, nb - t_new);
-            dt_next = @min(dt_next, 0.1 * shrink);
+            if (nextBp(ckt, s.echo_bps[0..s.n_echo], s.uic_bp, t_new + s.min_break, s.min_break)) |nb| shrink = @min(shrink, nb.t - t_new);
+            // A soft landing keeps the order-1 step (it damps
+            // trapezoidal ringing) but not spice3's tenth of the gap.
+            const cut = if (s.bp_soft) s.ckt.knobs.tran_soft_bp orelse soft_bp_cut else hard_bp_cut;
+            assert(cut > 0 and cut <= 1);
+            dt_next = @min(dt_next, cut * shrink);
         }
         s.bp_next = null;
+        s.bp_soft = false;
     }
 
     // Stateful-charge devices: the commits above can move a device's q
@@ -568,7 +608,9 @@ pub fn end(s: *Sim, a: *const Attempt, nr: converger.Result, ops: anytype) !Verd
 
     // Clamp dt to land on the next breakpoint, skipping those within
     // min_break of now (ngspice CKTminBreak merge).
-    s.bp_next = nextBp(ckt, s.echo_bps[0..s.n_echo], s.uic_bp, t_new + s.min_break);
+    const nb = nextBp(ckt, s.echo_bps[0..s.n_echo], s.uic_bp, t_new + s.min_break, s.min_break);
+    s.bp_next = if (nb) |b| b.t else null;
+    s.bp_soft = if (nb) |b| b.soft else false;
     s.bp_clamped = false;
     if (s.bp_next) |bp| {
         const dt_to_bp = bp - t_new;
@@ -636,17 +678,23 @@ pub fn predict(trial: []f64, cur: []const f64, prev: []const f64, xfact: f64) vo
 }
 
 /// The earliest breakpoint at or after `after` among the devices', the line
-/// echoes and `extra`; null when there is none.
-pub fn nextBp(c: *root.Circuit, echo: []const f64, extra: ?f64, after: f64) ?f64 {
-    var best = std.math.inf(f64);
-    if (c.nextBreakpoint(after)) |bp| best = bp;
+/// echoes and `extra` (the uic breakpoint); null when there is none. An
+/// analog batch, a VPI forced time, an echo or `extra` within `min_break`
+/// of the winner makes it hard.
+pub fn nextBp(c: *root.Circuit, echo: []const f64, extra: ?f64, after: f64, min_break: f64) ?Breakpoint {
+    assert(min_break >= 0);
+    const sp = circuit_devices.nextBreakpointSplit(c, after);
+    var hard = sp.hard;
     for (echo) |e| {
-        if (e >= after and e < best) best = e;
+        if (e >= after and e < hard) hard = e;
     }
     if (extra) |e| {
-        if (e >= after and e < best) best = e;
+        if (e >= after and e < hard) hard = e;
     }
-    return if (best == std.math.inf(f64)) null else best;
+    const best = @min(hard, sp.digital);
+    if (best == std.math.inf(f64)) return null;
+    assert(best <= hard);
+    return .{ .t = best, .soft = hard - best > min_break };
 }
 
 /// The method an order-`k` step integrates with: BE at 1, else `top` itself

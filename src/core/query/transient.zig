@@ -20,7 +20,9 @@ const Tolerances = @import("../numerics.zig").Tolerances;
 
 /// Transient integration method, and the highest order the step loop
 /// promotes to: `gear_k` is variable-order Gear (BDF) of orders 1..k.
-pub const Method = enum { backward_euler, trapezoidal, gear_2, gear_3, gear_4, gear_5, gear_6 };
+/// `trbdf2` is the one-step, L-stable TR-BDF2 (scalar host path only); it
+/// stays last, since tangents and lanes test `<= gear_2` by ordinal.
+pub const Method = enum { backward_euler, trapezoidal, gear_2, gear_3, gear_4, gear_5, gear_6, trbdf2 };
 
 /// Transient analysis (`.tran`, HSPICE `.op <time>`).
 pub const Tran = struct {
