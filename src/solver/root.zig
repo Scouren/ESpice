@@ -16,6 +16,7 @@
 //! - `pub const fft = @import("fft.zig")`
 //! - `pub const gmres = @import("gmres.zig")`
 //! - `pub const gcrodr = @import("gcrodr.zig")`
+//! - `pub const reuse = @import("reuse.zig")`
 //! - `pub const converger = @import("converger.zig")`
 //! - `pub const lanes = @import("lane/lanes.zig")`
 //! - `pub const lane_system = @import("lane/system.zig")`
@@ -30,6 +31,8 @@ pub const freq_solve = @import("freq_solve.zig");
 pub const fft = @import("fft.zig");
 pub const gmres = @import("gmres.zig");
 pub const gcrodr = @import("gcrodr.zig");
+/// Stale-factor GMRES for Newton's linear solves (`ESPICE_SOLVER=reuse`).
+pub const reuse = @import("reuse.zig");
 pub const converger = @import("converger.zig");
 pub const lanes = @import("lane/lanes.zig");
 pub const lane_system = @import("lane/system.zig");
