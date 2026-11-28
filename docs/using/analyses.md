@@ -463,7 +463,7 @@ corners and `tstep` bound the step. A circuit with a nonlinear device
 instead: each step evaluates the devices once at the accepted point, once
 at a stage point and once for the sources, factors C + γG and G, and needs
 no Newton iteration. The step adapts to an embedded error estimate held to
-`reltol·|v| + vntol` (`abstol` on a branch current) per unknown, and stays
+a quarter of `reltol·|v| + vntol` (`abstol` on a branch current) per unknown, and stays
 within `tstep` and the source corners. A source between corners is
 followed by its secant, so a `SIN` source is accurate to the `tstep` you
 give. `ZP_TRAN_STATS=1` prints the run's work counts (`matex-stats:`).
