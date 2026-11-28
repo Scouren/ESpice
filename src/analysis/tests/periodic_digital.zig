@@ -6,7 +6,7 @@
 //! Oracles: the step count a counter device commits, written out by hand
 //! for its periodic, 2T-periodic and never-periodic forms; each analysis's
 //! refusal reason by name; the GPU shooting predicate on the same circuit
-//! with and without the flag.
+//! with and without the flag; the periodic small-signal warning sentence.
 //!
 //! Contents (test helpers):
 //! - `fn Counter(comptime wrap: u32) type`, a device contract (`U`,
@@ -162,6 +162,17 @@ test "periodic-digital: hb, multi-tone hb, qpss and an autonomous pss refuse wit
         try t.expect(std.mem.indexOf(u8, circuit_life.digitalReason(name), key) != null);
     }
     try t.expect(std.mem.indexOf(u8, circuit_life.digitalReason("anything else"), "rewinds time") != null);
+}
+
+test "periodic-digital: pac, pxf and pnoise accept a digital device and warn that its logic passes no small signal" {
+    // Oracle: the sentence written out here, and a warning only with the flag.
+    var ckt = try oneDevice(Counter(8), t.allocator);
+    defer ckt.deinit();
+    const names = [_][]const u8{ "pac", "pxf", "pnoise" };
+    for (names) |name| try t.expect(!ckt.warnDigitalLinearized(name));
+    ckt.batches[0].digital = true;
+    for (names) |name| try t.expect(ckt.warnDigitalLinearized(name));
+    try t.expectEqualStrings("its outputs are linearized as their output conductance, so no small signal passes through its logic", circuit_life.digital_linearized);
 }
 
 test {

@@ -18,6 +18,7 @@ pub const Options = pac.Options;
 
 /// Contract entry: output at `opts.out_node`. Point-major complex rows
 /// (frequency, pxf_h{m}(node) for every sideband then node), (re, im) each.
+/// A digital device type logs `circuit_life.digital_linearized`.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const n: usize = ctx.circuit.n;
     const n_freqs: usize = opts.sweep.count();
@@ -33,6 +34,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const drive = try scratch.alloc(f64, 2 * n);
     defer scratch.free(drive);
     root.outputDrive(drive, opts.out_node, root.GROUND);
+    _ = ctx.circuit.warnDigitalLinearized("pxf");
     const lin = try pac.settle(ctx.circuit, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
     try pac.sweep(true, ctx.circuit, lin, drive, 0, freqs_buf, transfer, opts, scratch);

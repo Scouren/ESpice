@@ -7,8 +7,11 @@
 //! last of 50 periods at the PSS sample times; `.envelope` against the
 //! peak and RMS of the transient over each envelope row's carrier period);
 //! the static twin of a buffer whose input never crosses its threshold (a
-//! resistor to its low level, same nodes, same envelope); and the named
-//! error each refusing or non-periodic run must end in.
+//! resistor to its low level, same nodes, same envelope); the analog twin
+//! of a `.v` clock (a PULSE source with the D2A ramp's levels and edges
+//! behind a resistor equal to its output resistance) under `.pac`, `.pxf`
+//! and `.pnoise`; and the named error each refusing or non-periodic run
+//! must end in.
 //!
 //! The tolerances follow the transient's accuracy. Each deck sets reltol =
 //! 1e-4, so the transient's local error is bounded by reltol·|v| per step,
@@ -83,6 +86,35 @@ const deck_ii =
 /// steps (T/64) start each edge at the sample after the crossing, as the
 /// transient does within ttol, and add no lag.
 const envelope_rtol = 2.5e-2;
+
+/// The mixer deck's clock, twice: the `.v` clock module, its D2A bridge
+/// stamping (V(y) - level)/rout with a level ramp of trise/tfall from each
+/// edge (250 ns up, 750 ns down), and its analog twin, a PULSE with those
+/// levels and ramps behind a resistor of rout. In any small-signal analysis
+/// the bridge stamps 1/rout, the resistor's conductance, at every level.
+/// The edges stay off the period seam: an edge at t = T arms a ramp the
+/// restored operating-point state at t = 0 does not hold, and the check
+/// period rightly reports the state as not periodic (pd_clk.v, edges at
+/// T/2 and T, fails that way with a load capacitor on y).
+const clock_digital = "N1 y clkm\n.model clkm pd_clkq trise=2n tfall=2n rout=100";
+const clock_twin = "Vclk c 0 PULSE(0 5 250n 2n 2n 498n 1u)\nRclk c y 100";
+
+/// Shooting tolerances (`query.Pss`, `query.Pac`, `query.Pnoise`
+/// defaults): `.pss`, `.pac` and `.pxf` stop below 1e-7 V of seam
+/// residual, `.pnoise` below 1e-6 V.
+const shoot_tol = 1e-7;
+const shoot_tol_pnoise = 1e-6;
+
+/// How far a shooting orbit may lie from its fixed point, per volt of seam
+/// residual: the slowest pole, R1·C1 = 1 us, is one period T, so the
+/// period map contracts by e^-1 and the error is at most residual/(1 -
+/// e^-1) = 1.6 residuals; 2 is used.
+const orbit_per_residual = 2.0;
+
+/// Boltzmann's constant and the default temperature (27 C), for the
+/// thermal noise of R1 that the pnoise bound sums.
+const k_boltzmann = 1.380649e-23;
+const t_nominal = 300.15;
 
 // ---- private ----
 
@@ -216,6 +248,73 @@ fn envelopeError(p: *api.Problem, node: []const u8, label: []const u8) !f64 {
     return worst;
 }
 
+/// The mixer deck with `clock` driving y: an RF signal through R1-C1 times
+/// v(y) in an ideal multiplier. Both forms load the module, and out is the
+/// last node named, the output `.pac` and `.pxf` read.
+fn mixerTwin(comptime clock: []const u8) []const u8 {
+    const head =
+        \\periodic-digital (d): a 1 us clock gates an RF signal in a multiplier
+        \\.hdl "periodic_digital.assets/pd_clkq.v"
+        \\Vin in 0 DC 0 AC 1
+        \\R1 in rf 1k
+        \\C1 rf 0 1n
+        \\
+    ;
+    const tail =
+        \\Cy y 0 200p
+        \\Bmix out 0 V=V(rf)*V(y)
+        \\Rload out 0 1k
+        \\.pss 1meg 64
+        \\.pac 1meg lin 2 10k 100k
+        \\.pxf 1meg lin 2 10k 100k
+        \\.pnoise v(out) Vin lin 2 10k 100k 1meg 3
+        \\.end
+        \\
+    ;
+    return head ++ clock ++ "\n" ++ tail;
+}
+
+/// Row `i`, complex column `c` of `r`, as (re, im).
+fn cat(r: api.Result, i: usize, c: usize) [2]f64 {
+    std.debug.assert(r.is_complex and i < r.npoints and c < r.varnames.len);
+    const at_ = (i * r.varnames.len + c) * 2;
+    return .{ r.data[at_], r.data[at_ + 1] };
+}
+
+/// The largest |a - b| over every row of the complex columns of `a` whose
+/// name starts with `prefix` and ends with `suffix`, each against `b`'s
+/// column of the same name; `largest` gets the largest |a| among them.
+fn complexDiff(a: api.Result, b: api.Result, prefix: []const u8, suffix: []const u8, largest: *f64) !f64 {
+    try t.expectEqual(b.npoints, a.npoints);
+    var worst: f64 = 0;
+    var matched: usize = 0;
+    for (a.varnames, 0..) |name, ca| {
+        if (!std.mem.startsWith(u8, name, prefix) or !std.mem.endsWith(u8, name, suffix)) continue;
+        const cb = try col(b, name);
+        matched += 1;
+        for (0..a.npoints) |i| {
+            const x = cat(a, i, ca);
+            const y = cat(b, i, cb);
+            worst = @max(worst, std.math.hypot(x[0] - y[0], x[1] - y[1]));
+            largest.* = @max(largest.*, std.math.hypot(x[0], x[1]));
+        }
+    }
+    try t.expect(matched >= 7); // Sidebands -3..3.
+    return worst;
+}
+
+/// R1's thermal noise at rf, 4kT·R1/(1 + (2πf·R1·C1)^2) V^2/Hz, summed
+/// over the images |f + m·f0|, m in -3..3, that `.pnoise` folds.
+fn rfNoiseImages(f: f64) f64 {
+    var sum: f64 = 0;
+    var m: f64 = -3;
+    while (m <= 3) : (m += 1) {
+        const w = 2 * std.math.pi * @abs(f + m * 1e6) * 1e3 * 1e-9;
+        sum += 4 * k_boltzmann * t_nominal * 1e3 / (1 + w * w);
+    }
+    return sum;
+}
+
 // ---- tests ----
 
 test "periodic-digital: pss of an analog clock into a .v inverter matches the settled transient" {
@@ -301,4 +400,72 @@ test "periodic-digital: envelope outer steps rejected with a .v device present s
     defer p.deinit();
     try t.expectEqual(@as(u32, 0), forced.*);
     try t.expect(try envelopeError(p, "v(out)", "envelope (ii), 3 outer steps rejected") <= envelope_rtol);
+}
+
+test "periodic-digital: pac, pxf and pnoise of a .v clock gating a multiplier match its analog twin" {
+    // Oracle: the analog twin (`clock_twin`). Its small-signal stamps equal
+    // the bridge's, so every difference comes from the two orbits: out =
+    // rf·y with rf an LTI node at sideband 0 (no DC, so the multiplier's
+    // d/dV(y) is 0 and nothing enters through y), so each transfer to out
+    // at sideband m is the m-th discrete Fourier coefficient of y's 64
+    // orbit samples times a transfer into rf, which differs by at most
+    // max_k |y_dig(k) - y_twin(k)| = delta. Bounds, with delta_x = delta
+    // plus each orbit's distance from its fixed point (`orbit_per_residual`
+    // times the shooting tolerance; the `.pss` orbits measured, the
+    // analysis's own shot again):
+    //   .pac: |H_rf| <= 1 from in to rf, so |d tf_h<m>| <= delta_x.
+    //   .pxf: |Z_rf| <= R1 = 1k from a current at rf, so |d pxf_h<m>(rf)|
+    //     <= 1k·delta_x.
+    //   .pnoise: D = sum |c_m|^2 S_rf(f + m f0), so |dD| <= delta_x·(2·ymax
+    //     + delta_x)·sum S_rf, doubled for a two-sided image count.
+    // A clock left at the last period's digital time stops toggling, or
+    // toggles out of phase: delta is then volts, against `pss_tol`.
+    const dig = try runDeck(comptime mixerTwin(clock_digital));
+    defer dig.deinit();
+    const ana = try runDeck(comptime mixerTwin(clock_twin));
+    defer ana.deinit();
+
+    const orbit_a = try plot(dig, "Periodic Steady State");
+    const orbit_b = try plot(ana, "Periodic Steady State");
+    try t.expectEqual(orbit_b.npoints, orbit_a.npoints);
+    const ya = try col(orbit_a, "v(y)");
+    const yb = try col(orbit_b, "v(y)");
+    var delta: f64 = 0;
+    var ymax: f64 = 0;
+    for (0..orbit_a.npoints) |k| {
+        delta = @max(delta, @abs(at(orbit_a, k, ya) - at(orbit_b, k, yb)));
+        ymax = @max(ymax, @abs(at(orbit_a, k, ya)), @abs(at(orbit_b, k, yb)));
+    }
+    std.debug.print("periodic-digital: mixer orbit: {d} rows, max |y_dig - y_twin| = {e} V (tolerance {e} V), max |y| = {e} V\n", .{ orbit_a.npoints, delta, pss_tol, ymax });
+    try t.expect(delta <= pss_tol);
+    try t.expect(ymax > 4.9); // The clock reached its high level.
+
+    const seam = 2 * orbit_per_residual * shoot_tol;
+    const delta_x = delta + seam + 2 * orbit_per_residual * shoot_tol;
+    var largest: f64 = 0;
+    const pac_diff = try complexDiff(try plot(dig, "Periodic AC"), try plot(ana, "Periodic AC"), "tf_h", "", &largest);
+    std.debug.print("periodic-digital: mixer pac: max |tf_dig - tf_twin| = {e} (tolerance {e}), largest |tf| = {e}\n", .{ pac_diff, delta_x, largest });
+    try t.expect(pac_diff <= delta_x);
+    try t.expect(largest > 1); // tf_h0 carries about 2.5, the clock's mean.
+
+    largest = 0;
+    const pxf_diff = try complexDiff(try plot(dig, "Periodic Transfer"), try plot(ana, "Periodic Transfer"), "pxf_h", "(rf)", &largest);
+    std.debug.print("periodic-digital: mixer pxf: max |pxf_dig - pxf_twin| at rf = {e} ohm (tolerance {e} ohm), largest = {e} ohm\n", .{ pxf_diff, 1e3 * delta_x, largest });
+    try t.expect(pxf_diff <= 1e3 * delta_x);
+    try t.expect(largest > 1);
+
+    const delta_n = delta + seam + 2 * orbit_per_residual * shoot_tol_pnoise;
+    const na = try plot(dig, "Periodic Noise");
+    const nb = try plot(ana, "Periodic Noise");
+    try t.expectEqual(nb.npoints, na.npoints);
+    const da = try col(na, "pnoise_density");
+    const db = try col(nb, "pnoise_density");
+    for (0..na.npoints) |i| {
+        const f = at(na, i, 0);
+        const bound = delta_n * (2 * ymax + delta_n) * 2 * rfNoiseImages(f);
+        const diff = @abs(at(na, i, da) - at(nb, i, db));
+        std.debug.print("periodic-digital: mixer pnoise at {e} Hz: {e} V^2/Hz, |dig - twin| = {e} (tolerance {e})\n", .{ f, at(nb, i, db), diff, bound });
+        try t.expect(at(nb, i, db) > 0);
+        try t.expect(diff <= bound);
+    }
 }

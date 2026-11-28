@@ -342,6 +342,7 @@ pub inline fn buildConversionMatrix(
 /// Contract entry: the deck's AC excitation (`ctx.ac_drive`, applied as
 /// `.ac` applies it) on sideband 0, read at `opts.out_node`. Point-major
 /// complex rows (frequency, tf_h{-M}..tf_h{+M}), (re, im) per variable.
+/// A digital device type logs `circuit_life.digital_linearized`.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const a = ctx.allocator;
     const n_freqs: usize = opts.sweep.count();
@@ -352,6 +353,7 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const transfer = try scratch.alloc(Complex, n_freqs * n_sb);
     defer scratch.free(transfer);
 
+    _ = ctx.circuit.warnDigitalLinearized("pac");
     const lin = try settle(ctx.circuit, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);
     try sweep(false, ctx.circuit, lin, ctx.ac_drive, opts.out_node, freqs, transfer, opts, scratch);
