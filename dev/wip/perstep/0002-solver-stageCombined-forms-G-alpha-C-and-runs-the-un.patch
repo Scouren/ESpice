@@ -1,0 +1,359 @@
+From c6135ba3b500d5b7149c04be0ef0d7be0c5da411 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 23:54:52 +0000
+Subject: [PATCH 2/5] solver: stageCombined forms G + alpha C and runs the
+ unchanged test in one pass
+
+`direct.Solver.stageCombined` writes g + alpha*c into the solver's own buffer
+while comparing it with the factored values (simdEql's float ==), and the
+next `factor` skips on equal values or refactors and swaps the buffer in as
+its copy. vcopy, gen and the factors end bitwise as combine, test and copy
+leave them (perstep_tests.zig, random patterns with planted changes).
+`test_passes` counts nnz-wide passes in test builds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ src/solver/direct.zig        |  78 ++++++++++++++--
+ src/solver/perstep_tests.zig | 169 +++++++++++++++++++++++++++++++++++
+ src/solver/root.zig          |   1 +
+ 3 files changed, 243 insertions(+), 5 deletions(-)
+ create mode 100644 src/solver/perstep_tests.zig
+
+diff --git a/src/solver/direct.zig b/src/solver/direct.zig
+index 1e5c9a6..782e7e2 100644
+--- a/src/solver/direct.zig
++++ b/src/solver/direct.zig
+@@ -15,6 +15,7 @@
+ //!
+ //! Contents:
+ //! - `pub const instrument = sparse_lu.instrument`
++//! - `pub var test_passes`
+ //! - `pub const pivot_tol: f64 = 1e-3`
+ //! - `pub const Params = struct`
+ //! - `pub const Knobs = struct`
+@@ -28,6 +29,7 @@
+ //!   - `pub fn sparse(self: *Self) ?*SparseLu`
+ //!   - `pub fn deinit(self: *Self) void`
+ //!   - `pub fn factor(self: *Self, vals: []const f64, execution: num.Execution) FactorError!void`
++//!   - `pub fn stageCombined(self: *Self, g: []const f64, c: []const f64, alpha: f64) Allocator.Error!?[]f64`
+ //!   - `pub fn unchanged(self: *const Self, vals: []const f64) bool`
+ //!   - `pub fn dropBypass(self: *Self) void`
+ //!   - `pub fn solveNeg(self: *Self, rhs: []const f64, x: []f64) void`
+@@ -50,6 +52,11 @@ const testing = std.testing;
+ /// `-Dlu-instrument`: the `ZP_LU_STATS` census is compiled in.
+ pub const instrument = sparse_lu.instrument;
+ 
++/// Test builds count every nnz-wide pass over Newton matrix values here: the
++/// unchanged test and the copy in `Solver.factor`, `stageCombined`, and
++/// `Circuit.combinePlanes`. Untouched outside tests.
++pub var test_passes: struct { nnz: u64 = 0 } = .{};
++
+ /// Threshold partial pivoting keeps the diagonal while
+ /// |diag| >= pivot_tol * column max (KLU's default 0.001).
+ pub const pivot_tol: f64 = 1e-3;
+@@ -149,6 +156,13 @@ pub const Solver = struct {
+     /// `replayHolds` scratch, 3n: the probe solution, its residual and the
+     /// row sums of |A|. Empty until a replay first needs the probe.
+     probe: []f64 = &.{},
++    /// `stageCombined`'s values, nnz entries, swapped with `vcopy` by the
++    /// refactor that takes them; empty until its first call.
++    spare: []f64 = &.{},
++    /// What `stageCombined` found for the values it left in `spare`, which
++    /// the next `factor` consumes: equal to `vcopy` on a live factor (skip
++    /// it), or not (factor them). `.none` outside that window.
++    staged: enum(u8) { none, same, changed } = .none,
+ 
+     /// Chooses the engine from the pattern alone: tridiagonal, then BBD
+     /// when `bbd` describes a profitable split, else sparse LU (whose AMD
+@@ -203,6 +217,7 @@ pub const Solver = struct {
+     pub fn reset(self: *Self, bbd: ?num.BbdInfo) Allocator.Error!void {
+         self.factored = false;
+         self.host_stale = false;
++        self.staged = .none;
+         self.params = .{};
+         self.gen +%= 1;
+         self.dropPlans();
+@@ -246,6 +261,7 @@ pub const Solver = struct {
+         self.gpa.free(self.vcopy);
+         self.gpa.free(self.refine_buf);
+         self.gpa.free(self.probe);
++        self.gpa.free(self.spare);
+         self.* = undefined;
+     }
+ 
+@@ -260,20 +276,71 @@ pub const Solver = struct {
+     /// freed for good and the call retries on the general LU, as is a BBD
+     /// factor that fails its refinement probe (`bbd_refine_growth`).
+     /// `SingularMatrix` leaves no usable factorization, and neither does
+-    /// `OutOfMemory`: solve only after a successful `factor`. Asserts that
+-    /// `vals` holds at least the pattern's nnz entries.
++    /// `OutOfMemory`: solve only after a successful `factor`. Values from
++    /// `stageCombined` come already tested. Asserts that `vals` holds at
++    /// least the pattern's nnz entries, and is the staged buffer after
++    /// `stageCombined`.
+     pub fn factor(self: *Self, vals: []const f64, execution: num.Execution) FactorError!void {
+         assert(vals.len >= self.col_ptr[self.n]);
+         const nnz = self.vcopy.len;
+-        if (nnz != 0 and self.factored and !self.host_stale and simdEql(self.vcopy, vals[0..nnz])) return;
+-        if (instrument and self.knobs.stats and self.factored and nnz != 0) if (self.sparse()) |lu| lu_census.reachCensus(self.gpa, lu, self.col_ptr, self.vcopy, vals) catch |e| std.debug.print("lu-reach: {s}\n", .{@errorName(e)});
++        const staged = self.staged;
++        self.staged = .none;
++        if (staged != .none) {
++            // `stageCombined` ran the test below in the pass that formed them.
++            assert(vals.ptr == self.spare.ptr);
++            if (staged == .same) return;
++        } else {
++            if (nnz != 0 and self.factored and !self.host_stale) {
++                if (@import("builtin").is_test) test_passes.nnz += 1;
++                if (simdEql(self.vcopy, vals[0..nnz])) return;
++            }
++            if (instrument and self.knobs.stats and self.factored and nnz != 0) if (self.sparse()) |lu| lu_census.reachCensus(self.gpa, lu, self.col_ptr, self.vcopy, vals) catch |e| std.debug.print("lu-reach: {s}\n", .{@errorName(e)});
++        }
+         try self.factorInner(vals, execution);
+         assert(self.factored);
+         self.host_stale = false;
+-        num.copySimd(self.vcopy, vals[0..nnz]);
++        // A staged `vals` is `spare`: the copy is a swap.
++        if (staged != .none) std.mem.swap([]f64, &self.vcopy, &self.spare) else {
++            if (@import("builtin").is_test) test_passes.nnz += 1;
++            num.copySimd(self.vcopy, vals[0..nnz]);
++        }
+         self.gen +%= 1;
+     }
+ 
++    /// Writes `g + alpha * c` into the solver's own buffer, rounded as the
++    /// scalar expression (no FMA contraction, `Circuit.combinePlanes`), and
++    /// in the same pass runs `factor`'s unchanged-matrix test on them; then
++    /// returns the buffer, which the very next `factor` must receive
++    /// unchanged. That `factor` skips when the test held and otherwise
++    /// factors and takes the buffer as its copy without copying, so `vcopy`
++    /// and `gen` end as the separate passes leave them. Null (nothing
++    /// staged) without a copy (`dropBypass`) or while the census reads it
++    /// (`ZP_LU_STATS`): combine and `factor` instead. Fails only on the
++    /// buffer's first allocation. Asserts that `g` and `c` hold nnz values.
++    pub fn stageCombined(self: *Self, g: []const f64, c: []const f64, alpha: f64) Allocator.Error!?[]f64 {
++        const nnz = self.vcopy.len;
++        self.staged = .none;
++        if (nnz == 0 or (instrument and self.knobs.stats)) return null;
++        assert(g.len == nnz);
++        assert(c.len == nnz);
++        if (self.spare.len != nnz) {
++            self.gpa.free(self.spare);
++            self.spare = &.{};
++            self.spare = try self.gpa.alloc(f64, nnz);
++        }
++        if (@import("builtin").is_test) test_passes.nnz += 1;
++        // `simdEql`'s float `==`, NaN unequal and -0 equal to +0, summed
++        // branchlessly over the whole pass.
++        var ne: u64 = 0;
++        for (self.spare, g, c, self.vcopy) |*s, gv, cv, old| {
++            const a = gv + alpha * cv;
++            ne |= @intFromBool(!(a == old));
++            s.* = a;
++        }
++        self.staged = if (self.factored and !self.host_stale and ne == 0) .same else .changed;
++        return self.spare;
++    }
++
+     /// True when `vals` equal the last factored values (the bypass test).
+     pub fn unchanged(self: *const Self, vals: []const f64) bool {
+         return self.vcopy.len != 0 and self.factored and simdEql(self.vcopy, vals[0..self.vcopy.len]);
+@@ -285,6 +352,7 @@ pub const Solver = struct {
+     /// through the copy, nor for a BBD engine, whose solves refine against
+     /// the copy and go unrefined without it.
+     pub fn dropBypass(self: *Self) void {
++        self.staged = .none;
+         self.gpa.free(self.vcopy);
+         self.vcopy = &.{};
+     }
+diff --git a/src/solver/perstep_tests.zig b/src/solver/perstep_tests.zig
+new file mode 100644
+index 0000000..4a427d2
+--- /dev/null
++++ b/src/solver/perstep_tests.zig
+@@ -0,0 +1,169 @@
++//! `perstep:` solver tests: `direct.Solver.stageCombined`, the one pass that
++//! forms G + alpha C and runs the unchanged-matrix test, against the
++//! separate combine, `factor` test and copy it replaces. Oracle: those
++//! passes themselves on a twin solver (a reference implementation), bit for
++//! bit, over random patterns and planted changes.
++
++const std = @import("std");
++const testing = std.testing;
++const direct = @import("direct.zig");
++const Solver = direct.Solver;
++
++/// A random CSC pattern of order `n`: every diagonal, plus each
++/// off-diagonal entry with probability `density / n`, rows ascending.
++const Pattern = struct {
++    col_ptr: []u32,
++    row_idx: []u32,
++
++    fn init(gpa: std.mem.Allocator, r: std.Random, n: u32, density: u32) !Pattern {
++        const col_ptr = try gpa.alloc(u32, n + 1);
++        errdefer gpa.free(col_ptr);
++        var rows: std.ArrayList(u32) = .empty;
++        errdefer rows.deinit(gpa);
++        for (0..n) |j| {
++            col_ptr[j] = @intCast(rows.items.len);
++            for (0..n) |i| if (i == j or r.uintLessThan(u32, n) < density) try rows.append(gpa, @intCast(i));
++        }
++        col_ptr[n] = @intCast(rows.items.len);
++        return .{ .col_ptr = col_ptr, .row_idx = try rows.toOwnedSlice(gpa) };
++    }
++
++    fn deinit(p: Pattern, gpa: std.mem.Allocator) void {
++        gpa.free(p.col_ptr);
++        gpa.free(p.row_idx);
++    }
++};
++
++/// What a planted step does to the previous g, c and alpha.
++const Plant = enum { fresh, same, one_g, alpha, signed_zero, unsigned_zero, nan, plain };
++
++/// Every entry of `g` and `c` fresh: a dominant diagonal, small
++/// off-diagonals, so most factors keep their pivots.
++fn fill(r: std.Random, p: Pattern, g: []f64, c: []f64) void {
++    const n = p.col_ptr.len - 1;
++    for (0..n) |j| for (p.col_ptr[j]..p.col_ptr[j + 1]) |k| {
++        const diag = p.row_idx[k] == j;
++        g[k] = if (diag) @as(f64, @floatFromInt(n)) + r.float(f64) else r.float(f64) - 0.5;
++        c[k] = if (diag) 1 + r.float(f64) else 0.1 * (r.float(f64) - 0.5);
++    };
++}
++
++/// The first off-diagonal entry, or null in a diagonal pattern.
++fn offDiagonal(p: Pattern) ?usize {
++    for (0..p.col_ptr.len - 1) |j| for (p.col_ptr[j]..p.col_ptr[j + 1]) |k| {
++        if (p.row_idx[k] != j) return k;
++    };
++    return null;
++}
++
++/// The two solvers end every step in the same state: the same factor
++/// outcome, `factored`, `gen`, `vcopy` bits, engine, and, when factored, the
++/// same L, U and pivots and the same solve bits.
++fn expectTwins(a: *Solver, b: *Solver, ra: anyerror!void, rb: anyerror!void) !void {
++    if (ra) |_| try rb else |ea| try testing.expectError(ea, rb);
++    try testing.expectEqual(a.factored, b.factored);
++    try testing.expectEqual(a.gen, b.gen);
++    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a.vcopy), std.mem.sliceAsBytes(b.vcopy));
++    try testing.expect(std.meta.activeTag(a.engine) == std.meta.activeTag(b.engine));
++    if (!a.factored) return;
++    if (a.sparse()) |la| {
++        const lb = b.sparse().?;
++        try testing.expectEqualSlices(u32, la.pinv, lb.pinv);
++        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(la.lx.items), std.mem.sliceAsBytes(lb.lx.items));
++        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(la.ux.items), std.mem.sliceAsBytes(lb.ux.items));
++        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(la.udiag), std.mem.sliceAsBytes(lb.udiag));
++    }
++    var rhs: [64]f64 = undefined;
++    var xa: [64]f64 = undefined;
++    var xb: [64]f64 = undefined;
++    const n = a.n;
++    for (rhs[0..n], 0..) |*v, i| v.* = @as(f64, @floatFromInt(i % 7)) - 3;
++    a.solve(rhs[0..n], xa[0..n]);
++    b.solve(rhs[0..n], xb[0..n]);
++    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(xa[0..n]), std.mem.sliceAsBytes(xb[0..n]));
++}
++
++test "perstep: stageCombined then factor leaves vcopy, gen and the factors bitwise as combine, test and copy" {
++    const gpa = testing.allocator;
++    var prng = std.Random.DefaultPrng.init(0x5e9);
++    const r = prng.random();
++    for ([_]u32{ 1, 2, 5, 17, 40, 64 }) |n| for ([_]u32{ 0, 2, 6 }) |density| {
++        const p = try Pattern.init(gpa, r, n, density);
++        defer p.deinit(gpa);
++        const nnz = p.col_ptr[n];
++        var a = try Solver.init(gpa, n, p.col_ptr, p.row_idx, null, .{});
++        defer a.deinit();
++        var b = try Solver.init(gpa, n, p.col_ptr, p.row_idx, null, .{});
++        defer b.deinit();
++        const g = try gpa.alloc(f64, nnz);
++        defer gpa.free(g);
++        const c = try gpa.alloc(f64, nnz);
++        defer gpa.free(c);
++        const out = try gpa.alloc(f64, nnz);
++        defer gpa.free(out);
++        var alpha: f64 = 2.5;
++        fill(r, p, g, c);
++        for (0..48) |step| {
++            const plant: Plant = if (step == 0) .fresh else @enumFromInt(r.uintLessThan(u8, @typeInfo(Plant).@"enum".field_names.len));
++            const k = r.uintLessThan(usize, nnz);
++            switch (plant) {
++                .fresh => fill(r, p, g, c),
++                .same, .plain => {},
++                .one_g => g[k] += 0.25,
++                .alpha => alpha *= 1.5,
++                // -0 + alpha * -0 is -0, the next step's +0 compares equal:
++                // both paths skip and keep the -0 they factored.
++                .signed_zero, .unsigned_zero => if (offDiagonal(p)) |z| {
++                    g[z] = if (plant == .signed_zero) -0.0 else 0;
++                    c[z] = g[z];
++                },
++                .nan => g[k] = std.math.nan(f64),
++            }
++            // The reference: combine as `Circuit.combinePlanes`, then factor.
++            for (out, g, c) |*o, gv, cv| o.* = gv + alpha * cv;
++            const ra = a.factor(out, .{});
++            // The staged path, or the plain one a non-staging caller takes.
++            const rb = if (plant == .plain) b.factor(out, .{}) else blk: {
++                const v = (try b.stageCombined(g, c, alpha)).?;
++                try testing.expect(b.staged != .none);
++                break :blk b.factor(v, .{});
++            };
++            try testing.expect(b.staged == .none);
++            try expectTwins(&a, &b, ra, rb);
++            if (plant == .nan) fill(r, p, g, c);
++        }
++    };
++}
++
++test "perstep: stageCombined touches the values once where the separate passes touch them two or three times" {
++    const gpa = testing.allocator;
++    // The ring of `direct.zig`'s dropBypass test.
++    const col_ptr = [_]u32{ 0, 3, 6, 9, 12 };
++    const row_idx = [_]u32{ 0, 1, 3, 0, 1, 2, 1, 2, 3, 0, 2, 3 };
++    const g = [_]f64{ 4, 1, 1, 1, 4, 1, 1, 4, 1, 1, 1, 4 };
++    const c = [_]f64{ 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1 };
++    var s = try Solver.init(gpa, 4, &col_ptr, &row_idx, null, .{});
++    defer s.deinit();
++    var out: [12]f64 = undefined;
++    // A first factor, a repeat, and a step to a new alpha: the separate
++    // passes are a combine plus the copy, then the test, then the test and
++    // the copy; the staged pass is one each time.
++    for ([_]f64{ 2, 2, 3 }, [_]u64{ 1, 1, 1 }) |alpha, want| {
++        direct.test_passes.nnz = 0;
++        const v = (try s.stageCombined(&g, &c, alpha)).?;
++        try s.factor(v, .{});
++        try testing.expectEqual(want, direct.test_passes.nnz);
++    }
++    var t = try Solver.init(gpa, 4, &col_ptr, &row_idx, null, .{});
++    defer t.deinit();
++    for ([_]f64{ 2, 2, 3 }, [_]u64{ 1, 1, 2 }) |alpha, want| {
++        direct.test_passes.nnz = 0;
++        for (&out, g, c) |*o, gv, cv| o.* = gv + alpha * cv;
++        try t.factor(&out, .{});
++        // The combine above is the caller's pass, uncounted here.
++        try testing.expectEqual(want, direct.test_passes.nnz);
++    }
++    // Without a copy there is nothing to test against: nothing is staged.
++    s.dropBypass();
++    try testing.expect((try s.stageCombined(&g, &c, 2)) == null);
++}
+diff --git a/src/solver/root.zig b/src/solver/root.zig
+index 1a45347..4843731 100644
+--- a/src/solver/root.zig
++++ b/src/solver/root.zig
+@@ -40,6 +40,7 @@ pub const periodic_kernels = @import("kernels/periodic.zig");
+ 
+ test {
+     _ = @import("tests.zig");
++    _ = @import("perstep_tests.zig");
+     // In-file tests of the files the API reaches only through other files.
+     _ = @import("sparse_lu.zig");
+     _ = @import("lane/lu.zig");
+-- 
+2.43.0
+
