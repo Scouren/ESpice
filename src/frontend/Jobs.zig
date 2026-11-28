@@ -262,12 +262,17 @@ pub fn prepareLanguage(io: std.Io, lib: *const device.Library, sim_arena: Alloca
             .design = for (el.design.batches, 0..) |db, k| {
                 if (db.device == t) break @intCast(k);
             } else unreachable, // `build` binds the design's batches alone
-            .role = if (t == B.deviceType(.vsource)) .vsource else if (t == B.deviceType(.isource)) .isource else if (t == B.deviceType(.inductor) or t == B.deviceType(.vcvs)) .branch else .other,
+            .role = if (t == B.deviceType(.vsource)) .vsource else if (t == B.deviceType(.isource)) .isource else if (probed(t)) .branch else .other,
             .ports = lib.vtable(t).num_ports,
             .n_u = cb.n_u,
             .rows = cb.hooks.scatter_tapes(cb.ctx).rows,
             .ids = if (cb.hooks.original_ids) |ids| ids(cb.ctx) else &.{},
             .mult = d.resolve("m") orelse d.resolve("mfactor") orelse .none,
+            // The legacy pass probes a branch by its `flow(p,n)` unknown
+            // (net_devices.zig `internalRow`).
+            .branch = for (d.unknowns, 0..) |u, k| {
+                if (std.mem.eql(u8, u, "flowZ28pZ2cnZ29")) break @intCast(k);
+            } else null,
         };
     }
     const deck_out = try publish.publish(sim_arena, &deck, &el, .{ .n = circuit.n, .node_rows = node_rows, .batches = batches });
@@ -295,6 +300,16 @@ pub fn resolveQueries(arena: Allocator, prepared: *const Prepared, directive_tex
 }
 
 // ---- private ----
+
+/// Whether the legacy pass probes the branch of device type `t` beside the
+/// voltage sources': an inductor's, a vcvs's, a ccvs's and a
+/// voltage-output filter's (net_builder.zig `publish`: the L table, then
+/// `br`, which net_passive.zig and net_filters.zig fill).
+fn probed(t: device.DeviceType) bool {
+    const kinds = [_]device.DeviceType{ B.deviceType(.inductor), B.deviceType(.vcvs), B.deviceType(.ccvs), B.deviceType(.vcvs_laplace), B.deviceType(.vcvs_delay) };
+    std.debug.assert(kinds.len == 5);
+    return std.mem.findScalar(device.DeviceType, &kinds, t) != null;
+}
 
 /// Appends `found` to `diags.*` and logs each row with its file, line and
 /// column; fails with `ParseError` when one is an error.

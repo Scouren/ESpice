@@ -3,10 +3,10 @@
 //! (`esp/root.zig` `parse`) and the device table. Out: `Elaborated`:
 //! `core.Design`, `core.Plan`, `core.Report` and every problem as a
 //! `core.Diag` row. Stages, each run only when the ones before it found
-//! no error: `declare`, `template.compile`, `expand.expand`, then the
-//! analyses. The rows binding gives names are filled after binding
-//! (`publish.zig`). Until every statement is read, `Elaborated.unread`
-//! names the first one no stage reads yet.
+//! no error: `declare`, `template.compile`, `expand.expand`,
+//! `refs.resolve`, then the analyses. The rows binding gives names are
+//! filled after binding (`publish.zig`). Until every statement is
+//! read, `Elaborated.unread` names the first one no stage reads yet.
 //! Cites: docs/using/language.md "What is checked, and when" (what needs
 //! the whole deck is checked when the circuit is built), "Analyses"
 //! (`.op`, `.tran`); src/frontend/Jobs/analysis_time.zig `tranJob` and
@@ -22,6 +22,8 @@ const rows = @import("../esp/rows.zig");
 const declare = @import("declare.zig");
 const template = @import("template.zig");
 const expand = @import("expand.zig");
+const refs = @import("refs.zig");
+const filters = @import("filters.zig");
 const sources = @import("sources.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -50,7 +52,8 @@ pub const Elaborated = struct {
     /// `.option` that gives none of `xmu delmax tran_ceiling runlvl
     /// accurate fast`, an `.op` with neither `at=` nor `sweep=` and a
     /// `.tran` with none of `start= maxstep= uic sweep=`; an instance of
-    /// a `mutual`, `cccs`, `ccvs`, `bsource` or `tline`; an instance that
+    /// a `tline`, or of a `bsource` whose value is no `laplace`, `pole` or
+    /// `delay` form (`filters.filterOf`); an instance that
     /// gives an optional setting other than a source's `dc wave ac
     /// acphase` and a voltage source's `distof1 distof2`
     /// (`sources.reads`). `rows.none` when every statement is read.
@@ -83,8 +86,11 @@ pub fn elaborate(arena: Allocator, deck: *Deck, devices: anytype) Allocator.Erro
     const tm = try template.compile(arena, deck, &declared, devices);
     out.diags = try std.mem.concat(arena, core.Diag, &.{ out.diags, tm.diags.items });
     if (core.diag.hasError(out.diags)) return out;
-    const x = try expand.expand(expand.width, arena, deck, &declared, &tm, devices);
+    var x = try expand.expand(expand.width, arena, deck, &declared, &tm, devices);
     out.diags = try std.mem.concat(arena, core.Diag, &.{ out.diags, x.diags });
+    if (core.diag.hasError(out.diags)) return out;
+    const named = try refs.resolve(arena, deck, &x, devices);
+    out.diags = try std.mem.concat(arena, core.Diag, &.{ out.diags, named });
     if (core.diag.hasError(out.diags)) return out;
     out.design = x.design;
     out.design.tnom_c = o.tnom_c;
@@ -148,7 +154,8 @@ fn reads(deck: *const Deck, stmt: u32) bool {
     const i = deck.stmts.items(.row)[stmt];
     assert(kind == .instance);
     switch (deck.instances.items(.prim)[i]) {
-        .mutual, .cccs, .ccvs, .bsource, .tline => return false,
+        .tline => return false,
+        .bsource => return filters.filterOf(deck.settings(.bsource, i)) != null,
         inline else => |p| {
             const s = deck.settings(p, i);
             const info = @typeInfo(@TypeOf(s)).@"struct";

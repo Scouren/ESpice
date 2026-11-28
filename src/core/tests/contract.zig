@@ -36,6 +36,32 @@ test "design ids: widths and sentinels" {
     try testing.expectEqual(@as(u32, 0xffff_ffff), @backingInt(design.NodeId.none));
     try testing.expectEqual(@as(u16, 0xffff), @backingInt(design.ParamId.none));
     try testing.expectEqual(@as(u32, 0xffff_ffff), @backingInt(design.ModelId.none));
+    try testing.expectEqual(@as(usize, 4), @sizeOf(design.DeviceId));
+    try testing.expectEqual(@as(u32, 0xffff_ffff), @backingInt(design.DeviceId.none));
+}
+
+test "a batch's references: refs_per per instance, every column agrees" {
+    // Oracle: by hand. Two current-controlled sources of two shown pins,
+    // each naming one device: 2 names, 4 pins, 2 refs, count 2. A batch
+    // that names none keeps `refs_per` 0 and no refs.
+    const N = intern.Name;
+    const n0: N = @fromBackingInt(0);
+    const g = design.NodeId.ground;
+    const two: design.Batch = .{
+        .device = @fromBackingInt(0),
+        .pins_per = 2,
+        .refs_per = 1,
+        .names = &.{ n0, n0 },
+        .owners = &.{ 0, 0 },
+        .model = &.{ .none, .none },
+        .pins = &.{ g, g, g, g },
+        .first = &.{ 0, 0, 0 },
+        .refs = &.{ @fromBackingInt(3), @fromBackingInt(3) },
+    };
+    const plain: design.Batch = .{ .device = @fromBackingInt(1), .pins_per = 2 };
+    try testing.expectEqual(@as(u32, 2), two.count());
+    try testing.expectEqual(@as(u8, 0), plain.refs_per);
+    try testing.expectEqual(@as(usize, 0), plain.refs.len);
 }
 
 test "a batch's columns give its count, a design sums its batches" {

@@ -34,8 +34,11 @@ pub const Frame = struct {
 };
 
 /// A device as the catalog's `Descriptor` shows it: the fields and the
-/// method the elaborator reads. A key's ordinal is its place in `keys`.
+/// method the elaborator reads. A key's ordinal is its place in `keys`;
+/// an array's elements after its first are keys "", which no card names.
 pub const Fake = struct {
+    /// The model's name, "" for a row only its primitive selects.
+    name: []const u8 = "",
     primitive: []const u8,
     pins_shown: u8,
     pins_required: u8,
@@ -51,11 +54,16 @@ pub const Fake = struct {
     }
 };
 
-/// The tests' device table, rows 0 to 7. Every row that may take a
+/// The tests' device table, rows 0 to 15. Every row that may take a
 /// multiplier has one, so which devices take the product above them is
 /// decided by the expansion's rule alone: `vcvs` and `vsource` have an
 /// `mfactor` and still take none. `vccs` has its own `m`; `inductor`
-/// has neither, and shows three pins where it needs two.
+/// has neither, and shows three pins where it needs two. Rows 8 to 10
+/// show the pins select.zig leaves a current-controlled source and a
+/// mutual inductance (their hidden ones are `device.build`'s); rows 11 to
+/// 14 are the filter devices, by model name, with models/vcvs_laplace.va's
+/// nine-element arrays and vcvs_delay.va's `td`; row 15 the behavioural
+/// source.
 pub const fakes = [_]Fake{
     .{ .primitive = "resistor", .pins_shown = 2, .pins_required = 2, .keys = &.{ "r", "tc1", "mfactor" } },
     .{ .primitive = "capacitor", .pins_shown = 2, .pins_required = 2, .keys = &.{ "c", "mfactor" } },
@@ -65,6 +73,14 @@ pub const fakes = [_]Fake{
     .{ .primitive = "isource", .pins_shown = 2, .pins_required = 2, .keys = &.{ "dc", "mfactor" } },
     .{ .primitive = "inductor", .pins_shown = 3, .pins_required = 2, .keys = &.{"l"} },
     .{ .primitive = "tline", .pins_shown = 4, .pins_required = 4, .keys = &.{ "z0", "td", "f", "nl" } },
+    .{ .primitive = "cccs", .pins_shown = 2, .pins_required = 2, .keys = &.{ "gain", "m" } },
+    .{ .primitive = "ccvs", .pins_shown = 2, .pins_required = 2, .keys = &.{"gain"} },
+    .{ .primitive = "mutual", .pins_shown = 0, .pins_required = 0, .keys = &.{"k"} },
+    .{ .name = "vcvs_laplace", .primitive = "", .pins_shown = 4, .pins_required = 4, .keys = &laplace_keys },
+    .{ .name = "vccs_laplace", .primitive = "", .pins_shown = 4, .pins_required = 4, .keys = &laplace_keys },
+    .{ .name = "vcvs_delay", .primitive = "", .pins_shown = 4, .pins_required = 4, .keys = &.{ "gain", "td", "mfactor" } },
+    .{ .name = "vccs_delay", .primitive = "", .pins_shown = 4, .pins_required = 4, .keys = &.{ "gain", "td", "mfactor" } },
+    .{ .primitive = "bsource", .pins_shown = 2, .pins_required = 2, .keys = &.{"mfactor"} },
 };
 
 /// `fakes` with the source models' parameters on its `vsource` and
@@ -76,6 +92,10 @@ pub const sources = blk: {
     for (t[4..6]) |*row| row.keys = &source_keys;
     break :blk t;
 };
+
+/// The parameters of models/vcvs_laplace.va as the catalog numbers them:
+/// `gain` 0, `num` 1 to 9, `den` 10 to 18, then the multiplier.
+const laplace_keys = [_][]const u8{ "gain", "num", "", "", "", "", "", "", "", "", "den", "", "", "", "", "", "", "", "", "mfactor" };
 
 /// The parameters of models/vsource.va and isource.va, as declared.
 const source_keys = [_][]const u8{

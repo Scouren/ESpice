@@ -70,4 +70,6 @@ test {
     _ = @import("elab/expand_test.zig");
     _ = @import("elab/publish_test.zig");
     _ = @import("elab/sources_test.zig");
+    _ = @import("elab/refs_test.zig");
+    _ = @import("elab/filters_test.zig");
 }

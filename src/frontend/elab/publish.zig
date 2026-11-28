@@ -7,10 +7,10 @@
 //! `Report.probe_labels`, `card_names` and `card_models`, and the
 //! `core.Deck` each plan and report column lands in (`deckOf`, the one
 //! place that knows both shapes). The rules are the old pass's: the probes
-//! are the branch current of each voltage source, inductor and vcvs in the
-//! order they were bound, then every named node by row; the drive is the
-//! first voltage source bound; the output node is the design's last
-//! named node; each source has its binding row, with a voltage source's
+//! are the branch current of each voltage source, inductor, vcvs, ccvs
+//! and voltage-output filter in the order they were bound, then every
+//! named node by row; the drive is the first voltage source bound; the
+//! output node is the design's last named node; each source has its binding row, with a voltage source's
 //! distortion tones, and its AC row, `ac` at `acphase`, whose phasors add
 //! up to the AC drive. The sources of a pwl's tail are cards alone.
 //! Cites: src/frontend/Circuit/net_builder.zig `publish` (the probes,
@@ -41,8 +41,9 @@ const GROUND = core.GROUND;
 
 /// What the old pass recorded of a device's instances beside their card
 /// names: a voltage source's binding row, AC row and branch-current probe
-/// (`vsource`); an inductor's or a vcvs's probe (`branch`); a current
-/// source's binding row and AC row (`isource`).
+/// (`vsource`); an inductor's, a vcvs's, a ccvs's or a voltage-output
+/// filter's probe (`branch`); a current source's binding row and AC row
+/// (`isource`).
 pub const Role = enum(u8) { other, vsource, branch, isource };
 
 /// One batch of the bound circuit, in the order it was bound.
@@ -64,6 +65,10 @@ pub const Batch = struct {
     /// `mfactor`), `.none` without one: it scales a current source's AC
     /// row.
     mult: ParamId = .none,
+    /// Of a `vsource` or `branch` device: the place among an instance's
+    /// unknowns of the branch it is probed by, its `flow(p,n)`; null for
+    /// the one unknown after its ports, all it has.
+    branch: ?u32 = null,
 };
 
 /// What binding made of a design: how many rows, each design node's row
@@ -115,8 +120,9 @@ pub fn publish(arena: Allocator, deck: *const Deck, el: *Elaborated, bound: Boun
             tails += @intFromBool(src and plan.len == 0);
             if (src and plan.len == 0) continue;
             if (b.role == .vsource or b.role == .branch) {
-                assert(b.n_u == b.ports + 1);
-                const branch = b.rows[at[k] * b.n_u + b.ports];
+                assert(b.branch != null or b.n_u == b.ports + 1);
+                assert((b.branch orelse b.ports) < b.n_u);
+                const branch = b.rows[at[k] * b.n_u + (b.branch orelse b.ports)];
                 try probes.append(arena, branch);
                 try labels.append(arena, try std.mem.concat(arena, u8, &.{ "i(", name, ")" }));
             }
@@ -125,7 +131,7 @@ pub fn publish(arena: Allocator, deck: *const Deck, el: *Elaborated, bound: Boun
                 var end = k;
                 while (end + 1 < db.count() and ax_first[end + 2] == ax_first[end + 1]) end += 1;
                 const neg = db.pins[end * db.pins_per + 1];
-                try v.append(arena, .{ .name = name, .branch = b.rows[at[k] * b.n_u + b.ports], .pos = bound.node_rows[@backingInt(pins[0])], .neg = bound.node_rows[@backingInt(neg)], .ac = acOf(plan), .distof = .{ tone(plan[2..4]), tone(plan[4..6]) } });
+                try v.append(arena, .{ .name = name, .branch = b.rows[at[k] * b.n_u + (b.branch orelse b.ports)], .pos = bound.node_rows[@backingInt(pins[0])], .neg = bound.node_rows[@backingInt(neg)], .ac = acOf(plan), .distof = .{ tone(plan[2..4]), tone(plan[4..6]) } });
             }
             if (b.role == .isource) try i.append(arena, .{ .name = name, .pos = bound.node_rows[@backingInt(pins[0])], .neg = bound.node_rows[@backingInt(pins[1])], .m = multiplier(d, db, k, b.mult), .ac = acOf(plan) });
         }
