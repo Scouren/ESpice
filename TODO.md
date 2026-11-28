@@ -1,8 +1,8 @@
 # TODO: what is left, and exactly how to do it
 
 Written 2026-11-28 when the session paused. Branch `dev/netlist-language`, PR #267 into
-`dev/performance`. Read `README.md` in this directory first (goal, rules, decisions 1-10); this file
-is the plan from here. Delete it with `handoff/` at the swap.
+`dev/performance`. Read `handoff/README.md` first (goal, rules, decisions 1-10); this file is the plan
+from here. Delete it at the swap (E15), with `handoff/`.
 
 ## 1. State
 
@@ -15,10 +15,10 @@ is the plan from here. Delete it with `handoff/` at the swap.
 | E5 publish | done, pushed | spec 8a24d62, code 1cbe195..ecfa731 |
 | E6a sources and waves | done, pushed | spec 3d90ddc, code de13644, f710dc9 |
 | E6b-1 references and filters | done, pushed | spec 8296557, code a826ab6, 427ae8f, fix 62b72c6 |
-| **E6c ports** | **spec measured, review NOT done** | `spec/E6c-ports.md`, `spec/E6c/` |
-| E6b-2 behavioural tapes | not started | scope: `spec/E6b1-references.md` section 12 |
+| **E6c ports** | **spec measured, review NOT done** | `handoff/spec/E6c-ports.md`, `handoff/spec/E6c/` |
+| E6b-2 behavioural tapes | not started | scope: `handoff/spec/E6b1-references.md` section 12 |
 | E7 to E14 | not started | plan part 4 |
-| E4b conditional bodies, shrink pass | not started | `spec/E4-brief.md`; README section 8 |
+| E4b conditional bodies, shrink pass | not started | `handoff/spec/E4-brief.md`; `handoff/README.md` section 8 |
 | E15 swap | blocked (SPRack), needs the owner's go-ahead | plan part 5 |
 
 Measured at 62b72c6 (light, by the lead): core 162, elab 83, esp 99, lang 263, catalog 68; heavy (by the
@@ -33,14 +33,14 @@ written: read it first (`pull_request_read get_check_runs`), and fix any red bef
 1. **CI on 62b72c6.** Any red: a log agent extracts the failing tests; find the commit; fix red then
    green, one commit each, before anything else.
 2. **E6c ports: review, then implement.**
-   - Run an independent read-only review of `spec/E6c-ports.md` and `spec/E6c/` (the previous one was
+   - Run an independent read-only review of `handoff/spec/E6c-ports.md` and `handoff/spec/E6c/` (the previous one was
      stopped before it reported). Ask it: step 1 is a pure move (only the 9 respelled and 12 import lines
      differ; test name list unchanged); re-derive every expected value (port resistor `<source>#res`,
      r = z0, noisy 0; card ranks r=19, v=0, c=9 from net_builder's bucket order `vlifhwkabcdeg...`;
      lang_deck's port point 0.5, and 50/51 for a 1 ohm z0); the two in-phase fixes; that card order is
      unchanged for a deck without a port.
    - **Known gap to close in the review round:** the `.rank = @intCast(device.stageRank(t))` line in
-     `spec/E6c/step2/src/frontend/Jobs.zig` is shown red by no heavy run on its own (the combined
+     `handoff/spec/E6c/step2/src/frontend/Jobs.zig` is shown red by no heavy run on its own (the combined
      frontend-Jobs probe's row half fires first). Add one probe that changes only that line and one
      heavy `utest frontend-Jobs` run showing the port-first pair fail.
    - Then commit the spec's fixes, launch an implementer (prompt pattern: section 4), verify, push.
@@ -56,15 +56,15 @@ written: read it first (`pull_request_read get_check_runs`), and fix any red bef
 4. **E7 models, bins, modules** (plan part 4). Must also: delete the three KNOWN GAP (E7) rows
    (E3's two in `template_test.zig`, `root_test.zig`'s `include_lib`); exclude hfet1/hfet2's `m`
    (a knee parameter, not a multiplier) from `takesProduct`; add the old letters `d q j z m` to the
-   `m` product's set (README decision 9); the oracles `diode_iv`, `bjt_bias`, `cmos_inverter` hashes
+   `m` product's set (`handoff/README.md` decision 9); the oracles `diode_iv`, `bjt_bias`, `cmos_inverter` hashes
    moved here from E4.
 5. **E8 topology and shunts**, **E9 queries and start state** (may split DC/small-signal and
    time/periodic; carry `.option reltol=1e-4 temp=50` on its legacy-comparison decks: no differential
    covers `.option` values yet, E5 review), **E10 report** (`opvars` moved here from E5),
-   **E11 live values and variants**, **E12 statistics** (README decision 9: a global draw shared, a
+   **E11 live values and variants**, **E12 statistics** (`handoff/README.md` decision 9: a global draw shared, a
    local mismatch draw's sigma times 1/sqrt(m); E2's "For E12": a draw's site key names its defining
    global), **E13 runs**, **E14 MOSRA, worst case, optimisation**. One spec each, plan part 4.
-6. **Before the swap:** E4b conditional bodies (`spec/E4-brief.md`); a shrink pass over
+6. **Before the swap:** E4b conditional bodies (`handoff/spec/E4-brief.md`); a shrink pass over
    `src/frontend/elab/`; the guide sentences owed (E2 and E3 specs, "Guide sentences owed", plus
    `r=` needing a table time and `r=` past 64 points, E6a section owner); a map from old error names
    to new diagnostics for the 86 error-status corpus decks; another oracle for `select_agree`; the
@@ -72,7 +72,7 @@ written: read it first (`pull_request_read get_check_runs`), and fix any red bef
    spec lists in its section 9 (e.g. that `mfactor` defaults to 1 on every device the product
    reaches, and an inductor's `mfactor` binds as L/m).
 7. **E15 swap:** only with the owner's go-ahead, after SPRack writes the final language
-   (README section 7).
+   (`handoff/README.md` section 7).
 
 ## 3. The method each section followed (keep it)
 
@@ -92,7 +92,7 @@ written: read it first (`pull_request_read get_check_runs`), and fix any red bef
    once per finished section (a push cancels the running CI run: push when the section is done, not
    per commit).
 
-Decisions taken as spec author are in each spec's "Decisions" section and README section 6.
+Decisions taken as spec author are in each spec's "Decisions" section and `handoff/README.md` section 6.
 
 ## 4. This container's toolchain (it is lost with the container)
 
