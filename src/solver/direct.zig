@@ -80,6 +80,10 @@ pub const Knobs = struct {
     par: ?bool = null,
     /// `ESPICE_LU_PAR_STATS`: print the multicore refactor's admission.
     par_stats: bool = false,
+    /// `ESPICE_ND_ORDER`: nested dissection is a candidate order per block
+    /// of the LU, kept only where it predicts no more fill and at least an
+    /// eighth fewer flops (`order.Options.nd = .select`).
+    nd_order: bool = false,
 };
 
 /// Every way building a solver fails; nothing is left allocated after it.
@@ -335,7 +339,7 @@ pub const Solver = struct {
         if (self.q.len == 0) {
             const q = try gpa.alloc(u32, n);
             errdefer gpa.free(q);
-            try order_mod.order(n, self.col_ptr, self.row_idx, q, &ws);
+            try order_mod.orderWith(n, self.col_ptr, self.row_idx, q, &ws, .{ .nd = if (self.knobs.nd_order) .select else .off });
             self.q = q;
         }
         assert(self.q.len == n);

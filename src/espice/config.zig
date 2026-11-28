@@ -341,6 +341,7 @@ fn knobsFromEnv() analysis.Knobs {
     k.lu.no_bbd = isSet("ESPICE_NO_BBD");
     if (env("ESPICE_LU_PAR")) |v| k.lu.par = v.len > 0 and v[0] == '1';
     k.lu.par_stats = isSet("ESPICE_LU_PAR_STATS");
+    k.lu.nd_order = isSet("ESPICE_ND_ORDER");
     if (env("ESPICE_LANES")) |v| k.lanes = !std.mem.eql(u8, v, "0");
     k.hb_trace = isSet("ESPICE_HB_TRACE");
     k.no_qtape = isSet("ZP_NO_QTAPE");

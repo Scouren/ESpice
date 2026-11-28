@@ -482,6 +482,7 @@ pub fn nd(n: u32, col_ptr: []const u32, row_idx: []const u32, q: []u32, ws: *Ws,
 const testing = std.testing;
 const order_mod = @import("order.zig");
 const SparseLu = @import("sparse_lu.zig").SparseLu;
+const direct = @import("direct.zig");
 const Prediction = order_mod.Prediction;
 
 /// A CSC pattern with a full diagonal, owned by the test.
@@ -874,6 +875,34 @@ test "nd-order: N5 N2 LU on dissection-ordered grids passes the scaled-residual 
         std.debug.print("nd-order LU {d}x{d}x{d}: L+U={d} flops={d} lawn={e:.3}\n", .{ d[0], d[1], d[2], lu.li.items.len + lu.ui.items.len, want.flops, ratio });
         try testing.expect(ratio <= 30);
     }
+}
+
+test "nd-order: Knobs.nd_order makes the direct solver factor in the selected order" {
+    // Oracle: the ordering module. With the knob the solver's LU of the
+    // 200x200 grid holds exactly the entries `orderWith(.select)` predicts,
+    // and fewer than without the knob, where it holds AMD's.
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4e48);
+    var g = try edgesOf(gpa, .grid2, 200, 200, 1, prng.random());
+    defer g.e.deinit(gpa);
+    const p = try build(gpa, g.n, g.e.items, true);
+    defer p.deinit(gpa);
+    const vals = try laplace(gpa, p);
+    defer gpa.free(vals);
+    var entries: [2]usize = undefined;
+    for ([2]bool{ false, true }, &entries) |on, *count| {
+        var slv = try direct.Solver.init(gpa, p.n, p.col_ptr, p.row_idx, null, .{ .nd_order = on });
+        defer slv.deinit();
+        try slv.factor(vals, .{});
+        const lu = slv.sparse().?;
+        count.* = lu.li.items.len + lu.ui.items.len;
+    }
+    const q = try gpa.alloc(u32, p.n);
+    defer gpa.free(q);
+    _ = try orderInto(gpa, p, q, .{ .nd = .select });
+    const want = try predictOf(gpa, p, q);
+    try testing.expectEqual(2 * (want.l_entries - p.n), entries[1]);
+    try testing.expect(entries[1] < entries[0]);
 }
 
 test "nd-order: nd and orderWith on every slab too short fail with OutOfWorkspace, restore it and never write past it" {
