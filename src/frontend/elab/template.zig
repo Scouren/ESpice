@@ -353,6 +353,12 @@ const Compiler = struct {
                     inline for (comptime typed(p)) |pair| {
                         if (bitsIn(@field(s, pair[0]))) |bits| try c.key(devices, dev, stmt, 0, pair[1], bits);
                     }
+                    // A source with no wave parks its pulse's delay past every
+                    // stop, so the pulse it does not run makes no breakpoint
+                    // (the old pass: Circuit/net_publish.zig `resolvePulseDefaults`).
+                    if (comptime p == .vsource or p == .isource) if (s.wave == null) if (devices[dev].resolve("pulse_td")) |id| {
+                        try c.out.keys.append(c.arena, .{ .key = @backingInt(id), .number = 1e30 });
+                    };
                     for (0..s.rest.len) |k| {
                         const kv = deck.item(@TypeOf(s.rest), s.rest, @intCast(k));
                         try c.key(devices, dev, stmt, @backingInt(kv.key.n), deck.names.str(kv.key.n), kv.val.v);
@@ -504,9 +510,10 @@ pub fn diagAt(deck: *const Deck, code: core.diag.Code, stmt: u32, arg: u32) core
 // ---- private ----
 
 /// The typed settings of primitive `p` this file compiles: the
-/// language's key, then the device's. A source's and a reference's
-/// settings are read by the passes that own them. Asserts, when the
-/// file compiles, that each language key is a setting of the primitive.
+/// language's key, then the device's. A source's `dc` is one; its other
+/// settings and a reference's are read by the passes that own them.
+/// Asserts, when the file compiles, that each language key is a setting
+/// of the primitive.
 fn typed(comptime p: Primitive) []const [2][]const u8 {
     const pairs: []const [2][]const u8 = switch (p) {
         .resistor => &[_][2][]const u8{.{ "r", "r" }},
@@ -515,6 +522,7 @@ fn typed(comptime p: Primitive) []const [2][]const u8 {
         .vcvs => &[_][2][]const u8{.{ "gain", "gain" }},
         .vccs => &[_][2][]const u8{.{ "gm", "gain" }},
         .tline => &[_][2][]const u8{ .{ "z0", "z0" }, .{ "td", "td" }, .{ "f", "f" }, .{ "nl", "nl" } },
+        .vsource, .isource => &[_][2][]const u8{.{ "dc", "dc" }},
         else => &[_][2][]const u8{}, // else: no typed setting of this file's
     };
     for (pairs) |pair| {

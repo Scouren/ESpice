@@ -204,7 +204,7 @@ test "the top level is template 0: its nets, its instances, their pins and their
     // its key 1; rv is the global 2k = 2000; `m` on a resistor, which
     // declares no `m`, is `mfactor`, key 3; `gm` is the vccs's `gain`,
     // key 0, and its `m` the device's own, key 1; the tline's `z0` and
-    // `td` are keys 0 and 1. A source's `dc` is not this pass's.
+    // `td` are keys 0 and 1; the vsource's `dc` is its key 0.
     var g = try read(
         \\.global vdd
         \\.param rv = 2k
@@ -231,7 +231,7 @@ test "the top level is template 0: its nets, its instances, their pins and their
         \\e1 d2 (f2 gnd f1 g:vdd) 0:2
         \\g1 d3 (f2 gnd f0 f1) 0:4 1:3
         \\t1 d6 (f0 gnd f1 gnd) 0:50 1:7
-        \\v1 d4 (f0 gnd)
+        \\v1 d4 (f0 gnd) 0:1
         \\
     , try dump(a, &g.deck, &d.scope, &t));
     try testing.expectEqual(0, t.list.items(.height)[0]);
@@ -275,7 +275,7 @@ test "the docs twin `opamp_subckt`: the names its hierarchy flattens to, and eac
     , lines.items);
     try testing.expectEqualStrings(
         \\t0 top ports=0 locals=in inv out slots=
-        \\vin d4 (f0 gnd)
+        \\vin d4 (f0 gnd) 0:num
         \\r1 d0 (f0 f1) 0:1000
         \\r2 d0 (f1 f2) 0:10000
         \\x1 t1 (gnd f1 f2) 0:200000
