@@ -134,6 +134,10 @@ test "the docs twins `divider` and `rc_lowpass`: flat decks, one batch a device"
     // Oracle: the twins' text by hand. divider: V1 (in 0) dc=10V, R1
     // (in out) 1k, R2 (out 0) 3k; nets in, out. rc_lowpass: V1 dc=0, R1
     // 1k, C1 159nF on (out 0). A source's `dc` is the vsource's key 0.
+    // rc_lowpass's V1 runs a pulse, expanded over `testing.sources`, the
+    // table with the source models' fields: dc 0, waveform 1 (key 3),
+    // pulse_v1 0, v2 1, td 0, tr, tf, pw, per (keys 7 to 10: 1us, 1us,
+    // 5ms and 10ms, no whole numbers), phase 0 (sources.zig's layout).
     // A batch's writes are one run of `param`, in batch order and then
     // instance order: resistors first, rows 0 and 1, then V1's, row 2.
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -153,13 +157,17 @@ test "the docs twins `divider` and `rc_lowpass`: flat decks, one batch a device"
     try testing.expectEqualSlices(u32, &.{ 2, 3 }, x.design.batches[1].first);
     try testing.expectEqual(.none, x.design.batches[0].model[1]);
     var rc = try esp.parse(a, testing.io, .{ .path = "tests/lang/examples/rc_lowpass.esp" });
-    const y = try expandDeck(1, a, &rc);
+    const table = &@import("testing.zig").sources;
+    var rd = try declare.declare(a, &rc);
+    const rt = try template.compile(a, &rc, &rd, table);
+    try testing.expectEqual(0, rt.diags.items.len);
+    const y = try expand.expand(1, a, &rc, &rd, &rt, table);
     try testing.expectEqual(0, y.diags.len);
     try testing.expectEqualStrings(
         \\nodes 0 in out
         \\d0 r1 (in out) 0:1000
         \\d1 c1 (out 0) 0:num
-        \\d4 v1 (in 0) 0:0
+        \\d4 v1 (in 0) 0:0 3:1 4:0 5:1 6:0 7:num 8:num 9:num 10:num 11:0
         \\
     , try dump(a, &rc, y.design));
     try testing.expectApproxEqRel(@as(f64, 159e-9), valueOf(y.design, 1, 0, 0), 1e-12);

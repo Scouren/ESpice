@@ -7,7 +7,8 @@
 //! compare row for row: batches in the legacy bucket order of their
 //! device's letter, a node's row where a pin first meets it, an instance's
 //! internal unknowns right after its pins, a subcircuit instance's tag on
-//! every row its devices' pins touch.
+//! every row its devices' pins touch. An instance's list writes go to the
+//! binder with its number writes.
 //! Cites spec A2 (`core.Design`); spec D 2.2 items 1, 2 (c) and 6 (the
 //! binder over Design rows, a refusal's code); the legacy pass it numbers
 //! like: frontend/Circuit/net_builder.zig `build` (bucket order) and
@@ -31,6 +32,7 @@ const Builder = @import("Builder.zig");
 const Circuit = @import("Circuit.zig");
 const Library = @import("Library.zig");
 const Descriptor = @import("catalog/descriptor.zig").Descriptor;
+const List = @import("catalog/descriptor.zig").List;
 const NodeId = core.design.NodeId;
 const GROUND = core.GROUND;
 
@@ -72,7 +74,8 @@ const bucket_order = "vlifhwkabcdegjmnopqrstuxyz";
 /// `refusal` filled, at the first instance the binder refuses, having freed
 /// everything; on any error every `node_rows` entry is `no_row`. Asserts
 /// what the expansion (E4) guarantees and what a later section adds first:
-/// no model rows (E7), text or list writes (E6, E7) or tapes (E6); at most
+/// no model rows (E7), text writes (E7) or tapes (E6b); list writes of
+/// instances alone, in `core.Design`'s order; at most
 /// one batch per device type (a second would join the first's proto); every
 /// batch a built-in with no hidden pin and `pins_per` its shown pins;
 /// finite host values.
@@ -88,7 +91,12 @@ pub fn build(
 ) Error!Circuit {
     assert(node_rows.len == design.node_names.len and node_rows.len >= 1);
     assert(design.models.len == 0 and design.text_writes.len == 0);
-    assert(design.list_writes.len == 0 and design.tapes.len == 0);
+    assert(design.tapes.len == 0);
+    for (design.list_writes, 0..) |w, k| {
+        const before = if (k == 0) w else design.list_writes[k - 1];
+        assert(w.model == .none and w.batch < design.batches.len);
+        assert(before.batch < w.batch or (before.batch == w.batch and before.instance <= w.instance));
+    }
     const host: binder.Host = .{ .nom_temp_c = design.tnom_c, .reltol = tol.reltol, .abstol = tol.abstol, .vntol = tol.vntol, .gmin = tol.gmin };
     inline for (@typeInfo(binder.Host).@"struct".field_names) |f| assert(std.math.isFinite(@field(host, f)));
     for (design.batches, 0..) |x, k| for (design.batches[0..k]) |y| assert(x.device != y.device);
@@ -137,6 +145,9 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
     const col = try scratch.alloc(i32, vt.n_u);
     defer scratch.free(col);
     const proto = try b.protoOf(batch.device);
+    // The batch's list writes are one run, instance by instance.
+    var lw: usize = 0;
+    while (lw < design.list_writes.len and design.list_writes[lw].batch < i) lw += 1;
     for (0..count) |k| {
         const pins = batch.pins[k * batch.pins_per ..][0..batch.pins_per];
         // The connected pins lead; a pin left out is ground (deviceNodes).
@@ -145,7 +156,12 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
         for (pins[0..shown], nodes[0..shown]) |p, *row| row.* = try rowOf(b, design, names, node_rows, p);
         @memset(nodes[shown..d.num_ports], GROUND);
         const first = batch.first[k];
-        const card: binder.Card = .{ .param = design.param[first..batch.first[k + 1]], .value = design.value[first..batch.first[k + 1]], .pins = shown, .host = host };
+        const at = lw;
+        while (lw < design.list_writes.len and design.list_writes[lw].batch == i and design.list_writes[lw].instance == k) lw += 1;
+        const lists = try scratch.alloc(List, lw - at);
+        defer scratch.free(lists);
+        for (lists, design.list_writes[at..lw]) |*l, w| l.* = .{ .param = w.param, .values = design.list_values[w.values.start..][0..w.values.len] };
+        const card: binder.Card = .{ .param = design.param[first..batch.first[k + 1]], .value = design.value[first..batch.first[k + 1]], .lists = lists, .pins = shown, .host = host };
         var fail: binder.Fail = .{};
         Bind.bindInstance(d, vt, null, card, scratch, model, instance, null, &fail) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -162,6 +178,7 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
         try b.countCard(batch.device, "");
         try vt.proto_add(proto.ctx, b.gpa, model.ptr, instance.ptr, nodes.ptr).unwrap();
     }
+    assert(lw == design.list_writes.len or design.list_writes[lw].batch > i);
 }
 
 /// The row of design node `node`: a new row, labelled with its name, the

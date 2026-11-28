@@ -7,7 +7,9 @@
 //! the number its master knows it by with its value, a number or a tape
 //! over the template's parameter slots; and one `core.Diag` row per
 //! problem. Nothing is expanded here: an instance of a subcircuit is one
-//! row, whatever its body holds.
+//! row, whatever its body holds. A source's settings take the layout of
+//! `sources.zig`; each `.tran`'s step and stop are kept for the queries
+//! and the sources' defaults.
 //! Cites: docs/using/language.md "Subcircuits", "Parameters and
 //! functions" (a name is its own subcircuit's first, then the top
 //! level's), "Instances" (nodes in the master's port order); the old
@@ -30,6 +32,7 @@ const expr = @import("../esp/expr.zig");
 const prims = @import("../esp/schema_devices.zig");
 const globals = @import("globals.zig");
 const declare = @import("declare.zig");
+const sources = @import("sources.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Op = core.expr.Op;
@@ -116,7 +119,9 @@ pub const Key = struct {
     /// (`core.design.ParamId`). Of a subcircuit's instance, and of an own
     /// parameter: the parameter's slot, its row in the frame of parameter
     /// values every instance of the subcircuit has. Slots number the
-    /// header's parameters as written, then the body's. Or `multiplier`.
+    /// header's parameters as written, then the body's. Or `multiplier`;
+    /// or, of a source's instance, its plan value k as
+    /// `sources.aux_base + k`, which is no write of the device.
     key: u32,
     /// The value: the number; NaN with a `tape` when the value reads a
     /// slot of the template it stands in, a swept name or `temper`.
@@ -142,6 +147,8 @@ pub const Templates = struct {
     keys: std.MultiArrayList(Key) = .empty,
     /// Every problem, in the order the compile met them.
     diags: std.ArrayList(core.Diag) = .empty,
+    /// The step and the stop of each `.tran` statement, in `Declared.order`.
+    tran: std.ArrayList([2]f64) = .empty,
 };
 
 /// `Template.height` of a template an instance asked for that is not
@@ -349,16 +356,10 @@ const Compiler = struct {
         switch (inst.prim) {
             inline else => |p| {
                 const s = deck.settings(p, i);
-                if (p == .modelled) try c.bind(stmt, sub, s) else {
+                if (p == .modelled) try c.bind(stmt, sub, s) else if (p == .vsource or p == .isource) try c.source(devices, dev, stmt, p, s) else {
                     inline for (comptime typed(p)) |pair| {
                         if (bitsIn(@field(s, pair[0]))) |bits| try c.key(devices, dev, stmt, 0, pair[1], bits);
                     }
-                    // A source with no wave parks its pulse's delay past every
-                    // stop, so the pulse it does not run makes no breakpoint
-                    // (the old pass: Circuit/net_publish.zig `resolvePulseDefaults`).
-                    if (comptime p == .vsource or p == .isource) if (s.wave == null) if (devices[dev].resolve("pulse_td")) |id| {
-                        try c.out.keys.append(c.arena, .{ .key = @backingInt(id), .number = 1e30 });
-                    };
                     for (0..s.rest.len) |k| {
                         const kv = deck.item(@TypeOf(s.rest), s.rest, @intCast(k));
                         try c.key(devices, dev, stmt, @backingInt(kv.key.n), deck.names.str(kv.key.n), kv.val.v);
@@ -399,6 +400,88 @@ const Compiler = struct {
         const ordinal = id orelse return c.report(.unknown_parameter, stmt, name);
         const v = try c.value(stmt, bits) orelse return;
         try c.out.keys.append(c.arena, .{ .key = @backingInt(ordinal), .number = v.number, .tape = v.tape });
+    }
+
+    /// Appends the settings `s` of source statement `stmt`, an instance of
+    /// device row `dev`, in the layout of `sources.zig`. With a wave: `dc`
+    /// (0 when not given), `waveform`, each field of the wave (one left out
+    /// at its `sources.Field` value; an argument the device has no field
+    /// for is `unknown_parameter` when given), then `pulse_td` parked at
+    /// 1e30 for a wave that is no pulse. With none:
+    /// `dc` when given, and the parked `pulse_td`, so the pulse a source
+    /// does not run makes no breakpoint (the old pass: Circuit/
+    /// net_publish.zig `resolvePulseDefaults`). Then a current source's
+    /// `m`, the one other key a source takes (the old pass refused the
+    /// rest: net_waves.zig `refuseUnknownKey`); any other is
+    /// `unknown_parameter`. Last, the plan values, as `sources.aux_base +
+    /// k` keys.
+    fn source(c: *Compiler, devices: anytype, dev: u32, stmt: u32, comptime p: Primitive, s: prims.SpecOf(p)) Allocator.Error!void {
+        const deck = c.deck;
+        assert(p == .vsource or p == .isource);
+        assert(dev != rows.none);
+        if (s.wave) |w| {
+            try c.fixed(devices, dev, stmt, "dc", bitsIn(s.dc) orelse 0, 0);
+            try c.fixed(devices, dev, stmt, "waveform", 0, @floatFromInt(@backingInt(std.meta.activeTag(w)) + 1));
+            switch (w) {
+                .pwl => |pw| {
+                    try c.fixed(devices, dev, stmt, "pwl_len", 0, @floatFromInt(@min(pw.points.len, sources.pwl_cap)));
+                    try c.fixed(devices, dev, stmt, "pwl_td", bitsIn(pw.td) orelse 0, 0);
+                    try c.fixed(devices, dev, stmt, "pwl_repeat", bitsIn(pw.r) orelse 0, -1);
+                },
+                inline else => |call, tag| inline for (@typeInfo(@TypeOf(call)).@"struct".field_names, comptime sources.fieldsOf(tag, p == .isource)) |name, f| {
+                    const bits = bitsIn(@field(call, name)) orelse 0;
+                    if (f[0].len > 0) try c.fixed(devices, dev, stmt, f[0], bits, f[1]) else if (bits != 0) try c.report(.unknown_parameter, stmt, 0);
+                },
+            }
+            if (w != .pulse) try c.fixed(devices, dev, stmt, "pulse_td", 0, 1e30);
+        } else {
+            if (bitsIn(s.dc)) |bits| try c.key(devices, dev, stmt, 0, "dc", bits);
+            if (devices[dev].resolve("pulse_td")) |id| try c.out.keys.append(c.arena, .{ .key = @backingInt(id), .number = 1e30 });
+        }
+        for (0..s.rest.len) |k| {
+            const kv = deck.item(@TypeOf(s.rest), s.rest, @intCast(k));
+            const text = deck.names.str(kv.key.n);
+            if (p == .isource and std.mem.eql(u8, text, "m")) try c.key(devices, dev, stmt, @backingInt(kv.key.n), text, kv.val.v) else try c.report(.unknown_parameter, stmt, @backingInt(kv.key.n));
+        }
+        for ([_]?u32{ bitsIn(s.ac), bitsIn(s.acphase) }, 0..) |bits, k| {
+            if (bits) |b| try c.aux(stmt, @intCast(k), b, 0);
+        }
+        if (comptime p == .vsource) for ([_]?prims.Disto{ s.distof1, s.distof2 }, 0..) |tone, k| if (tone) |d| {
+            const slot: u32 = 2 + 2 * @as(u32, @intCast(k));
+            switch (d) {
+                .a => |pair| for ([_]u32{ pair.a.v, pair.b.v }, 0..) |b, q| try c.aux(stmt, slot + @as(u32, @intCast(q)), b, 0),
+                .b => |mag| for ([_]u32{ mag.v, 0 }, 0..) |b, q| try c.aux(stmt, slot + @as(u32, @intCast(q)), b, 0),
+            }
+        };
+        const w = s.wave orelse return;
+        if (w != .pwl) return;
+        for (0..w.pwl.points.len) |k| {
+            const pt = deck.item(@TypeOf(w.pwl.points), w.pwl.points, @intCast(k));
+            const slot = sources.aux_fixed + 2 * @as(u32, @intCast(k));
+            try c.aux(stmt, slot, pt.a.v, 0);
+            try c.aux(stmt, slot + 1, pt.b.v, 0);
+        }
+    }
+
+    /// Appends the write of device key `text` in a source's layout: the
+    /// value bits `bits`, or the number `absent` when `bits` is 0. A key
+    /// the device lacks is `unknown_parameter`.
+    fn fixed(c: *Compiler, devices: anytype, dev: u32, stmt: u32, text: []const u8, bits: u32, absent: f64) Allocator.Error!void {
+        assert(dev != rows.none);
+        assert(text.len > 0);
+        if (bits != 0) return c.key(devices, dev, stmt, 0, text, bits);
+        const id = devices[dev].resolve(text) orelse return c.report(.unknown_parameter, stmt, 0);
+        try c.out.keys.append(c.arena, .{ .key = @backingInt(id), .number = absent });
+    }
+
+    /// Appends plan value `slot` of source statement `stmt`: the value
+    /// bits `bits`, or the number `number` when `bits` is 0.
+    fn aux(c: *Compiler, stmt: u32, slot: u32, bits: u32, number: f64) Allocator.Error!void {
+        assert(c.deck.stmts.items(.kind)[stmt] == .instance);
+        assert(slot < multiplier - sources.aux_base);
+        if (bits == 0) return c.out.keys.append(c.arena, .{ .key = sources.aux_base + slot, .number = number });
+        const v = try c.value(stmt, bits) orelse return;
+        try c.out.keys.append(c.arena, .{ .key = sources.aux_base + slot, .number = v.number, .tape = v.tape });
     }
 
     /// Appends the settings `s` of an instance of the `.subckt`
@@ -489,6 +572,18 @@ pub fn compile(arena: Allocator, deck: *const Deck, declared: *Declared, devices
     try c.out.list.append(arena, .{ .stmt = rows.none });
     try c.template(devices, 0, 0);
     assert(c.out.list.items(.height)[0] <= depth_max);
+    // Each `.tran`'s step and stop: a time of 0 or less is out of range.
+    for (declared.order) |s| {
+        if (deck.stmts.items(.kind)[s] != rows.Kind.of(.tran)) continue;
+        const t = deck.row(.tran, s);
+        var both: [2]f64 = undefined;
+        for ([2]u32{ t.step.v, t.stop.v }, &both) |bits, *x| x.* = try declared.scope.number(bits) orelse blk: {
+            try c.report(declared.scope.refusal.code, s, declared.scope.refusal.arg);
+            break :blk 1;
+        };
+        if (!(both[0] > 0 and both[1] > 0)) try c.report(.out_of_range, s, 0);
+        try c.out.tran.append(arena, both);
+    }
     return c.out;
 }
 
@@ -510,8 +605,8 @@ pub fn diagAt(deck: *const Deck, code: core.diag.Code, stmt: u32, arg: u32) core
 // ---- private ----
 
 /// The typed settings of primitive `p` this file compiles: the
-/// language's key, then the device's. A source's `dc` is one; its other
-/// settings and a reference's are read by the passes that own them.
+/// language's key, then the device's. A source's are `Compiler.source`'s;
+/// a reference's are read by the pass that owns them.
 /// Asserts, when the file compiles, that each language key is a setting
 /// of the primitive.
 fn typed(comptime p: Primitive) []const [2][]const u8 {
@@ -522,7 +617,6 @@ fn typed(comptime p: Primitive) []const [2][]const u8 {
         .vcvs => &[_][2][]const u8{.{ "gain", "gain" }},
         .vccs => &[_][2][]const u8{.{ "gm", "gain" }},
         .tline => &[_][2][]const u8{ .{ "z0", "z0" }, .{ "td", "td" }, .{ "f", "f" }, .{ "nl", "nl" } },
-        .vsource, .isource => &[_][2][]const u8{.{ "dc", "dc" }},
         else => &[_][2][]const u8{}, // else: no typed setting of this file's
     };
     for (pairs) |pair| {

@@ -7,7 +7,7 @@
 //!
 //! Contents:
 //! - `pub const Frame`: `leaf`, `draw`
-//! - `pub const Fake`: `resolve`; `pub const fakes`
+//! - `pub const Fake`: `resolve`; `pub const fakes`, `pub const sources`
 //! - `pub fn words(a: std.mem.Allocator, s: *const globals.Scope, span: core.expr.Span) ![]const u8`
 
 const std = @import("std");
@@ -65,6 +65,26 @@ pub const fakes = [_]Fake{
     .{ .primitive = "isource", .pins_shown = 2, .pins_required = 2, .keys = &.{ "dc", "mfactor" } },
     .{ .primitive = "inductor", .pins_shown = 3, .pins_required = 2, .keys = &.{"l"} },
     .{ .primitive = "tline", .pins_shown = 4, .pins_required = 4, .keys = &.{ "z0", "td", "f", "nl" } },
+};
+
+/// `fakes` with the source models' parameters on its `vsource` and
+/// `isource` rows (rows 4 and 5): models/vsource.va's, in its order
+/// (isource.va's are the same names), then the multiplier. A key's
+/// ordinal is its place in this list.
+pub const sources = blk: {
+    var t = fakes;
+    for (t[4..6]) |*row| row.keys = &source_keys;
+    break :blk t;
+};
+
+/// The parameters of models/vsource.va and isource.va, as declared.
+const source_keys = [_][]const u8{
+    "dc",        "acmag",      "acphase",   "waveform",    "pulse_v1",    "pulse_v2", "pulse_td", "pulse_tr",
+    "pulse_tf",  "pulse_pw",   "pulse_per", "pulse_phase", "sin_vo",      "sin_va",   "sin_freq", "sin_td",
+    "sin_theta", "sin_phase",  "exp_v1",    "exp_v2",      "exp_td1",     "exp_tau1", "exp_td2",  "exp_tau2",
+    "pwl_times", "pwl_values", "pwl_len",   "pwl_repeat",  "pwl_td",      "sffm_vo",  "sffm_va",  "sffm_fm",
+    "sffm_mdi",  "sffm_fc",    "sffm_td",   "sffm_phasem", "sffm_phasec", "am_va",    "am_vo",    "am_mf",
+    "am_fc",     "am_td",      "am_phasec", "am_phases",   "am_off",      "mfactor",
 };
 
 /// The rows `span` of `s.kept` as words separated by blanks: a constant

@@ -247,6 +247,8 @@ test "the docs twin `opamp_subckt`: the names its hierarchy flattens to, and eac
     // rows 0 to 2, its locals int, p1, drv rows 3 to 5; a0, fp, rout are
     // slots 0 to 2 with defaults 100k, 10, 10. `gain=a0` is `slot0`;
     // r = 1/(2*3.14159265*fp*1u) keeps its rows with fp as `slot1`.
+    // VIN's `ac=1` is no write of the device: its plan value 0, the key
+    // `sources.aux_base` (65536).
     // Oracle 3: exact arithmetic. X1 sets a0 = 200k, so its frame is
     // (200000, 10, 10): E1's gain is 200000, Ro is 10, C1 is 1uF = 1e-6
     // and R1 = 1/(6.2831853e-5) = 1e12/62831853 = 15915.494327375638...
@@ -275,7 +277,7 @@ test "the docs twin `opamp_subckt`: the names its hierarchy flattens to, and eac
     , lines.items);
     try testing.expectEqualStrings(
         \\t0 top ports=0 locals=in inv out slots=
-        \\vin d4 (f0 gnd) 0:num
+        \\vin d4 (f0 gnd) 0:num 65536:1
         \\r1 d0 (f0 f1) 0:1000
         \\r2 d0 (f1 f2) 0:10000
         \\x1 t1 (gnd f1 f2) 0:200000
