@@ -1,0 +1,202 @@
+//! Names to rows: once the design is bound, what the analysis and the
+//! output read by row is filled in from the names the deck uses, and the
+//! plan and the report are copied into the old front end's `core.Deck`,
+//! so both run a deck in the language as they run one today. In: the
+//! elaborated deck and what binding made of it, as plain rows (`Bound`).
+//! Out: `Plan.sources`, `Plan.record.probes` and `probe_labels`,
+//! `Report.probe_labels`, `card_names` and `card_models`, and the
+//! `core.Deck` each plan and report column lands in (`deckOf`, the one
+//! place that knows both shapes). The rules are the old pass's: the probes
+//! are the branch current of each voltage source, inductor and vcvs in the
+//! order they were bound, then every named node by row; the drive is the
+//! first voltage source bound; the output node is the design's last node;
+//! each source has its binding row and its AC row.
+//! Cites: src/frontend/Circuit/net_builder.zig `publish` (the probes,
+//! `output_node`), net_card.zig:100-178 (the V and I tables, the drive,
+//! the AC rows), Jobs/prepared_deck.zig `frozenIndices` and `portCounts`,
+//! and Jobs.zig `plan` (every deck field), which this replaces when the
+//! old path goes.
+//!
+//! Contents:
+//! - `pub const Role = enum(u8)`
+//! - `pub const Batch = struct`, `pub const Bound = struct`
+//! - `pub fn publish(arena: Allocator, deck: *const Deck, el: *Elaborated, bound: Bound) Allocator.Error!core.Deck`
+
+const std = @import("std");
+const core = @import("core");
+const rows = @import("../esp/rows.zig");
+const root = @import("root.zig");
+const assert = std.debug.assert;
+const Allocator = std.mem.Allocator;
+const Deck = rows.Deck;
+const Elaborated = root.Elaborated;
+const CardRef = core.query.CardRef;
+const AcSource = core.query.Sens.AcSource;
+const ParamId = core.design.ParamId;
+const GROUND = core.GROUND;
+
+/// What the old pass recorded of a device's instances beside their card
+/// names: a voltage source's binding row, AC row and branch-current probe
+/// (`vsource`); an inductor's or a vcvs's probe (`branch`); a current
+/// source's binding row and AC row (`isource`).
+pub const Role = enum(u8) { other, vsource, branch, isource };
+
+/// One batch of the bound circuit, in the order it was bound.
+pub const Batch = struct {
+    /// The design batch it binds: a design has one per device.
+    design: u32,
+    role: Role,
+    /// Its device's ports, and its unknowns per instance, ports first; a
+    /// `vsource` or `branch` device has one more, its branch.
+    ports: u32,
+    n_u: u32,
+    /// Its unknowns' rows: those of the instance at bound place q are
+    /// `rows[q * n_u ..][0..n_u]`.
+    rows: []const u32,
+    /// The design instance at each bound place, when binding reordered
+    /// the batch (`Hooks.original_ids`); empty when it kept the order.
+    ids: []const u32 = &.{},
+    /// The ordinal an instance's multiplier is written to (`m`, else
+    /// `mfactor`), `.none` without one: it scales a current source's AC
+    /// row.
+    mult: ParamId = .none,
+};
+
+/// What binding made of a design: how many rows, each design node's row
+/// (`node_rows[i]`, ground's row 0) and the batches in bound order.
+pub const Bound = struct {
+    n: u32,
+    node_rows: []const u32,
+    batches: []const Batch,
+};
+
+/// Fills the columns of `el.plan` and `el.report` that name a row of
+/// `bound`, then returns the `core.Deck` of every plan and report column.
+/// `el` is the elaboration of `deck` with no error row; the deck shares
+/// their slices and `arena`'s, which must outlive it. Fails only with
+/// `OutOfMemory`.
+pub fn publish(arena: Allocator, deck: *const Deck, el: *Elaborated, bound: Bound) Allocator.Error!core.Deck {
+    const d = &el.design;
+    assert(bound.node_rows.len == d.node_names.len and bound.node_rows[0] == GROUND);
+    assert(bound.batches.len == d.batches.len);
+    var cards: std.ArrayList(CardRef) = .empty;
+    var probes: std.ArrayList(u32) = .empty;
+    var labels: std.ArrayList([]const u8) = .empty;
+    var v: std.MultiArrayList(struct { name: []const u8, branch: u32, pos: u32, neg: u32 }) = .empty;
+    var i: std.MultiArrayList(struct { name: []const u8, pos: u32, neg: u32, m: f64 }) = .empty;
+    const ports = try arena.alloc(u32, bound.batches.len);
+    for (bound.batches, ports) |b, *p| {
+        const db = d.batches[b.design];
+        // The bound place of each design instance (prepared_deck.zig `frozenIndices`).
+        const at = try arena.alloc(u32, db.count());
+        for (at, 0..) |*x, k| x.* = @intCast(k);
+        for (b.ids, 0..) |id, q| at[id] = @intCast(q);
+        p.* = b.ports;
+        assert(b.rows.len == @as(usize, db.count()) * b.n_u);
+        for (0..db.count()) |k| {
+            const name = deck.names.str(db.names[k]);
+            const pins = db.pins[k * db.pins_per ..][0..db.pins_per];
+            try cards.append(arena, .{ .type = db.device, .index = at[k], .name = name });
+            if (b.role == .vsource or b.role == .branch) {
+                assert(b.n_u == b.ports + 1);
+                const branch = b.rows[at[k] * b.n_u + b.ports];
+                try probes.append(arena, branch);
+                try labels.append(arena, try std.mem.concat(arena, u8, &.{ "i(", name, ")" }));
+                if (b.role == .vsource) try v.append(arena, .{ .name = name, .branch = branch, .pos = bound.node_rows[@backingInt(pins[0])], .neg = bound.node_rows[@backingInt(pins[1])] });
+            }
+            if (b.role == .isource) try i.append(arena, .{ .name = name, .pos = bound.node_rows[@backingInt(pins[0])], .neg = bound.node_rows[@backingInt(pins[1])], .m = multiplier(d, db, k, b.mult) });
+        }
+    }
+    // Every named node, by row.
+    const named = try arena.alloc([]const u8, bound.n);
+    @memset(named, "");
+    for (d.node_names[1..], bound.node_rows[1..]) |n, r| {
+        assert(r != GROUND and r < bound.n); // the expansion makes a node where a pin meets it
+        named[r] = deck.names.str(n);
+    }
+    for (named[1..], 1..) |label, r| if (label.len != 0) {
+        try probes.append(arena, @intCast(r));
+        try labels.append(arena, try std.mem.concat(arena, u8, &.{ "v(", label, ")" }));
+    };
+    // The AC rows: every voltage source drives its branch, then every
+    // current source its pins, by its multiplier; none has an `ac=` yet.
+    const ac = try arena.alloc(AcSource, v.len + i.len);
+    for (ac[0..v.len], v.items(.name), v.items(.branch)) |*a, n, br| a.* = .{ .name = n, .pos = GROUND, .neg = br, .re = 0, .im = 0, .unit = .{ 1, 0 } };
+    for (ac[v.len..], i.items(.name), i.items(.pos), i.items(.neg), i.items(.m)) |*a, n, pos, neg, m| a.* = .{ .name = n, .pos = pos, .neg = neg, .re = m * 0, .im = m * 0, .unit = .{ m, m * 0 } };
+    const distof = try arena.alloc([2]f64, v.len);
+    @memset(distof, .{ 0, 0 });
+    const drive = try arena.alloc(f64, 2 * @as(usize, bound.n));
+    @memset(drive, 0);
+    const s = &el.plan.sources;
+    s.source_node = if (v.len > 0) v.items(.pos)[0] else GROUND;
+    s.source_branch = if (v.len > 0) v.items(.branch)[0] else GROUND;
+    s.output_node = bound.node_rows[bound.node_rows.len - 1];
+    s.ac_drive = drive;
+    s.bindings = .{ .v_names = v.items(.name), .i_names = i.items(.name), .v_branches = v.items(.branch), .v_pos = v.items(.pos), .v_neg = v.items(.neg), .i_pos = i.items(.pos), .i_neg = i.items(.neg), .v_distof1 = distof, .v_distof2 = distof, .ports = &.{}, .ac_sources = ac };
+    el.plan.record.probes = probes.items;
+    el.plan.record.probe_labels = labels.items;
+    el.report.probe_labels = labels.items;
+    el.report.card_names = try .init(arena, cards.items);
+    el.report.card_models = try .init(arena, &.{});
+    return deckOf(&el.plan, &el.report, d.deviceCount(), cards.items, ports);
+}
+
+// ---- private ----
+
+/// The value instance `k` of design batch `b` writes to ordinal `ord`
+/// last; 1 when it writes none.
+fn multiplier(d: *const core.Design, b: core.design.Batch, k: usize, ord: ParamId) f64 {
+    assert(k < b.count());
+    assert(b.first[k] <= b.first[k + 1]);
+    var m: f64 = 1;
+    for (d.param[b.first[k]..b.first[k + 1]], d.value[b.first[k]..b.first[k + 1]]) |p, x| {
+        if (p == ord) m = x;
+    }
+    return m;
+}
+
+/// The old front end's deck of `plan` and `report`: each column copied to
+/// its field, and `n_devices`, `cards` and `emir_ports`, which have no
+/// column, as given. Slices are shared, not copied. `op_guess`, `warm_op`
+/// and `temper` keep their defaults: the session sets the first two, and
+/// `Plan.live` is not read before the sweeps are.
+fn deckOf(plan: *const core.Plan, report: *const core.Report, n_devices: u32, cards: []const CardRef, emir_ports: []const u32) core.Deck {
+    assert(plan.sources.bindings != null);
+    assert(report.probe_labels.len == plan.record.probes.len);
+    return .{
+        .probes = plan.record.probes,
+        .probe_labels = plan.record.probe_labels,
+        .source_node = plan.sources.source_node,
+        .source_branch = plan.sources.source_branch,
+        .output_node = plan.sources.output_node,
+        .ac_drive = plan.sources.ac_drive,
+        .title = report.title,
+        .n_devices = n_devices,
+        .ic = plan.start.ic,
+        .uic_ic = plan.start.uic_ic,
+        .nodeset = plan.start.nodeset,
+        .deck_tol = plan.defaults.tol,
+        .deck_temp = plan.defaults.temp_c,
+        .deck_method = plan.defaults.method,
+        .queries = plan.queries,
+        .bindings = plan.sources.bindings.?,
+        .cards = cards,
+        .card_names = report.card_names,
+        .ac_overrides = plan.sources.ac_overrides,
+        .noise_gaps = plan.admission.noise_gaps,
+        .topology = plan.admission.topology,
+        .measures = report.measures,
+        .variants = plan.variants,
+        .save_op = report.save_op,
+        .mosra = plan.mosra,
+        .stims = report.stims,
+        .soa = report.soa,
+        .opvars = plan.record.opvars,
+        .opvar_probes = plan.record.opvar_probes,
+        .opvar_labels = plan.record.opvar_labels,
+        .emir_ports = emir_ports,
+        .em_recovery = report.em_recovery,
+        .card_models = report.card_models,
+        .emir_file = report.emir_file,
+    };
+}
