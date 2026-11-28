@@ -477,6 +477,7 @@ test {
     _ = @import("rcreduce.zig");
     _ = @import("periodic_digital.zig");
     _ = @import("stepmachine.zig");
+    _ = @import("matex_nl.zig");
 }
 
 test "Problem: .lin format=touchstone writes <deck>.s2p beside the deck with the noise block" {

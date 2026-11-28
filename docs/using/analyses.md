@@ -466,6 +466,28 @@ Analysis`.
 .matex 1u 2m
 ```
 
+On a linear circuit two factorizations serve the whole run and only source
+corners and `tstep` bound the step. A circuit with a nonlinear device
+(diode, MOSFET, B source) runs the exponential Rosenbrock scheme exprb32
+instead: each step evaluates the devices once at the accepted point, once
+at a stage point and once for the sources, factors C + γG and G, and needs
+no Newton iteration. The step adapts to an embedded error estimate held to
+a quarter of `reltol·|v| + vntol` (`abstol` on a branch current) per unknown, and stays
+within `tstep` and the source corners. A source between corners is
+followed by its secant, so a `SIN` source is accurate to the `tstep` you
+give. `ZP_TRAN_STATS=1` prints the run's work counts (`matex-stats:`).
+
+A nonlinear `.matex` refuses what the scheme does not cover:
+
+- a charge that is nonlinear in the voltages (a diode `CJO`, MOSFET
+  intrinsic or Meyer capacitances): `MatexNonlinearCharge` at the first
+  step whose capacitance matrix moved;
+- delay lines, digital (`.v`) models, VPI, devices with Newton-iteration
+  history, and devices whose accepted-point state changes their currents
+  (event-driven switches): `MatexUnsupportedDevice`.
+
+Run `.tran` for those.
+
 ## Periodic steady state
 
 ### `.pss` { #pss }
