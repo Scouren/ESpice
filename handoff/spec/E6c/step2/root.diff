@@ -1,0 +1,20 @@
+--- a/src/device/root.zig
++++ b/src/device/root.zig
+@@ -6,7 +6,7 @@
+ //! Contents:
+ //! - `pub const abi`
+ //! - `pub const Builder`
+-//! - `pub const build`, `pub const Refusal`
++//! - `pub const build`, `pub const Refusal`, `pub const stageRank`
+ //! - `pub const Circuit`
+ //! - `pub const hdl_gpu`
+ //! - `pub const Library`
+@@ -39,6 +39,8 @@
+ pub const build = build_design.build;
+ /// Why `build` refused a design, and where.
+ pub const Refusal = build_design.Refusal;
++/// Where `build` stages a batch of a device type (build.zig).
++pub const stageRank = build_design.stageRank;
+ /// Every decl of `models`, in declaration order.
+ pub const catalog = cat.catalog;
+ /// Returns the binding name of a device type, or null.

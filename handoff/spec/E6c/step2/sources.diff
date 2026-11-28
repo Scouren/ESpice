@@ -1,0 +1,92 @@
+--- a/src/frontend/elab/sources.zig
++++ b/src/frontend/elab/sources.zig
+@@ -3,8 +3,9 @@
+ //! known. In: a source statement's typed settings. Out: its layout (the
+ //! device writes `dc`, `waveform`, the wave's fields and the parked pulse
+ //! delay, in that order; then its plan values, `ac`, `acphase`, the two
+-//! distortion tones and a pwl's points, as `aux_base + k` keys the
+-//! expansion keeps beside the instance); `finish`, the `.tran` defaults
++//! distortion tones, a pwl's points and a port's number, `z0` and band, as
++//! `aux_base + k` keys the expansion keeps beside the instance); `finish`,
++//! the `.tran` defaults
+ //! applied to one expanded instance's writes; and how a pwl past the
+ //! source models' 64 points splits into the sources of its tail. A wave's
+ //! keys map onto the device fields the old reader's positional arguments
+@@ -21,7 +22,7 @@
+ //! stop, 1e-9 and 1e30 without one).
+ //!
+ //! Contents:
+-//! - `pub const aux_base`, `pub const aux_fixed`, `pub const pwl_cap`, `pub const tran_default`
++//! - `pub const aux_base`, `pub const aux_fixed`, `pub const port_width`, `pub const port_max`, `pub const pwl_cap`, `pub const tran_default`
+ //! - `pub const Wave`, `pub const Field`, `pub fn fieldsOf(comptime w: Wave, comptime current: bool) []const Field`
+ //! - `pub const Shape = struct`: `prefix`, `auxWidth`, `segWrites`
+ //! - `pub fn shapeOf(deck: *const Deck, stmt: u32) ?Shape`
+@@ -44,13 +45,22 @@
+ /// `template.multiplier`. The expansion keeps each instance's plan
+ /// values in a run of its own: 0 `ac`, 1 `acphase`, 2 and 3 `distof1`'s
+ /// magnitude and phase, 4 and 5 `distof2`'s, then a pwl's points, time
+-/// then value (`aux_fixed + 2i`, `aux_fixed + 2i + 1`). One not given is
+-/// NaN.
++/// then value (`aux_fixed + 2i`, `aux_fixed + 2i + 1`), then a port's
++/// `port_width` values. One not given is NaN.
+ pub const aux_base: u32 = 1 << 16;
+ 
+ /// The plan values every source instance has before its pwl's points.
+ pub const aux_fixed: u32 = 6;
+ 
++/// The plan values a port source keeps last, after its pwl's points: its
++/// number, `z0` (50 Ω when not given), `hblin_h` (0) and `hblin_s` (1).
++pub const port_width: u32 = 4;
++
++/// The highest port number, and the largest `hblin_h` either way (the old
++/// pass: net_cards.zig `sourcePort`): the port list has one row per
++/// number up to the highest given.
++pub const port_max: u32 = 1024;
++
+ /// Points of the source models' pwl table, `pwl_times[0:63]`
+ /// (models/vsource.va:100, isource.va:103). A pwl with more continues in
+ /// the sources of its tail; the binder refuses a list past an array.
+@@ -82,6 +92,8 @@
+     /// A pwl's points and whether it gives `r=`; 0 and false otherwise.
+     points: u32 = 0,
+     repeat: bool = false,
++    /// A voltage source given `port=`.
++    port: bool = false,
+ 
+     /// The device writes the statement makes before its `m`: `dc`,
+     /// `waveform` and the wave's fields, then `pulse_td` for a wave that
+@@ -100,8 +112,8 @@
+     /// How many plan values one instance of the statement keeps.
+     pub fn auxWidth(s: Shape) u32 {
+         assert(s.points == 0 or s.wave == .pwl);
+-        assert(s.points < std.math.maxInt(u32) / 2 - aux_fixed);
+-        return aux_fixed + 2 * s.points;
++        assert(s.points < std.math.maxInt(u32) / 2 - aux_fixed - port_width);
++        return aux_fixed + 2 * s.points + if (s.port) port_width else 0;
+     }
+ 
+     /// The number writes of each source of the statement's pwl tail:
+@@ -147,7 +159,7 @@
+     switch (deck.instances.items(.prim)[i]) {
+         inline .vsource, .isource => |p| {
+             const s = deck.settings(p, i);
+-            var out: Shape = .{ .wave = if (s.wave) |w| std.meta.activeTag(w) else null, .current = p == .isource };
++            var out: Shape = .{ .wave = if (s.wave) |w| std.meta.activeTag(w) else null, .current = p == .isource, .port = p == .vsource and s.port != null };
+             if (s.wave) |w| switch (w) {
+                 .pwl => |pw| {
+                     out.points = pw.points.len;
+@@ -166,11 +178,10 @@
+ }
+ 
+ /// Whether the elaborator reads the optional setting `key` of primitive
+-/// `p` (root.zig `reads`). A source's `port`, `z0`, `hblin_*` and a
+-/// current source's `distof*` are not read yet: see E6a-sources.md
+-/// "Plan corrections".
++/// `p` (root.zig `reads`). A current source's `distof*` are not read yet:
++/// see E6a-sources.md "Plan corrections".
+ pub fn reads(comptime p: Primitive, comptime key: []const u8) bool {
+-    const read = [_][]const u8{ "dc", "wave", "ac", "acphase", "distof1", "distof2" };
++    const read = [_][]const u8{ "dc", "wave", "ac", "acphase", "distof1", "distof2", "port", "z0", "hblin_h", "hblin_s" };
+     const n: usize = switch (p) {
+         .vsource => read.len,
+         .isource => 4,

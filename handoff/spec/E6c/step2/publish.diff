@@ -1,0 +1,148 @@
+--- a/src/frontend/elab/publish.zig
++++ b/src/frontend/elab/publish.zig
+@@ -12,11 +12,15 @@
+ //! named node by row; the drive is the first voltage source bound; the
+ //! output node is the design's last named node; each source has its binding row, with a voltage source's
+ //! distortion tones, and its AC row, `ac` at `acphase`, whose phasors add
+-//! up to the AC drive. The sources of a pwl's tail are cards alone.
++//! up to the AC drive. The sources of a pwl's tail are cards alone. A
++//! port source's n+ is its z0 resistor's, outside it, and it is its
++//! number's `.sp` port, or the - leg of a balanced one; the resistor is
++//! no card and no device of the deck's count, the node behind it never
++//! the output node.
+ //! Cites: src/frontend/Circuit/net_builder.zig `publish` (the probes,
+ //! `output_node`), net_card.zig:100-178 (the V and I tables, the drive,
+ //! the AC rows, a tail's sources), net_cards.zig `sourceAc` and
+-//! `sourceDisto`, net_publish.zig `acExcitation`, Jobs/prepared_deck.zig `frozenIndices` and `portCounts`,
++//! `sourceDisto`, net_publish.zig `acExcitation` and `portList`, Jobs/prepared_deck.zig `frozenIndices` and `portCounts`,
+ //! and Jobs.zig `plan` (every deck field), which this replaces when the
+ //! old path goes.
+ //!
+@@ -65,6 +69,10 @@
+     /// `mfactor`), `.none` without one: it scales a current source's AC
+     /// row.
+     mult: ParamId = .none,
++    /// Where `device.build` staged it (`device.stageRank`): the batches
++    /// publish in this order, ties in bound order, the legacy pass's card
++    /// order. Range: under 64.
++    rank: u32 = 0,
+     /// Of a `vsource` or `branch` device: the place among an instance's
+     /// unknowns of the branch it is probed by, its `flow(p,n)`; null for
+     /// the one unknown after its ports, all it has.
+@@ -95,17 +103,41 @@
+     var cards: std.ArrayList(CardRef) = .empty;
+     var probes: std.ArrayList(u32) = .empty;
+     var labels: std.ArrayList([]const u8) = .empty;
+-    var v: std.MultiArrayList(struct { name: []const u8, branch: u32, pos: u32, neg: u32, ac: Ac, distof: [2][2]f64 }) = .empty;
++    var v: std.MultiArrayList(struct { name: []const u8, branch: u32, pos: u32, neg: u32, ac: Ac, distof: [2][2]f64, port: ?[4]f64 }) = .empty;
+     var i: std.MultiArrayList(struct { name: []const u8, pos: u32, neg: u32, m: f64, ac: Ac }) = .empty;
+     const ports = try arena.alloc(u32, bound.batches.len);
+     var tails: u32 = 0;
+-    for (bound.batches, ports) |b, *p| {
++    // The ports' z0 resistors (net_card.zig:116-120): their batch, the
++    // first `res[1]` of it, in the order of their sources, and the nodes
++    // behind them.
++    var res: [2]u32 = .{ rows.none, 0 };
++    const behind = try arena.alloc(bool, d.node_names.len);
++    @memset(behind, false);
++    for (d.batches, el.aux) |db, ax| if (ax.len > 0 and db.refs_per == 1) for (db.refs, 0..) |r, k| if (r != .none) {
++        var at = @backingInt(r);
++        // Bound: one pass per batch; the one whose run holds the id.
++        res[0] = for (d.batches, 0..) |rb, j| {
++            if (at < rb.count()) break @intCast(j);
++            at -= rb.count();
++        } else unreachable; // every id is below `deviceCount`
++        res[1] += 1;
++        behind[@backingInt(db.pins[k * db.pins_per])] = true;
++    };
++    var nth: u32 = 0;
++    // The batches in staging order: their bound order but for the
++    // resistors' proto, which a port makes early (Builder.zig `countCard`
++    // lists the legacy's cards as they stage).
++    const order = try arena.alloc(u32, bound.batches.len);
++    for (order, 0..) |*o, k| o.* = @intCast(k);
++    std.sort.insertion(u32, order, bound.batches, earlier);
++    for (order) |o| {
++        const b = bound.batches[o];
+         const db = d.batches[b.design];
+         // The bound place of each design instance (prepared_deck.zig `frozenIndices`).
+         const at = try arena.alloc(u32, db.count());
+         for (at, 0..) |*x, k| x.* = @intCast(k);
+         for (b.ids, 0..) |id, q| at[id] = @intCast(q);
+-        p.* = b.ports;
++        ports[o] = b.ports;
+         assert(b.rows.len == @as(usize, db.count()) * b.n_u);
+         const src = b.role == .vsource or b.role == .isource;
+         const ax: []const f64 = if (src) el.aux[b.design] else &.{};
+@@ -113,6 +145,7 @@
+         for (0..db.count()) |k| {
+             const name = deck.names.str(db.names[k]);
+             const pins = db.pins[k * db.pins_per ..][0..db.pins_per];
++            if (b.design == res[0] and k < res[1]) continue;
+             try cards.append(arena, .{ .type = db.device, .index = at[k], .name = name });
+             // A source of a pwl's tail keeps no plan value: a card alone,
+             // and no device of the deck's count (its statement's source is).
+@@ -131,7 +164,11 @@
+                 var end = k;
+                 while (end + 1 < db.count() and ax_first[end + 2] == ax_first[end + 1]) end += 1;
+                 const neg = db.pins[end * db.pins_per + 1];
+-                try v.append(arena, .{ .name = name, .branch = b.rows[at[k] * b.n_u + (b.branch orelse b.ports)], .pos = bound.node_rows[@backingInt(pins[0])], .neg = bound.node_rows[@backingInt(neg)], .ac = acOf(plan), .distof = .{ tone(plan[2..4]), tone(plan[4..6]) } });
++                const port = db.refs_per == 1 and db.refs[k] != .none;
++                const pos = if (port) d.batches[res[0]].pins[2 * nth] else pins[0];
++                assert(!port or d.batches[res[0]].pins[2 * nth + 1] == pins[0]);
++                nth += @intFromBool(port);
++                try v.append(arena, .{ .name = name, .branch = b.rows[at[k] * b.n_u + (b.branch orelse b.ports)], .pos = bound.node_rows[@backingInt(pos)], .neg = bound.node_rows[@backingInt(neg)], .ac = acOf(plan), .distof = .{ tone(plan[2..4]), tone(plan[4..6]) }, .port = if (port) plan[plan.len - sources.port_width ..][0..4].* else null });
+             }
+             if (b.role == .isource) try i.append(arena, .{ .name = name, .pos = bound.node_rows[@backingInt(pins[0])], .neg = bound.node_rows[@backingInt(pins[1])], .m = multiplier(d, db, k, b.mult), .ac = acOf(plan) });
+         }
+@@ -170,25 +207,46 @@
+             drive[bound.n + a.neg] += a.im;
+         }
+     }
+-    // The last net the deck names: a pwl tail's joints are named "".
++    // The `.sp` ports by number; a second source on one is its balanced
++    // port's - leg (net_publish.zig `portList`; `numbers.ports` refused
++    // a third and a gap).
++    var n_ports: usize = 0;
++    for (v.items(.port)) |p| n_ports = @max(n_ports, if (p) |q| @as(usize, @intFromFloat(q[0])) else 0);
++    const list = try arena.alloc(core.query.Port, n_ports);
++    @memset(list, .{ .node = GROUND, .branch = core.query.Port.no_branch });
++    for (v.items(.port), v.items(.pos), v.items(.neg), v.items(.branch)) |p, pos, neg, br| if (p) |q| {
++        const slot = &list[@as(usize, @intFromFloat(q[0])) - 1];
++        if (slot.branch != core.query.Port.no_branch) slot.balanced = .{ .node = pos, .neg = neg, .branch = br } else slot.* = .{ .node = pos, .branch = br, .z0 = q[1], .neg = neg, .band = .{ .harmonic = @intFromFloat(q[2]), .sign = @intFromFloat(q[3]) } };
++    };
++    for (list) |p| assert(p.branch != core.query.Port.no_branch);
++    // The last net the deck names: a pwl tail's joints are named "", and
++    // the node behind a port's resistor is the circuit's.
+     var last = bound.node_rows.len - 1;
+-    while (last > 0 and deck.names.str(d.node_names[last]).len == 0) last -= 1;
++    while (last > 0 and (deck.names.str(d.node_names[last]).len == 0 or behind[last])) last -= 1;
+     const s = &el.plan.sources;
+     s.source_node = if (v.len > 0) v.items(.pos)[0] else GROUND;
+     s.source_branch = if (v.len > 0) v.items(.branch)[0] else GROUND;
+     s.output_node = bound.node_rows[last];
+     s.ac_drive = drive;
+-    s.bindings = .{ .v_names = v.items(.name), .i_names = i.items(.name), .v_branches = v.items(.branch), .v_pos = v.items(.pos), .v_neg = v.items(.neg), .i_pos = i.items(.pos), .i_neg = i.items(.neg), .v_distof1 = distof[0..v.len], .v_distof2 = distof[v.len..], .ports = &.{}, .ac_sources = ac };
++    s.bindings = .{ .v_names = v.items(.name), .i_names = i.items(.name), .v_branches = v.items(.branch), .v_pos = v.items(.pos), .v_neg = v.items(.neg), .i_pos = i.items(.pos), .i_neg = i.items(.neg), .v_distof1 = distof[0..v.len], .v_distof2 = distof[v.len..], .ports = list, .ac_sources = ac };
+     el.plan.record.probes = probes.items;
+     el.plan.record.probe_labels = labels.items;
+     el.report.probe_labels = labels.items;
+     el.report.card_names = try .init(arena, cards.items);
+     el.report.card_models = try .init(arena, &.{});
+-    return deckOf(&el.plan, &el.report, d.deviceCount() - tails, cards.items, ports);
++    assert(nth == res[1]);
++    return deckOf(&el.plan, &el.report, d.deviceCount() - tails - res[1], cards.items, ports);
+ }
+ 
+ // ---- private ----
+ 
++/// Whether bound batch `a` staged before bound batch `b`: a lower rank.
++fn earlier(batches: []const Batch, a: u32, b: u32) bool {
++    assert(a < batches.len and b < batches.len);
++    assert(a != b);
++    return batches[a].rank < batches[b].rank;
++}
++
+ /// The AC row of a source from its plan values: `ac` (0) at `acphase` (1,
+ /// degrees, 0 when not given); a source with no `ac` drives nothing, its
+ /// unit 1 (net_cards.zig `sourceAc`).

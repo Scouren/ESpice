@@ -1,0 +1,454 @@
+//! The language path against the legacy path, one circuit through both:
+//! a deck in the ESPice language through `prepareLanguage` (the reader,
+//! the elaborator, `device.build`, `publish`) and its legacy twin through
+//! `prepare` and `build` (the front end that ships) give the same
+//! `Prepared`: the frozen circuit in every field the bound golden prints
+//! and more (build_agree.zig `expectSameCircuit`), and the deck in every
+//! field, part by part, numbers by their bits. A name compares as the
+//! legacy reader flattens it (`<letter>.<path>`, ngspice's) against the
+//! language's `<path>` (tools/flat_name.zig's rule). The docs twins divider
+//! and sources are copied byte for byte from docs/examples/*.sp and
+//! tests/lang/examples/*.esp, but for one `DC 0` (below); the other decks
+//! are written here,
+//! each from statements the elaborator reads, every number one both
+//! readers read exactly (a small whole mantissa times a power of ten).
+//! Oracle: the legacy path (a differential test); a refusal's row and
+//! place, and a statement nothing reads yet, by hand.
+
+const std = @import("std");
+const testing = std.testing;
+const core = @import("core");
+const device = @import("device");
+const input = @import("../Jobs.zig");
+const same = @import("build_agree.zig");
+
+/// docs/examples/divider.sp and tests/lang/examples/divider.esp.
+const divider_sp = "Voltage divider\n* A 10 V source across 1k over 3k.\nV1 in 0 DC 10\nR1 in out 1k\nR2 out 0 3k\n.op\n.end\n";
+const divider_esp = ".title \"Voltage divider\"\n// A 10 V source across 1k over 3k.\nV1 (in 0)  vsource  dc=10V\nR1 (in out) resistor r=1k\nR2 (out 0)  resistor r=3k\n.op\n";
+
+/// A hierarchy: docs/examples/opamp_subckt without its AC drive and its
+/// `.tf` and `.ac`, with R1 a number.
+const amp_sp =
+    \\hierarchy
+    \\.subckt amp inp inn out a0=100k rout=10
+    \\E1 int 0 inp inn {a0}
+    \\R1 int p1 15.9k
+    \\C1 p1 0 1u
+    \\E2 drv 0 p1 0 1
+    \\Ro drv out {rout}
+    \\.ends amp
+    \\VIN in 0 DC 0.1
+    \\R1 in inv 1k
+    \\R2 inv out 10k
+    \\X1 0 inv out amp a0=200k
+    \\RL out 0 10k
+    \\.op
+    \\.end
+    \\
+;
+const amp_esp =
+    \\.title "hierarchy"
+    \\.subckt amp (inp inn out) a0=100k rout=10 {
+    \\    E1 (int 0 inp inn) vcvs gain=a0
+    \\    R1 (int p1) resistor r=15.9k
+    \\    C1 (p1 0) capacitor c=1uF
+    \\    E2 (drv 0 p1 0) vcvs gain=1
+    \\    Ro (drv out) resistor r=rout
+    \\}
+    \\VIN (in 0) vsource dc=0.1V
+    \\R1 (in inv) resistor r=1k
+    \\R2 (inv out) resistor r=10k
+    \\X1 (0 inv out) amp a0=200k
+    \\RL (out 0) resistor r=10k
+    \\.op
+    \\
+;
+
+/// Every source and controlled source the elaborator reads, a current
+/// source with `m=`, an inductor and a capacitor, each node with a DC path.
+const flat_sp =
+    \\flat
+    \\V1 a 0 DC 2
+    \\I1 0 b 1m m=2
+    \\R1 a b 1k
+    \\R2 b 0 2k
+    \\L1 b c 1u
+    \\R3 c 0 1k
+    \\C1 c 0 1n
+    \\E1 e 0 b 0 3
+    \\RE e 0 1k
+    \\G1 0 g b 0 1m
+    \\RG g 0 1k
+    \\.op
+    \\.end
+    \\
+;
+const flat_esp =
+    \\.title "flat"
+    \\V1 (a 0) vsource dc=2V
+    \\I1 (0 b) isource dc=1mA m=2
+    \\R1 (a b) resistor r=1k
+    \\R2 (b 0) resistor r=2k
+    \\L1 (b c) inductor l=1uH
+    \\R3 (c 0) resistor r=1k
+    \\C1 (c 0) capacitor c=1nF
+    \\E1 (e 0 b 0) vcvs gain=3
+    \\RE (e 0) resistor r=1k
+    \\G1 (0 g b 0) vccs gm=1mS
+    \\RG (g 0) resistor r=1k
+    \\.op
+    \\
+;
+
+/// docs/examples/sources.sp and tests/lang/examples/sources.esp. A source
+/// with a wave and no DC value has `dc` 0 in the language (language.md
+/// "Sources"), where the old pass wrote the wave's value at t = 0 (0.5 for
+/// VS, 0 for the other three): the legacy twin spells `DC 0`, the rewrite
+/// a translator makes. A transient starts from the wave either way.
+const sources_sp = "Independent source waveforms\n* Each source drives its own 1k load, so every node shows its waveform.\nVP p 0 PULSE(0 1 1m 0.1m 0.1m 2m 5m)\nVS s 0 DC 0 SIN(0.5 0.5 1k)\nVW w 0 PWL(0 0 1m 1 3m 1 4m 0)\nVE e 0 EXP(0 1 1m 0.5m 3m 0.5m)\nIC 0 c DC 1m\nRP p 0 1k\nRS s 0 1k\nRW w 0 1k\nRE e 0 1k\nRC c 0 1k\n.tran 10u 5m\n.end\n";
+const sources_esp = ".title \"Independent source waveforms\"\n// Each source drives its own 1k load, so every node shows its waveform.\nVP (p 0) vsource wave=pulse(0, 1V, td=1ms, tr=0.1ms, tf=0.1ms, pw=2ms, per=5ms)\nVS (s 0) vsource wave=sin(0.5V, 0.5V, freq=1kHz)\nVW (w 0) vsource wave=pwl(points=[(0, 0), (1ms, 1V), (3ms, 1V), (4ms, 0)])\nVE (e 0) vsource wave=exp(0, 1V, td1=1ms, tau1=0.5ms, td2=3ms, tau2=0.5ms)\nIC (0 c) isource dc=1mA\nRP (p 0) resistor r=1k\nRS (s 0) resistor r=1k\nRW (w 0) resistor r=1k\nRE (e 0) resistor r=1k\nRC (c 0) resistor r=1k\n.tran stop=5ms step=10us\n";
+
+/// Every wave with what it leaves to the `.tran` defaults, an AC drive
+/// with a phase and both distortion tones, a
+/// pwl's `r=` and `td=`, a current sffm with `m=` and both phases, and a
+/// current AC drive. The legacy AM is ngspice's `AM(VO VMO VMA FM FC)`,
+/// which the old pass maps onto the model's order (net_sources.zig
+/// `amArgs`): VA = VMA, VO = VMO/VMA, OFF = VO. Every legacy card with a
+/// wave whose value at t = 0 is not 0 spells `DC 0`, the language's `dc`
+/// when not given. No deck here leans on an old-pass rule the guide
+/// overrules (E6a-sources.md 2.6): each such case has its own test in
+/// sources_test.zig.
+const waves_sp =
+    \\waves
+    \\V1 a 0 PULSE(0 1 0 0 0 100u)
+    \\V2 b 0 DC 0 SIN(500m 1 0 0 0 90)
+    \\V3 c 0 DC 0 EXP(1 0 0 0 100u)
+    \\V4 d 0 SFFM(0 1)
+    \\V5 e 0 AM(500m 1 1 1k 1meg)
+    \\V6 f 0 DC 1 AC 2 30 DISTOF1 500m 30 DISTOF2 250m
+    \\V7 g 0 DC 0 PWL(0 2 250u 1 500u 0) r=250u td=125u
+    \\I1 0 a DC 0 SFFM(0 1 4k 2 8k 90 30) m=3
+    \\I2 0 b DC 1m AC 1
+    \\R1 a 0 1k
+    \\R2 b 0 1k
+    \\R3 c 0 1k
+    \\R4 d 0 1k
+    \\R5 e 0 1k
+    \\R6 f 0 1k
+    \\R7 g 0 1k
+    \\.tran 1u 1m
+    \\.end
+    \\
+;
+const waves_esp =
+    \\.title "waves"
+    \\V1 (a 0) vsource wave=pulse(0, 1V, pw=100us)
+    \\V2 (b 0) vsource wave=sin(500mV, 1V, phase=90deg)
+    \\V3 (c 0) vsource wave=exp(1V, 0, td2=100us)
+    \\V4 (d 0) vsource wave=sffm(0, 1V)
+    \\V5 (e 0) vsource wave=am(1V, 1, fm=1kHz, fc=1MHz, off=500mV)
+    \\V6 (f 0) vsource dc=1V ac=2V acphase=30deg distof1=(500m, 30) distof2=250m
+    \\V7 (g 0) vsource wave=pwl(points=[(0, 2V), (250us, 1V), (500us, 0)], r=250us, td=125us)
+    \\I1 (0 a) isource m=3 wave=sffm(0, 1A, fm=4kHz, mdi=2, fc=8kHz, phasem=90, phasec=30)
+    \\I2 (0 b) isource dc=1mA ac=1A
+    \\R1 (a 0) resistor r=1k
+    \\R2 (b 0) resistor r=1k
+    \\R3 (c 0) resistor r=1k
+    \\R4 (d 0) resistor r=1k
+    \\R5 (e 0) resistor r=1k
+    \\R6 (f 0) resistor r=1k
+    \\R7 (g 0) resistor r=1k
+    \\.tran stop=1ms step=1us
+    \\
+;
+
+/// A current-controlled source of each kind on one voltage source (a
+/// chain of two 0 V sense branches), a mutual inductance, a laplace and a
+/// delay filter: written here in both languages (the language guide's
+/// SPICE column: `F1 p n Vsense gain`, `H1 p n Vsense r`, `K1 L1 L2 k`,
+/// `E1 p n LAPLACE a b num / den`, `E1 p n DELAY a b TD=`).
+const refs_sp =
+    \\refs
+    \\V1 a 0 DC 1
+    \\R1 a b 1k
+    \\R2 b 0 1k
+    \\F1 c 0 V1 2
+    \\R3 c 0 1k
+    \\H1 d 0 V1 500
+    \\R4 d 0 1k
+    \\L1 b e 1m
+    \\R5 e 0 1k
+    \\L2 f 0 4m
+    \\R6 f 0 1k
+    \\K1 L1 L2 0.5
+    \\E1 g 0 LAPLACE b 0 1 / 1 1m
+    \\R7 g 0 1k
+    \\G1 h 0 DELAY b 0 TD=1n
+    \\R8 h 0 1
+    \\.op
+    \\.end
+    \\
+;
+const refs_esp =
+    \\.title "refs"
+    \\V1 (a 0) vsource dc=1V
+    \\R1 (a b) resistor r=1k
+    \\R2 (b 0) resistor r=1k
+    \\F1 (c 0) cccs gain=2 probe=V1
+    \\R3 (c 0) resistor r=1k
+    \\H1 (d 0) ccvs r=500Ohm probe=V1
+    \\R4 (d 0) resistor r=1k
+    \\L1 (b e) inductor l=1mH
+    \\R5 (e 0) resistor r=1k
+    \\L2 (f 0) inductor l=4mH
+    \\R6 (f 0) resistor r=1k
+    \\K1 () mutual k=0.5 inductors=[L1, L2]
+    \\E1 (g 0) bsource v=laplace(v(b), num=[1], den=[1, 1ms])
+    \\R7 (g 0) resistor r=1k
+    \\G1 (h 0) bsource i=delay(v(b), td=1ns)
+    \\R8 (h 0) resistor r=1Ohm
+    \\.op
+    \\
+;
+
+/// A current-controlled source inside a subcircuit, twice: each instance
+/// senses its own source.
+const sensed_sp =
+    \\sensed
+    \\.subckt s p
+    \\Vs p q DC 0
+    \\Rs q 0 1k
+    \\Fs r 0 Vs 1
+    \\Rr r 0 1k
+    \\.ends s
+    \\V1 a 0 DC 1
+    \\X1 a s
+    \\X2 a s
+    \\.op
+    \\.end
+    \\
+;
+
+const sensed_esp =
+    \\.title "sensed"
+    \\.subckt s (p) {
+    \\    Vs (p q) vsource dc=0V
+    \\    Rs (q 0) resistor r=1k
+    \\    Fs (r 0) cccs gain=1 probe=Vs
+    \\    Rr (r 0) resistor r=1k
+    \\}
+    \\V1 (a 0) vsource dc=1V
+    \\X1 (a) s
+    \\X2 (a) s
+    \\.op
+    \\
+;
+
+/// Ports (language.md "Sources"; the legacy `portnum`, net_card.zig:
+/// 107-120): a plain source first, then a port with an AC drive, one with
+/// a band, and a balanced port, each port's z0 in series into its load.
+const ports_sp =
+    \\ports
+    \\V0 x 0 DC 1
+    \\R0 x 0 1k
+    \\V1 a 0 DC 1 AC 1 portnum 1 z0 50
+    \\R1 a 0 50
+    \\V2 b 0 DC 2 portnum 2 z0 75 hblin_h=1 hblin_s=-1
+    \\R2 b 0 1k
+    \\VP d 0 DC 0 portnum 3 z0 50
+    \\VN e 0 DC 0 portnum 3 z0 50
+    \\R3 d e 100
+    \\R4 d 0 1k
+    \\R5 e 0 1k
+    \\.op
+    \\.end
+    \\
+;
+const ports_esp =
+    \\.title "ports"
+    \\V0 (x 0) vsource dc=1V
+    \\R0 (x 0) resistor r=1k
+    \\V1 (a 0) vsource dc=1V ac=1V port=1 z0=50Ohm
+    \\R1 (a 0) resistor r=50Ohm
+    \\V2 (b 0) vsource dc=2V port=2 z0=75Ohm hblin_h=1 hblin_s=-1
+    \\R2 (b 0) resistor r=1k
+    \\VP (d 0) vsource dc=0 port=3 z0=50Ohm
+    \\VN (e 0) vsource dc=0 port=3 z0=50Ohm
+    \\R3 (d e) resistor r=100Ohm
+    \\R4 (d 0) resistor r=1k
+    \\R5 (e 0) resistor r=1k
+    \\.op
+    \\
+;
+
+/// A port first, and a capacitor, whose bucket (c) the legacy pass binds
+/// between the sources' (v) and the resistors' (r): its protos come
+/// resistor, source, capacitor, its cards source, capacitor, resistor
+/// (net_builder.zig `build`, Builder.zig `countCard`).
+const port_first_sp =
+    \\port first
+    \\V1 a 0 DC 1 portnum 1 z0 50
+    \\R1 a b 50
+    \\C1 b 0 1n
+    \\R2 b 0 1k
+    \\.op
+    \\.end
+    \\
+;
+const port_first_esp =
+    \\.title "port first"
+    \\V1 (a 0) vsource dc=1V port=1 z0=50Ohm
+    \\R1 (a b) resistor r=50Ohm
+    \\C1 (b 0) capacitor c=1nF
+    \\R2 (b 0) resistor r=1k
+    \\.op
+    \\
+;
+
+// ---- private ----
+
+/// The corpus deck tests/conformance/tests/netlist/tran/pwl_long.sp in
+/// both languages (`legacy` picks): a 151-point triangle on a voltage and
+/// a current source, past the source models' 64 points.
+fn pwlLong(a: std.mem.Allocator, legacy: bool) ![]const u8 {
+    var v: std.ArrayList(u8) = .empty;
+    var i: std.ArrayList(u8) = .empty;
+    for (0..151) |k| {
+        if (legacy) {
+            try v.print(a, " {d}n {d}", .{ k, k % 2 });
+            try i.print(a, " {d}n {d}m", .{ k, k % 2 });
+        } else {
+            try v.print(a, "{s}({d}ns, {d}V)", .{ if (k == 0) "" else ", ", k, k % 2 });
+            try i.print(a, "{s}({d}ns, {d}mA)", .{ if (k == 0) "" else ", ", k, k % 2 });
+        }
+    }
+    if (legacy) return std.fmt.allocPrint(a, "pwl long\nV1 a 0 PWL({s})\nR1 a 0 1k\nI1 0 b PWL({s})\nR2 b 0 1k\n.tran 100p 150n\n.end\n", .{ v.items[1..], i.items[1..] });
+    return std.fmt.allocPrint(a, ".title \"pwl long\"\nV1 (a 0) vsource wave=pwl(points=[{s}])\nR1 (a 0) resistor r=1k\nI1 (0 b) isource wave=pwl(points=[{s}])\nR2 (b 0) resistor r=1k\n.tran stop=150ns step=100ps\n", .{ v.items, i.items });
+}
+
+/// Fails unless `new` is `old` or `old` is the legacy reader's flattened
+/// form of it: the first byte where they differ starts a name piece
+/// (the text's start or after `(`) that `old` spells `<letter>.` and
+/// `new` does not, and the rest agrees.
+fn expectName(old: []const u8, new: []const u8) !void {
+    const at = std.mem.findDiff(u8, old, new) orelse return;
+    const flat = at + 2 < old.len and old[at + 1] == '.' and std.ascii.isAlphabetic(old[at]) and (at == 0 or old[at - 1] == '(');
+    if (!flat) return testing.expectEqualStrings(old, new);
+    try testing.expectEqualStrings(old[at + 2 ..], new[at..]);
+}
+
+/// Fails at the first part of `old` that `new` does not have: a number
+/// by its bits; a slice, an array, a struct, an optional and a union part
+/// by part; a string as a name (`expectName`); anything else by
+/// `expectEqual`.
+fn expectSame(comptime T: type, old: T, new: T) !void {
+    switch (@typeInfo(T)) {
+        .pointer => |p| if (p.size != .slice) {
+            try testing.expectEqual(old, new);
+        } else if (p.child == u8) {
+            try expectName(old, new);
+        } else {
+            try testing.expectEqual(old.len, new.len);
+            for (old, new) |o, n| try expectSame(p.child, o, n);
+        },
+        .array => |r| for (old, new) |o, n| try expectSame(r.child, o, n),
+        .@"struct" => |s| inline for (s.field_names, s.field_types) |name, F| try expectSame(F, @field(old, name), @field(new, name)),
+        .optional => |o| {
+            try testing.expectEqual(old == null, new == null);
+            if (old) |x| try expectSame(o.child, x, new.?);
+        },
+        .@"union" => {
+            try testing.expectEqual(std.meta.activeTag(old), std.meta.activeTag(new));
+            switch (old) {
+                inline else => |x, tag| try expectSame(@TypeOf(x), x, @field(new, @tagName(tag))),
+            }
+        },
+        .float => try testing.expectEqualSlices(u8, std.mem.asBytes(&old), std.mem.asBytes(&new)),
+        else => try testing.expectEqual(old, new),
+    }
+}
+
+/// Prepares `legacy` through the shipped front end and `lang` through
+/// `prepareLanguage`, and compares the two.
+fn agree(legacy: []const u8, lang: []const u8) !void {
+    var lib = try device.Library.init(testing.allocator);
+    defer lib.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const nl = try input.prepare(testing.io, a, .{ .bytes = .{ .data = legacy, .origin = "legacy.sp" } }, &.{});
+    var old = try input.build(&lib, a, a, nl);
+    defer old.deinit();
+    var diags: []const core.Diag = &.{};
+    var new = try input.prepareLanguage(testing.io, &lib, a, a, .{ .bytes = .{ .data = lang, .origin = "lang.esp" } }, &diags);
+    defer new.deinit();
+    try testing.expectEqual(0, diags.len);
+    try same.expectSameCircuit(&old.circuit, &new.circuit);
+    try expectSame(core.Deck, old.deck, new.deck);
+    try testing.expectEqual(0, old.runs.len + new.runs.len + old.sss.len + new.sss.len);
+    try testing.expect(old.tuner == null and new.tuner == null and old.tuning == null and new.tuning == null);
+}
+
+test "the docs twin divider prepares through the reader and the elaborator as through the legacy path" {
+    try agree(divider_sp, divider_esp);
+}
+
+test "a hierarchy prepares as its legacy twin: subcircuit rows, two vcvs branches, names by path" {
+    try agree(amp_sp, amp_esp);
+}
+
+test "every source the elaborator reads, an inductor and both voltage-controlled sources prepare as their legacy twin" {
+    try agree(flat_sp, flat_esp);
+}
+
+test "the docs twin sources prepares as its legacy twin: four waves, a current source, a plain .tran" {
+    try agree(sources_sp, sources_esp);
+}
+
+test "every wave and its .tran defaults, an AC drive with tones and a pwl's r and td prepare as their legacy twin" {
+    try agree(waves_sp, waves_esp);
+}
+
+test "a pwl past 64 points prepares as its legacy twin: its tail's sources in series and in parallel" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try agree(try pwlLong(a, true), try pwlLong(a, false));
+}
+
+test "two current-controlled sources on one source, a mutual inductance, a laplace and a delay filter prepare as their legacy twin" {
+    try agree(refs_sp, refs_esp);
+}
+
+test "a current-controlled source in each of two subcircuit instances senses its own instance's source, as its legacy twin" {
+    try agree(sensed_sp, sensed_esp);
+}
+
+test "three ports, one balanced and one with a band, prepare as their legacy twin: each z0 in series, its node, the port list" {
+    try agree(ports_sp, ports_esp);
+}
+
+test "a port first in the deck and a capacitor prepare as their legacy twin: the resistors' proto first, the cards in staging order" {
+    try agree(port_first_sp, port_first_esp);
+}
+
+test "a value a device refuses is a row at its statement; a statement no stage reads yet is NotElaborated" {
+    // Oracle: by hand. R1's r = 1e308*10 overflows to infinity, which no
+    // stage before binding refuses (the elaborator refuses NaN alone) and
+    // the binder refuses as not finite: one row `not_a_number` (5005) at
+    // R1's statement, after the reader's and the elaborator's none. A
+    // `.tran` with `uic` is read by no stage yet.
+    var lib = try device.Library.init(testing.allocator);
+    defer lib.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src = "V1 (a 0) vsource dc=1V\nR1 (a 0) resistor r=1e308*10\n.op\n";
+    var diags: []const core.Diag = &.{};
+    try testing.expectError(error.ParseError, input.prepareLanguage(testing.io, &lib, a, a, .{ .bytes = .{ .data = src, .origin = "bad.esp" } }, &diags));
+    try testing.expectEqual(1, diags.len);
+    try testing.expectEqual(core.diag.Code.not_a_number, diags[0].code);
+    try testing.expectEqual(std.mem.find(u8, src, "R1").?, diags[0].at);
+    const tran = "R1 (a 0) resistor r=1k\n.tran stop=1ms step=1us uic\n";
+    try testing.expectError(error.NotElaborated, input.prepareLanguage(testing.io, &lib, a, a, .{ .bytes = .{ .data = tran, .origin = "tran.esp" } }, &diags));
+}

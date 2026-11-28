@@ -1,5 +1,8 @@
 # Hand-off: ESPice's new frontend (read all of this before any command)
 
+**Resuming? Read `TODO.md` in this directory after this file: the state, the next steps in
+order, the method, and how to rebuild the toolchain in a container that cannot fetch GitHub tarballs.**
+
 This directory is a hand-off between two sessions. It is not part of the product:
 delete `handoff/` in the commit that makes the swap (section E15), or before PR #267 merges.
 

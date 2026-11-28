@@ -1,0 +1,128 @@
+--- a/src/frontend/elab/numbers.zig
++++ b/src/frontend/elab/numbers.zig
+@@ -9,13 +9,19 @@
+ //! instance (`Expanded.aux`); its wave's `.tran` defaults are applied to
+ //! each instance's numbers (`sources.finish`). `lists` makes a pwl's
+ //! points list writes, and one past the source models' table continues
+-//! in the sources of its tail, the instances after it.
+-//! Cites: the old pass this replaces: src/frontend/Circuit/net_waves.zig
+-//! `pwlTail`, net_sources.zig:158-170 (`r=`).
++//! in the sources of its tail, the instances after it. `ports` checks
++//! each port's number, `z0` and band, and the port list they make.
++//! Cites: docs/using/language.md "Sources" (a port); the old pass this
++//! replaces: src/frontend/Circuit/net_waves.zig `pwlTail`,
++//! net_sources.zig:158-170 (`r=`), net_cards.zig `sourcePort` (a port's
++//! ranges) and net_publish.zig `portList` (a second source on a number is
++//! the balanced port's - leg; a third, or a gap, is refused; ngspice
++//! vsrctemp.c:110-160).
+ //!
+ //! Contents:
+ //! - `pub fn values(x: *Expander, comptime W: comptime_int, stack: []lanes.Lanes(W)) Allocator.Error!void`
+ //! - `pub fn lists(x: *Expander, devices: anytype) Allocator.Error!void`
++//! - `pub fn ports(x: *Expander) Allocator.Error!void`
+ 
+ const std = @import("std");
+ const core = @import("core");
+@@ -81,6 +87,8 @@
+     for (x.cols, 0..) |c, m| {
+         if (c.names.len == 0) continue;
+         defer b += 1;
++        // A port's resistor has its source's statement and no plan value.
++        if (c.aux.len == 0) continue;
+         const d = &devices[m];
+         const ids = [_]?ParamId{ d.resolve("pwl_times"), d.resolve("pwl_values"), d.resolve("waveform"), d.resolve("pwl_len"), d.resolve("pwl_td") };
+         var k: u32 = 0;
+@@ -88,7 +96,7 @@
+         while (k < c.names.len) : (k += 1) {
+             const s = sources.shapeOf(x.deck, c.stmts[k]) orelse continue;
+             if (s.wave != .pwl) continue;
+-            const pts = c.aux[c.aux_first[k]..][sources.aux_fixed..s.auxWidth()];
++            const pts = c.aux[c.aux_first[k]..][sources.aux_fixed..][0 .. 2 * s.points];
+             const own = x.value[c.first[k]..c.first[k + 1]];
+             const segs = sources.segments(s.points);
+             if (s.repeat and !sources.repeats(pts, own[4], segs)) {
+@@ -119,13 +127,72 @@
+     }
+ }
+ 
++/// Appends a row of `x.diags` per problem of a port: `out_of_range` at
++/// its statement, once per statement, its argument the key. A number that
++/// is no whole number from 1 to `sources.port_max`, a `z0` not above 0,
++/// an `hblin_h` that is no whole number of at most `sources.port_max`
++/// either way and an `hblin_s` other than 1 and -1 are their keys'. A
++/// third source on one number, or a balanced port's second leg whose `z0`
++/// or n- (past a pwl's tail) differs from the first's, is `port`; with
++/// none of these, so is a number missing below the highest, at the
++/// source of the highest. A port source is a row its batch's `refs`
++/// names a resistor for; its last `sources.port_width` plan values are
++/// its number, `z0`, `hblin_h` and `hblin_s`. Run after `values`.
++pub fn ports(x: *Expander) Allocator.Error!void {
++    const max = sources.port_max;
++    // Per number: its legs, and the first leg's z0 and n-.
++    const legs = try x.arena.alloc(u8, max + 1);
++    const z0 = try x.arena.alloc(f64, max + 1);
++    const neg = try x.arena.alloc(core.design.NodeId, max + 1);
++    @memset(legs, 0);
++    const before = x.diags.items.len;
++    var top: u32 = 0;
++    var top_stmt: u32 = rows.none;
++    // Bound: one pass per source row with a port.
++    for (x.cols, x.pins_per) |c, pins| for (c.refs, 0..) |ref, k| {
++        if (ref == .none) continue;
++        const v = c.aux[c.aux_first[k + 1] - sources.port_width ..][0..sources.port_width];
++        const whole = [2]bool{ v[0] == @trunc(v[0]) and v[0] >= 1 and v[0] <= max, v[2] == @trunc(v[2]) and @abs(v[2]) <= max };
++        const bad: ?[]const u8 = if (!whole[0]) "port" else if (!(v[1] > 0)) "z0" else if (!whole[1]) "hblin_h" else if (@abs(v[3]) != 1) "hblin_s" else null;
++        if (bad) |key| {
++            try refuse(x, c.stmts[k], key);
++            continue;
++        }
++        var end = k;
++        while (end + 1 < c.names.len and c.aux_first[end + 2] == c.aux_first[end + 1]) end += 1;
++        const n: u32 = @intFromFloat(v[0]);
++        const at = c.pins[end * pins + 1];
++        legs[n] +|= 1;
++        if (legs[n] == 1) {
++            z0[n] = v[1];
++            neg[n] = at;
++        } else if (legs[n] > 2 or z0[n] != v[1] or neg[n] != at) try refuse(x, c.stmts[k], "port");
++        if (n > top) top_stmt = c.stmts[k];
++        top = @max(top, n);
++    };
++    assert(top <= max);
++    if (top > 0 and x.diags.items.len == before and std.mem.findScalar(u8, legs[1..top], 0) != null) try refuse(x, top_stmt, "port");
++}
++
+ // ---- private ----
+ 
++/// Appends `out_of_range` at statement `stmt`, the key `key` its
++/// argument, unless it is the row appended last: another instance of one
++/// statement.
++fn refuse(x: *Expander, stmt: u32, key: []const u8) Allocator.Error!void {
++    assert(key.len > 0);
++    const row = template.diagAt(x.deck, .out_of_range, stmt, @backingInt(try x.deck.names.intern(x.arena, key)));
++    const last = x.diags.getLastOrNull();
++    if (last == null or !std.meta.eql(last.?, row)) try x.diags.append(x.arena, row);
++    assert(x.diags.items.len >= 1);
++}
++
+ /// The writes of instance statement `j` of template `t`, for every
+ /// instance of `t` at once. A device's: each setting at its row of
+ /// `param` and `value`, a source's plan value into its instance's
+ /// `aux`; its multiplier times the product of those above it, or that
+-/// product as one more row; then a source's `sources.finish`. A
++/// product as one more row; a port's z0 as its resistor's `r`; then a
++/// source's `sources.finish`. A
+ /// subcircuit instance's: each setting into its slot of the child's
+ /// frame, and the product of the multipliers above the child, its own
+ /// `m` among them. A NaN is `not_a_number` at the statement, once.
+@@ -172,6 +239,10 @@
+     }
+     if (inst.master.kind == .template) return;
+     const c = x.cols[m];
++    // A port's resistor: its `r` is the port's z0 (`sources.port_width`).
++    if (x.shapes[j] != null and x.shapes[j].?.port) for (made) |k| {
++        x.value[x.cols[x.res.row].first[@backingInt(c.refs[k]) - x.res.base]] = c.aux[c.aux_first[k + 1] - sources.port_width + 1];
++    };
+     // A wave's time or frequency below 0 is `out_of_range`, once, its
+     // argument's name the row's `arg`.
+     var refused = false;
