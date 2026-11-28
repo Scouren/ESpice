@@ -7,8 +7,10 @@
 //!     loadModels: the HDL models the netlist includes, into the library
 //!     build:    per run, Circuit.bind -> plan
 //!
-//! `resolveQueries` plans analysis cards appended later. Leaves never
-//! import this file.
+//! `resolveQueries` plans analysis cards appended later. A deck in the
+//! ESPice language takes the reader and the elaborator instead
+//! (`prepareLanguage`): src/frontend/esp, src/frontend/elab, then
+//! `device.build`. Leaves never import this file.
 //! Cites: none (house pipeline; each stage file cites its sources).
 //!
 //! Contents:
@@ -24,6 +26,7 @@
 //! - `pub fn prepare(io: std.Io, session: Allocator, input: Source, live: []const []const u8) !netlist.Netlist`
 //! - `pub fn loadModels(io: std.Io, lib: *device.Library, session: Allocator, nl: netlist.Netlist, origin: []const u8, apps: []const []const u8) !void`
 //! - `pub fn build(lib: *const device.Library, sim_arena: Allocator, parse_arena: Allocator, nl: netlist.Netlist) !Prepared`
+//! - `pub fn prepareLanguage(io: std.Io, lib: *const device.Library, sim_arena: Allocator, scratch: Allocator, input: Source, diags: *[]const core.Diag) !Prepared`
 //! - `pub fn resolveQueries(arena: Allocator, prepared: *const Prepared, directive_text: []const u8) ![]const Job`
 
 const std = @import("std");
@@ -40,6 +43,12 @@ const prepared_deck = @import("Jobs/prepared_deck.zig");
 const prepared_opvars = @import("Jobs/prepared_opvars.zig");
 const prepared_soa = @import("Jobs/prepared_soa.zig");
 const prepared_temper = @import("Jobs/prepared_temper.zig");
+const esp = @import("esp/root.zig");
+const esp_rows = @import("esp/rows.zig");
+const elab = @import("elab/root.zig");
+const template = @import("elab/template.zig");
+const publish = @import("elab/publish.zig");
+const B = device.Builtins;
 const Job = requests.Query;
 const NO_NODE = analyses.NO_NODE;
 
@@ -204,6 +213,67 @@ pub fn build(lib: *const device.Library, sim_arena: Allocator, parse_arena: Allo
     return buildRun(lib, sim_arena, parse_arena, owned, .{});
 }
 
+/// Reads `input`, a deck in the ESPice language, through the reader and
+/// the elaborator, binds it with `device.build` and publishes it
+/// (elab/publish.zig): the path the frontend swap makes the only one;
+/// until then only tests, `Options.language` and `prepdump --lang` take
+/// it. Every slice of the result is `sim_arena`'s, the circuit too
+/// (`Prepared.deinit`), and it must outlive the result, as must `lib`;
+/// `scratch` holds what binding needs while it runs. `diags.*` is set to
+/// every problem found: the reader's, the elaborator's, then the
+/// binder's at the statement of the instance it refused; each is logged
+/// with its file, line and column. Fails with `ParseError` when one is an
+/// error, `NotElaborated` when a statement is one no stage of the
+/// elaborator reads yet (logged likewise), and with `device.build`'s
+/// `TooManyNodes`, its freeze errors and `OutOfMemory`.
+pub fn prepareLanguage(io: std.Io, lib: *const device.Library, sim_arena: Allocator, scratch: Allocator, input: Source, diags: *[]const core.Diag) !Prepared {
+    var deck = try esp.parse(sim_arena, io, switch (input) {
+        .file => |path| .{ .path = path },
+        .bytes => |b| .{ .path = b.origin, .bytes = b.data },
+    });
+    diags.* = &.{};
+    try logRows(sim_arena, &deck, diags, deck.diags.items);
+    var el = try elab.elaborate(sim_arena, &deck, &B.descriptors);
+    try logRows(sim_arena, &deck, diags, el.diags);
+    if (el.unread != esp_rows.none) {
+        const files = deck.files.slice();
+        const f = for (files.items(.first), files.items(.end), 0..) |first, end, k| {
+            if (first <= el.unread and el.unread < end) break k;
+        } else unreachable; // every statement is in one file's run
+        const line, const col = core.diag.lineCol(files.items(.bytes)[f], deck.stmts.items(.at)[el.unread]);
+        if (!@import("builtin").is_test) std.log.err("{s}:{d}:{d}: the elaborator does not read this statement yet", .{ files.items(.path)[f], line, col });
+        return error.NotElaborated;
+    }
+    const node_rows = try scratch.alloc(u32, el.design.node_names.len);
+    var refusal: device.Refusal = .{};
+    var circuit = device.build(sim_arena, scratch, lib, &el.design, &deck.names, el.plan.defaults.tol, node_rows, &refusal) catch |err| {
+        if (err != error.Refused) return err;
+        const at = el.stmts[refusal.batch][refusal.instance];
+        try logRows(sim_arena, &deck, diags, &.{template.diagAt(&deck, refusal.code, at, 0)});
+        unreachable; // every code a refusal carries is an error
+    };
+    errdefer circuit.deinit();
+    std.debug.assert(node_rows[0] == core.GROUND);
+    std.debug.assert(el.stmts.len == el.design.batches.len and circuit.batches.len == el.design.batches.len);
+    const batches = try scratch.alloc(publish.Batch, circuit.batches.len);
+    for (batches, circuit.batches, circuit.batch_types) |*b, cb, t| {
+        const d = &B.descriptors[@backingInt(t)];
+        b.* = .{
+            .design = for (el.design.batches, 0..) |db, k| {
+                if (db.device == t) break @intCast(k);
+            } else unreachable, // `build` binds the design's batches alone
+            .role = if (t == B.deviceType(.vsource)) .vsource else if (t == B.deviceType(.isource)) .isource else if (t == B.deviceType(.inductor) or t == B.deviceType(.vcvs)) .branch else .other,
+            .ports = lib.vtable(t).num_ports,
+            .n_u = cb.n_u,
+            .rows = cb.hooks.scatter_tapes(cb.ctx).rows,
+            .ids = if (cb.hooks.original_ids) |ids| ids(cb.ctx) else &.{},
+            .mult = d.resolve("m") orelse d.resolve("mfactor") orelse .none,
+        };
+    }
+    const deck_out = try publish.publish(sim_arena, &deck, &el, .{ .n = circuit.n, .node_rows = node_rows, .batches = batches });
+    return .{ .circuit = circuit, .deck = deck_out };
+}
+
 /// Resolves analysis cards appended to a built circuit. Topology and deck
 /// settings stay fixed; only the queries are allocated, in `arena`. Any card
 /// that is not an analysis, or a single-value `.temp`, is
@@ -225,6 +295,23 @@ pub fn resolveQueries(arena: Allocator, prepared: *const Prepared, directive_tex
 }
 
 // ---- private ----
+
+/// Appends `found` to `diags.*` and logs each row with its file, line and
+/// column; fails with `ParseError` when one is an error.
+fn logRows(arena: Allocator, deck: *const esp.Deck, diags: *[]const core.Diag, found: []const core.Diag) error{ OutOfMemory, ParseError }!void {
+    const before = diags.*.len;
+    diags.* = try std.mem.concat(arena, core.Diag, &.{ diags.*, found });
+    std.debug.assert(diags.*.len == before + found.len);
+    for (found) |d| {
+        if (@import("builtin").is_test) break;
+        const f = @backingInt(d.file);
+        const line, const col = core.diag.lineCol(deck.files.items(.bytes)[f], d.at);
+        const info = core.diag.info(d.code);
+        const path = deck.files.items(.path)[f];
+        if (info.severity == .err) std.log.err("{s}:{d}:{d}: E{d}: {s}", .{ path, line, col, @backingInt(d.code), info.title }) else std.log.warn("{s}:{d}:{d}: W{d}: {s}", .{ path, line, col, @backingInt(d.code), info.title });
+    }
+    if (core.diag.hasError(found)) return error.ParseError;
+}
 
 /// Reads every data file the deck names, relative to the deck's directory.
 fn loadData(io: std.Io, session: Allocator, foreign: []const netlist.Foreign, origin: []const u8) ![]const netlist.DataFile {
@@ -442,6 +529,7 @@ test {
     _ = prepared_soa;
     _ = prepared_temper;
     _ = @import("tests/build_agree.zig");
+    _ = @import("tests/elab_agree.zig");
     _ = @import("tests/builder.zig");
     _ = @import("tests/prepared.zig");
     _ = @import("tests/models.zig");

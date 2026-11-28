@@ -16,6 +16,9 @@
 //! evaluation is E4's (its own tests). A source that is no PULSE has its
 //! `pulse_td` parked at 1e30 by the legacy pass (Circuit/net_publish.zig
 //! `resolvePulseDefaults`); the design writes it, as E6 must.
+//!
+//! Contents:
+//! - `pub fn expectSameCircuit(old: *device.Circuit, new: *device.Circuit) !void`
 
 const std = @import("std");
 const testing = std.testing;
@@ -38,6 +41,59 @@ const Inst = struct {
 
 /// The model column of a batch: no model rows.
 const no_models: [8]design.ModelId = @splat(.none);
+
+/// Fails at the first field of the bound golden (`dumpBound`) where `new`
+/// differs from `old`, or at the first instance whose Model row, scalar
+/// fields or given bits differ (`expectSameRows`). Public for the
+/// language path's differential test (elab_agree.zig).
+pub fn expectSameCircuit(old: *device.Circuit, new: *device.Circuit) !void {
+    try old.countParams();
+    try new.countParams();
+    try testing.expectEqual(old.n, new.n);
+    try testing.expectEqual(old.nnz, new.nnz);
+    try testing.expectEqual(old.has_charge, new.has_charge);
+    try testing.expectEqual(old.has_state_q, new.has_state_q);
+    try testing.expectEqual(old.linear, new.linear);
+    try testing.expectEqual(old.needs_tran_op, new.needs_tran_op);
+    try testing.expectEqual(old.vpi == null, new.vpi == null);
+    try testing.expectEqualSlices(bool, old.current_row, new.current_row);
+    for (0..old.n) |i| try testing.expectEqualStrings(old.nodeName(@intCast(i)), new.nodeName(@intCast(i)));
+    try testing.expectEqualSlices(u32, old.col_ptr, new.col_ptr);
+    try testing.expectEqualSlices(u32, old.row_idx, new.row_idx);
+    try testing.expectEqualSlices(u32, old.diag_slots, new.diag_slots);
+    try testing.expectEqualSlices(u32, old.ac_dyn_slots, new.ac_dyn_slots);
+    try testing.expectEqualSlices(u32, old.param_starts, new.param_starts);
+    try testing.expectEqual(old.bbd == null, new.bbd == null);
+    if (old.bbd) |ob| {
+        const nb = new.bbd.?;
+        try testing.expectEqual(ob.coupling_start, nb.coupling_start);
+        try testing.expectEqual(ob.coupling_size, nb.coupling_size);
+        try testing.expectEqualSlices(core.numerics.BbdBlock, ob.blocks, nb.blocks);
+    }
+    try testing.expectEqualSlices(core.DeviceType, old.batch_types, new.batch_types);
+    for (old.batches, new.batches, old.batch_types) |ob, nb, bt| {
+        try testing.expectEqual(ob.count, nb.count);
+        try testing.expectEqual(ob.n_u, nb.n_u);
+        try testing.expectEqual(ob.has_charge, nb.has_charge);
+        try testing.expectEqual(ob.has_const_jacobian, nb.has_const_jacobian);
+        try testing.expectEqual(ob.digital, nb.digital);
+        try testing.expectEqualSlices(u32, ob.hooks.scatter_tapes(ob.ctx).rows, nb.hooks.scatter_tapes(nb.ctx).rows);
+        const ol = try ob.hooks.param_layout.?(ob.ctx).unwrap();
+        const nl = try nb.hooks.param_layout.?(nb.ctx).unwrap();
+        try testing.expectEqual(ol.fields.len, nl.fields.len);
+        for (ol.fields, nl.fields, 0..) |of, nf, fi| {
+            try testing.expectEqualStrings(of.name, nf.name);
+            for (0..ob.count) |i| {
+                const ord: u32 = @intCast(fi * ob.count + i);
+                const ov: u64 = @bitCast(ol.ptr(ord).*);
+                const nv: u64 = @bitCast(nl.ptr(ord).*);
+                if (ov != nv) std.debug.print("{s}[{d}].{s}: legacy {x}, build {x}\n", .{ ob.type_name, i, of.name, ov, nv });
+                try testing.expectEqual(ov, nv);
+            }
+        }
+        for (0..ob.count) |i| try expectSameRows(@backingInt(bt), ol, nl, @intCast(i));
+    }
+}
 
 // ---- private ----
 
@@ -90,57 +146,6 @@ fn designOf(a: std.mem.Allocator, pool: *core.InternPool, nodes: []const []const
         });
     }
     return .{ .node_names = node_names, .node_owner = owners, .batches = batches.items, .param = param.items, .value = value.items };
-}
-
-/// Fails at the first field of the bound golden (`dumpBound`) where `new`
-/// differs from `old`.
-fn expectSameCircuit(old: *device.Circuit, new: *device.Circuit) !void {
-    try old.countParams();
-    try new.countParams();
-    try testing.expectEqual(old.n, new.n);
-    try testing.expectEqual(old.nnz, new.nnz);
-    try testing.expectEqual(old.has_charge, new.has_charge);
-    try testing.expectEqual(old.has_state_q, new.has_state_q);
-    try testing.expectEqual(old.linear, new.linear);
-    try testing.expectEqual(old.needs_tran_op, new.needs_tran_op);
-    try testing.expectEqual(old.vpi == null, new.vpi == null);
-    try testing.expectEqualSlices(bool, old.current_row, new.current_row);
-    for (0..old.n) |i| try testing.expectEqualStrings(old.nodeName(@intCast(i)), new.nodeName(@intCast(i)));
-    try testing.expectEqualSlices(u32, old.col_ptr, new.col_ptr);
-    try testing.expectEqualSlices(u32, old.row_idx, new.row_idx);
-    try testing.expectEqualSlices(u32, old.diag_slots, new.diag_slots);
-    try testing.expectEqualSlices(u32, old.ac_dyn_slots, new.ac_dyn_slots);
-    try testing.expectEqualSlices(u32, old.param_starts, new.param_starts);
-    try testing.expectEqual(old.bbd == null, new.bbd == null);
-    if (old.bbd) |ob| {
-        const nb = new.bbd.?;
-        try testing.expectEqual(ob.coupling_start, nb.coupling_start);
-        try testing.expectEqual(ob.coupling_size, nb.coupling_size);
-        try testing.expectEqualSlices(core.numerics.BbdBlock, ob.blocks, nb.blocks);
-    }
-    try testing.expectEqualSlices(core.DeviceType, old.batch_types, new.batch_types);
-    for (old.batches, new.batches, old.batch_types) |ob, nb, bt| {
-        try testing.expectEqual(ob.count, nb.count);
-        try testing.expectEqual(ob.n_u, nb.n_u);
-        try testing.expectEqual(ob.has_charge, nb.has_charge);
-        try testing.expectEqual(ob.has_const_jacobian, nb.has_const_jacobian);
-        try testing.expectEqual(ob.digital, nb.digital);
-        try testing.expectEqualSlices(u32, ob.hooks.scatter_tapes(ob.ctx).rows, nb.hooks.scatter_tapes(nb.ctx).rows);
-        const ol = try ob.hooks.param_layout.?(ob.ctx).unwrap();
-        const nl = try nb.hooks.param_layout.?(nb.ctx).unwrap();
-        try testing.expectEqual(ol.fields.len, nl.fields.len);
-        for (ol.fields, nl.fields, 0..) |of, nf, fi| {
-            try testing.expectEqualStrings(of.name, nf.name);
-            for (0..ob.count) |i| {
-                const ord: u32 = @intCast(fi * ob.count + i);
-                const ov: u64 = @bitCast(ol.ptr(ord).*);
-                const nv: u64 = @bitCast(nl.ptr(ord).*);
-                if (ov != nv) std.debug.print("{s}[{d}].{s}: legacy {x}, build {x}\n", .{ ob.type_name, i, of.name, ov, nv });
-                try testing.expectEqual(ov, nv);
-            }
-        }
-        for (0..ob.count) |i| try expectSameRows(@backingInt(bt), ol, nl, @intCast(i));
-    }
 }
 
 /// Fails where instance `i` differs in what the golden's parameter layout
