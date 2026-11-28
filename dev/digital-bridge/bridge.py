@@ -136,14 +136,31 @@ def metrics(espice):
 
 def twin(espice):
     """The `.v` deck against its analog twin: step counts, and the largest
-    difference of v(q) at the twin's sample times (the `.v` run interpolated)."""
-    dc, ds = run(espice, os.path.join(HERE, "d2_plain.sp"))
-    tc, ts = run(espice, os.path.join(HERE, "d2_twin.sp"))
-    dv = max(abs(interp(dc["time"], dc["v(q)"], x) - v) for x, v in zip(tc["time"], tc["v(q)"]))
-    print("| deck | accepted | attempts | nr_iters | rej[state] | rej[lte] | bp_landings | check |")
-    print("|---|---|---|---|---|---|---|---|")
-    for name, s, note in (("D2 plain (.v)", ds, f"max|dv| against the twin = {dv:.3g} V"), ("D2 twin (PULSE)", ts, "")):
-        print(f"| {name} | {s['accepted']} | {s['attempts']} | {s['nr_iters']} | {s['rej_state']} | {s['rej_lte']} | {s['bp_landings']} | {note} |")
+    difference of v(q) at the twin's sample times (the `.v` run interpolated).
+    Run at the default tolerances and again at reltol = 1e-5: a difference
+    that shrinks with the tolerance is the solver's, not the twin's."""
+    print("| deck | reltol | accepted | attempts | nr_iters | rej[state] | rej[lte] | bp_landings | check |")
+    print("|---|---|---|---|---|---|---|---|---|")
+    for reltol in (None, "1e-5"):
+        made = []
+        try:
+            decks = []
+            for name in ("d2_plain.sp", "d2_twin.sp"):
+                path = os.path.join(HERE, name)
+                if reltol:
+                    text = open(path).read().replace(".tran ", f".options reltol={reltol}\n.tran ")
+                    path = os.path.join(HERE, name[:-3] + "_tight.tmp.sp")
+                    open(path, "w").write(text)
+                    made.append(path)
+                decks.append(path)
+            dc, ds = run(espice, decks[0])
+            tc, ts = run(espice, decks[1])
+        finally:
+            for path in made:
+                os.remove(path)
+        dv = max(abs(interp(dc["time"], dc["v(q)"], x) - v) for x, v in zip(tc["time"], tc["v(q)"]))
+        for name, s, note in (("D2 plain (.v)", ds, f"max abs dv against the twin = {dv:.3g} V"), ("D2 twin (PULSE)", ts, "")):
+            print(f"| {name} | {reltol or 'default'} | {s['accepted']} | {s['attempts']} | {s['nr_iters']} | {s['rej_state']} | {s['rej_lte']} | {s['bp_landings']} | {note} |")
     return True
 
 
