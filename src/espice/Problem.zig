@@ -356,8 +356,10 @@ const Run = struct { session: Session, next_output: usize = 0 };
 /// `ESPICE_SOLVER_THREADS`, when set, replace `given`'s thread counts and
 /// pool (`config.threadsFromEnv`), for the CLI and the library alike.
 ///
-/// Fails on a netlist error, a backend the build lacks, zero
-/// `max_parallel` (`error.InvalidConcurrency`), an unknown
+/// Fails on a netlist error, a statement or an option the language path
+/// does not read yet (`Options.language`, `error.NotElaborated`), a
+/// backend the build lacks, zero `max_parallel`
+/// (`error.InvalidConcurrency`), an unknown
 /// `point.abort_measure` (`error.UnknownMeasure`), `point.emir` with an
 /// explicit GPU (`error.EmirNeedsCpu`), or a query the output format cannot
 /// hold. Caller owns the result and frees it with `deinit`.
@@ -423,10 +425,16 @@ pub fn init(gpa: Allocator, io: std.Io, given: Options) !*Problem {
     errdefer self.library.deinit();
     self.library.toolchain = try config.toolchainFromEnv(arena, options.hdl_toolchain);
     self.library.vpi = options.vpi;
-    const ast = try frontend.prepare(io, scratch, options.source, options.live_params);
-    try frontend.loadModels(io, &self.library, scratch, ast, self.origin, options.vpi_apps);
-    timingLap(io, &lap, "frontend (source, parsing, HDL)");
-    self.prepared = try frontend.build(&self.library, arena, scratch, ast);
+    if (options.language) {
+        if (options.live_params.len != 0 or options.vpi_apps.len != 0) return error.NotElaborated;
+        var diags: []const core.Diag = &.{};
+        self.prepared = try frontend.prepareLanguage(io, &self.library, arena, scratch, options.source, &diags);
+    } else {
+        const ast = try frontend.prepare(io, scratch, options.source, options.live_params);
+        try frontend.loadModels(io, &self.library, scratch, ast, self.origin, options.vpi_apps);
+        timingLap(io, &lap, "frontend (source, parsing, HDL)");
+        self.prepared = try frontend.build(&self.library, arena, scratch, ast);
+    }
     timingLap(io, &lap, "Problem creation (expansion, binding, topology)");
     errdefer self.prepared.deinit();
     if (self.prepared.tuning) |t| {

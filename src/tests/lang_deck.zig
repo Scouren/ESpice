@@ -2,11 +2,14 @@
 //! `Jobs.prepare` path (`Problem.init` with a file source): its header
 //! detected and lowered before `.alter` runs split, an `.include` of a
 //! legacy file, a `.hdl` Verilog-A module instance, and a legacy deck that
-//! includes a file in the language (source.zig's hook).
+//! includes a file in the language (source.zig's hook). And a deck in the
+//! language with no header run through the reader and the elaborator
+//! (`Options.language`, `Jobs.prepareLanguage`).
 //! Oracle: the legacy reader as reference implementation. Each deck has a
 //! legacy twin written by hand from the spec's Legacy entries; both run,
 //! and every query's columns and points, and the printed `.meas` text,
-//! are the same bit for bit (the two read to the same cards).
+//! are the same (values by `==`; the two read to the same cards; through
+//! the elaborator, to the same circuit and deck).
 
 const std = @import("std");
 const api = @import("espice");
@@ -75,23 +78,33 @@ const top_legacy =
 /// A legacy deck reading its cells from a file; `{s}` names the file.
 const reverse = "legacy includes {s}\n.include \"{s}\"\nV1 in 0 1\nX1 in mid 0 div2\n.op\n.end\n";
 
+/// tests/lang/examples/divider.esp, the twin of docs/examples/divider.sp.
+const divider_esp = ".title \"Voltage divider\"\n// A 10 V source across 1k over 3k.\nV1 (in 0)  vsource  dc=10V\nR1 (in out) resistor r=1k\nR2 (out 0)  resistor r=3k\n.op\n";
+
+/// Every source and controlled source the elaborator reads, a current
+/// source with `m=`, an inductor and a capacitor, in each language
+/// (src/frontend/tests/elab_agree.zig, which compares what they prepare).
+const flat_sp = "flat\nV1 a 0 DC 2\nI1 0 b 1m m=2\nR1 a b 1k\nR2 b 0 2k\nL1 b c 1u\nR3 c 0 1k\nC1 c 0 1n\nE1 e 0 b 0 3\nRE e 0 1k\nG1 0 g b 0 1m\nRG g 0 1k\n.op\n.end\n";
+const flat_esp = ".title \"flat\"\nV1 (a 0) vsource dc=2V\nI1 (0 b) isource dc=1mA m=2\nR1 (a b) resistor r=1k\nR2 (b 0) resistor r=2k\nL1 (b c) inductor l=1uH\nR3 (c 0) resistor r=1k\nC1 (c 0) capacitor c=1nF\nE1 (e 0 b 0) vcvs gain=3\nRE (e 0) resistor r=1k\nG1 (0 g b 0) vccs gm=1mS\nRG (g 0) resistor r=1k\n.op\n";
+
 // ---- private ----
 
-fn run(path: []const u8) !*api.Problem {
-    const p = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .file = path } });
+fn run(source: api.Source, language: bool) !*api.Problem {
+    const p = try api.Problem.init(t.allocator, t.io, .{ .source = source, .language = language });
     errdefer p.deinit();
     try p.run_all();
     return p;
 }
 
-/// Runs the decks at `new` and `legacy`, `queries` queries each (the
-/// `.alter` runs' included); every query and measure agrees.
-fn expectTwins(new: []const u8, legacy: []const u8, queries: u32) !void {
+/// Runs the decks `new`, through the elaborator when `language`, and
+/// `legacy`, `queries` queries each (the `.alter` runs' included); every
+/// query and measure agrees.
+fn expectTwins(new: api.Source, language: bool, legacy: api.Source, queries: u32) !void {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
-    const want = try run(legacy);
+    const want = try run(legacy, false);
     defer want.deinit();
-    const got = try run(new);
+    const got = try run(new, language);
     defer got.deinit();
     try t.expectEqual(queries, want.query_count());
     try t.expectEqual(want.query_count(), got.query_count());
@@ -130,8 +143,8 @@ test "a deck in the language runs from disk as its legacy twin: an include, a mo
         .{ "twin.sp", top_legacy },                                            .{ "rev.sp", try a.print(reverse, .{ "cells_new.sp", "cells_new.sp" }) },
         .{ "rev_twin.sp", try a.print(reverse, .{ "cells.sp", "cells.sp" }) },
     }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
-    try expectTwins(try std.mem.concat(a, u8, &.{ dir, "top.sp" }), try std.mem.concat(a, u8, &.{ dir, "twin.sp" }), 4);
-    try expectTwins(try std.mem.concat(a, u8, &.{ dir, "rev.sp" }), try std.mem.concat(a, u8, &.{ dir, "rev_twin.sp" }), 1);
+    try expectTwins(.{ .file = try std.mem.concat(a, u8, &.{ dir, "top.sp" }) }, false, .{ .file = try std.mem.concat(a, u8, &.{ dir, "twin.sp" }) }, 4);
+    try expectTwins(.{ .file = try std.mem.concat(a, u8, &.{ dir, "rev.sp" }) }, false, .{ .file = try std.mem.concat(a, u8, &.{ dir, "rev_twin.sp" }) }, 1);
 }
 
 test "a deck in the language that does not lower fails Problem.init with ParseError" {
@@ -143,4 +156,18 @@ test "a deck in the language that does not lower fails Problem.init with ParseEr
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.sp", .data = ".espice 1\nR1 (a 0) resistor 1M\n.tran stop=1V step=1ns\n" });
     const path = try arena.allocator().print(".zig-cache/tmp/{s}/bad.sp", .{tmp.sub_path});
     try t.expectError(error.ParseError, api.Problem.init(t.allocator, t.io, .{ .source = .{ .file = path } }));
+}
+
+test "the docs twin divider and a deck of every source the elaborator reads run through it as their legacy twins" {
+    // Oracle: the legacy path: the operating point's columns and names,
+    // and its values equal by `==` (so -0 and +0 count as one). The
+    // divider's legacy twin is read from docs/examples/divider.sp.
+    try expectTwins(.{ .bytes = .{ .data = divider_esp, .origin = "divider.esp" } }, true, .{ .file = "docs/examples/divider.sp" }, 1);
+    try expectTwins(.{ .bytes = .{ .data = flat_esp, .origin = "flat.esp" } }, true, .{ .bytes = .{ .data = flat_sp, .origin = "flat.sp" } }, 1);
+}
+
+test "the language path refuses what it does not read yet: a live parameter, a statement" {
+    // Oracle: Options.language's doc and Elaborated.unread, by hand.
+    try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = divider_esp, .origin = "d.esp" } }, .language = true, .live_params = &.{"r"} }));
+    try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = "R1 (a 0) resistor r=1k\n.tran stop=1ms step=1us\n", .origin = "t.esp" } }, .language = true }));
 }

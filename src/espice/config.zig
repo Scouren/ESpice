@@ -98,6 +98,13 @@ pub const Options = struct {
     /// Also keep every `.meas` result printed, as JSON, for
     /// `write_measures_json` (the CLI's `--measures=FILE`, #235).
     measures_json: bool = false,
+    /// Read `source`, a deck in the ESPice language, through the reader
+    /// and the elaborator (`frontend.prepareLanguage`) instead of the
+    /// legacy front end, which ships until the frontend swap makes the new
+    /// one the only path. No CLI flag and no C API field sets it: tests and
+    /// tools do. With it, `live_params` and `vpi_apps` are
+    /// `error.NotElaborated`.
+    language: bool = false,
 };
 
 /// `Options.measures`: the `.meas` values and the cards' error lines.
