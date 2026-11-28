@@ -1,0 +1,9 @@
+* matex-nl X3: half-wave rectifier with RC load, adapted from
+* tests/conformance pss/diode_rectifier_rc.sp (series RS gives the diode an
+* internal node).
+Vin in 0 SIN(0 2 1k)
+Rsrc in a 100
+D1 a out dm
+Rload out 0 1k
+C1 out 0 100n
+.model dm D(is=1e-14 rs=1)
