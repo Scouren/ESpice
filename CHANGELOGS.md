@@ -4,6 +4,7 @@ Newest first.
 
 ## Unreleased
 
+- `.option rcreduce=<fmax>` removes the internal nodes of a deck's linear RC networks before the circuit is built (TICER: capacitance-free nodes exactly, then nodes whose time constant is below 0.1 / (2 pi fmax)); on a 1000-section RC ladder it cuts circuit rows from 1004 to 128 and matrix nonzeros from 3008 to 380 with the same 312 accepted steps, within 2.9e-4 V of the unreduced waveform on a 1 V swing. Off by default; `.op`, `.dc`, `.ac` and `.tran` only, and a node any output request, `.ic`, `.nodeset` or expression names is kept.
 - HSPICE: a `+` line with a blank after the `+` (`+ x = '1u \\`) continues at its trailing `\\` or ` \`, so a quoted expression broken across lines keeps its plus signs; such a card failed with `ParseError` (#263).
 - HSPICE: `.dc v1 0 1 0.1 MONTE=5` (a bare `MONTE=` or `DATA=` after the swept source, outside HSPICE's `.DC` forms) is refused as `UnsupportedCard` with the reason and the `SWEEP MONTE=` form to write; it failed later as `AnalysisSourceNotFound`, reading `monte` as a second source (#263).
 
