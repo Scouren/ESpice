@@ -200,6 +200,49 @@ test "a sin before its td holds its value there, vo + va sin(phase), from the op
     try t.expect(before >= 2);
 }
 
+test "a cccs, a ccvs, a laplace, a pole and a delay filter at the operating point: the values the guide and the models give" {
+    // Oracle: by hand, from language.md "Primitives" and "Behavioural
+    // sources" and the model equations (cccs.va `I(p,n) <+ gain*I(ctrl)`,
+    // ccvs.va `V(out) <+ gain*I(sense)`, vcvs_laplace.va H(0) = num0/den0,
+    // vccs_delay.va's static `I(p,n) <+ gain*V(cp,cn)`), with ngspice's
+    // sign: a source's current is the one into its p through it. V1 drives
+    // 2k, so I(V1) = -0.5 mA and v(b) = 0.5 V; F1 pushes 2 I(V1) from c
+    // to 0, so v(c) = 1 V over R3; v(d) = 500 I(V1) = -0.25 V; v(g) =
+    // (3/2) v(b) = 0.75 V; P1's pole 2/(s + 1000) has the DC gain 2/1000
+    // (language.md `pole`), v(q) = 0.001 V; G1 draws v(b) = 0.5 A from h,
+    // v(h) = -0.5 V over 1 Ohm. A pole runs on the laplace device: no
+    // legacy twin binds the same device, so this hand value is its
+    // oracle. A linear circuit: the tolerance is the solve's rounding.
+    const deck =
+        \\V1 (a 0) vsource dc=1V
+        \\R1 (a b) resistor r=1k
+        \\R2 (b 0) resistor r=1k
+        \\F1 (c 0) cccs gain=2 probe=V1
+        \\R3 (c 0) resistor r=1k
+        \\H1 (d 0) ccvs r=500Ohm probe=V1
+        \\R4 (d 0) resistor r=1k
+        \\E1 (g 0) bsource v=laplace(v(b), num=[3], den=[2, 1ms])
+        \\R7 (g 0) resistor r=1k
+        \\P1 (q 0) bsource v=pole(v(b), 2, poles=[(1k, 0)])
+        \\R9 (q 0) resistor r=1k
+        \\G1 (h 0) bsource i=delay(v(b), td=1ns)
+        \\R8 (h 0) resistor r=1Ohm
+        \\.op
+        \\
+    ;
+    const p = try run(.{ .bytes = .{ .data = deck, .origin = "refs.esp" } }, true);
+    defer p.deinit();
+    const r = try p.result(@fromBackingInt(0));
+    try t.expectEqual(1, r.npoints);
+    const want = [_]struct { []const u8, f64 }{ .{ "v(b)", 0.5 }, .{ "v(c)", 1 }, .{ "v(d)", -0.25 }, .{ "v(g)", 0.75 }, .{ "v(q)", 0.001 }, .{ "v(h)", -0.5 } };
+    for (want) |w| {
+        const col = for (r.varnames, 0..) |n, k| {
+            if (std.mem.eql(u8, n, w[0])) break k;
+        } else return error.NoColumn;
+        try t.expectApproxEqRel(w[1], r.data[col], 1e-9);
+    }
+}
+
 test "the language path refuses what it does not read yet: a live parameter, a statement" {
     // Oracle: Options.language's doc and Elaborated.unread, by hand.
     try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = divider_esp, .origin = "d.esp" } }, .language = true, .live_params = &.{"r"} }));
