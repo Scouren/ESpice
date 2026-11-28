@@ -1,0 +1,90 @@
+diff --git a/tools/prepdump.zig b/tools/prepdump.zig
+index 91bbaca..19736d7 100644
+--- a/tools/prepdump.zig
++++ b/tools/prepdump.zig
+@@ -65,7 +65,7 @@ const Done = struct { failed: ?anyerror, marks: Markers };
+ /// What the front end logged for the dump being written.
+ var logged: std.ArrayList(u8) = .empty;
+ 
+-/// `prepdump [--zig ZIG] [--text bound|plan|report|rows [--semantic]] [--fields] DECK...`.
++/// `prepdump [--zig ZIG] [--lang] [--text bound|plan|report|rows [--semantic]] [--fields] DECK...`.
+ /// One row per deck on stdout, in argument order, tab-separated: the path;
+ /// `ok` or the front end's `error.Name`; the exemption markers
+ /// (prepdump_text.zig `Markers`, `-` for none); then the SHA-256 of the
+@@ -75,6 +75,9 @@ var logged: std.ArrayList(u8) = .empty;
+ /// prints which dump holds each `core.Deck` field and the class of every
+ /// field that is not a plain value, and reads no deck. `--zig` names the
+ /// compiler a deck's `.hdl` models build with; without it, `zig` on PATH.
++/// `--lang` reads each DECK in the ESPice language through the reader and
++/// the elaborator (`frontend.prepareLanguage`) instead of the legacy path;
++/// its `rows` dump is then the legacy reader's error.
+ /// Run it from the build root, where the `.hdl` loader finds its sources.
+ /// Fails on a bad argument, an unwritable stdout or out of memory, never
+ /// on a deck: a deck's error is part of its dumps.
+@@ -87,6 +90,7 @@ pub fn main(init: std.process.Init) !void {
+     var text: ?Dump = null;
+     var semantic = false;
+     var fields = false;
++    var lang = false;
+     while (args.next()) |arg| {
+         if (std.mem.eql(u8, arg, "--zig")) {
+             zig = args.next() orelse return error.MissingValue;
+@@ -96,6 +100,8 @@ pub fn main(init: std.process.Init) !void {
+             semantic = true;
+         } else if (std.mem.eql(u8, arg, "--fields")) {
+             fields = true;
++        } else if (std.mem.eql(u8, arg, "--lang")) {
++            lang = true;
+         } else if (std.mem.startsWith(u8, arg, "--")) {
+             return error.UnknownOption;
+         } else try decks.append(init.arena.allocator(), arg);
+@@ -126,7 +132,7 @@ pub fn main(init: std.process.Init) !void {
+             .sem = if (d == @backingInt(t) and semantic) out else null,
+         } else .{ .full = &hashers[2 * d].writer, .sem = &hashers[2 * d + 1].writer };
+         if (text != null) try out.print("== {s}\n", .{path});
+-        const done = try dumpDeck(io, zig, cwd, path, pairs);
++        const done = try dumpDeck(io, zig, cwd, path, lang, pairs);
+         if (text == null) {
+             try out.print("{s}\t", .{path});
+             if (done.failed) |err| try out.print("error.{s}\t", .{@errorName(err)}) else try out.writeAll("ok\t");
+@@ -146,11 +152,11 @@ pub fn main(init: std.process.Init) !void {
+ 
+ /// Writes the deck at `path`'s four dumps to `pairs` (indexed by `Dump`):
+ /// the rows of the first stage, then the front end run as `Problem.init`
+-/// runs it. Each dump ends in the error that stopped it, when one did, and
++/// runs it, the language path's when `lang`. Each dump ends in the error that stopped it, when one did, and
+ /// its full text in the log lines of its stage. Returns the front end's
+ /// error, or null, and the deck's markers. Fails with the writer's error,
+ /// and with `OutOfMemory`, which is this run's failure and no deck's.
+-fn dumpDeck(io: Io, zig: ?[]const u8, cwd: []const u8, path: []const u8, pairs: [@typeInfo(Dump).@"enum".field_names.len]Pair) !Done {
++fn dumpDeck(io: Io, zig: ?[]const u8, cwd: []const u8, path: []const u8, lang: bool, pairs: [@typeInfo(Dump).@"enum".field_names.len]Pair) !Done {
+     var sim: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+     defer sim.deinit();
+     var scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+@@ -172,7 +178,7 @@ fn dumpDeck(io: Io, zig: ?[]const u8, cwd: []const u8, path: []const u8, pairs:
+     defer lib.deinit();
+     lib.toolchain.zig = zig;
+     const built = [_]Dump{ .bound, .plan, .report };
+-    if (frontEnd(io, &lib, sim.allocator(), scratch.allocator(), path)) |prepared_value| {
++    if (frontEnd(io, &lib, sim.allocator(), scratch.allocator(), path, lang)) |prepared_value| {
+         var prepared = prepared_value;
+         defer prepared.deinit();
+         const ctx: Ctx = .{ .cwd = cwd, .types = lib.names.items, .scratch = scratch.allocator() };
+@@ -197,10 +203,13 @@ fn trailer(p: Pair, cwd: []const u8, failed: ?anyerror) Io.Writer.Error!void {
+ }
+ 
+ /// `Problem.init`'s front end: the source and its parse, the `.hdl`
+-/// models, then the build. `sim` owns what the result publishes and
+-/// `scratch` what it borrows; both must outlive it, as must `lib`. Caller
+-/// releases the result's circuits with `Prepared.deinit`.
+-fn frontEnd(io: Io, lib: *frontend.Library, sim: Allocator, scratch: Allocator, path: []const u8) !frontend.Prepared {
++/// models, then the build; when `lang`, `Options.language`'s. `sim` owns
++/// what the result publishes and `scratch` what it borrows; both must
++/// outlive it, as must `lib`. Caller releases the result's circuits with
++/// `Prepared.deinit`.
++fn frontEnd(io: Io, lib: *frontend.Library, sim: Allocator, scratch: Allocator, path: []const u8, lang: bool) !frontend.Prepared {
++    var diags: []const core.Diag = &.{};
++    if (lang) return frontend.prepareLanguage(io, lib, sim, scratch, .{ .file = path }, &diags);
+     const nl = try frontend.prepare(io, scratch, .{ .file = path }, &.{});
+     try frontend.loadModels(io, lib, scratch, nl, path, &.{});
+     return frontend.build(lib, sim, scratch, nl);

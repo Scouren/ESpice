@@ -1,0 +1,228 @@
+//! Tests of `publish.publish`: the rows a bound design's names take, and
+//! the deck the plan and the report become. Each design is elaborated
+//! over the device table `testing.fakes`; what binding made of it is
+//! written by hand, as the old pass numbers rows: batches in the order of
+//! the legacy card letters (`vlifhwkabcdeg...`), a node's row where a pin
+//! first meets it, an instance's branch right after its pins, a ground
+//! pin's row the trash row n (src/device/layout.zig:78). Oracles: the old
+//! pass's rules, applied by hand: src/frontend/Circuit/net_builder.zig
+//! `publish` (branch probes of the V, L and E tables, then every named
+//! node by row; the last net as the output node), net_card.zig:100-178
+//! (the V and I tables, the first V as the drive, the AC rows, an I's
+//! scaled by its `m`), Jobs/prepared_deck.zig `frozenIndices` and
+//! `portCounts`; core/plan.zig, report.zig and deck.zig for the
+//! columns; a failing allocator. Run from the top of the worktree: the
+//! twin is read from `tests/lang/examples/`.
+
+const std = @import("std");
+const testing = std.testing;
+const core = @import("core");
+const esp = @import("../esp/root.zig");
+const elab = @import("root.zig");
+const publish = @import("publish.zig");
+const fakes = @import("testing.zig").fakes;
+const Allocator = std.mem.Allocator;
+
+/// The divider of the docs twin, bound: V1 numbers `in` 1 and its branch
+/// 2, R1 numbers `out` 3 (src/device/tests/build.zig, the divider derived
+/// by hand); n = 4. The design's batches are r1, r2 (0) and v1 (1).
+const divider_bound: publish.Bound = .{ .n = 4, .node_rows = &.{ 0, 1, 3 }, .batches = &.{
+    .{ .design = 1, .role = .vsource, .ports = 2, .n_u = 3, .rows = &.{ 1, 4, 2 } },
+    .{ .design = 0, .role = .other, .ports = 2, .n_u = 2, .rows = &.{ 1, 3, 3, 4 } },
+} };
+
+// ---- private ----
+
+/// The deck's row columns as text: `probes` row:label each; `drive` the
+/// source node and branch, `output` the output node, `zero` how many of
+/// the `ac_drive` entries are +0 of how many; `v` and `i` the binding
+/// rows; `ac` each AC row; `cards` device:name:index each; `ports` the
+/// emir ports; the device count.
+fn text(a: Allocator, dk: core.Deck) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "probes");
+    for (dk.probes, dk.probe_labels) |p, l| try out.print(a, " {d}:{s}", .{ p, l });
+    var zero: usize = 0;
+    for (dk.ac_drive) |x| zero += @intFromBool(@as(u64, @bitCast(x)) == 0);
+    try out.print(a, "\ndrive {d} {d} output {d} zero {d}/{d}\nv", .{ dk.source_node, dk.source_branch, dk.output_node, zero, dk.ac_drive.len });
+    const b = dk.bindings;
+    for (b.v_names, b.v_branches, b.v_pos, b.v_neg, b.v_distof1, b.v_distof2) |n, br, p, q, d1, d2| try out.print(a, " {s}:{d}:{d}:{d}:{d}:{d}:{d}:{d}", .{ n, br, p, q, d1[0], d1[1], d2[0], d2[1] });
+    try out.appendSlice(a, "\ni");
+    for (b.i_names, b.i_pos, b.i_neg) |n, p, q| try out.print(a, " {s}:{d}:{d}", .{ n, p, q });
+    try out.appendSlice(a, "\nac");
+    for (b.ac_sources) |s| try out.print(a, " {s}:{d}:{d}:{d}:{d}:{d}:{d}", .{ s.name, s.pos, s.neg, s.re, s.im, s.unit[0], s.unit[1] });
+    try out.appendSlice(a, "\ncards");
+    for (dk.cards) |c| try out.print(a, " d{d}:{s}:{d}", .{ @backingInt(c.type), c.name, c.index });
+    try out.appendSlice(a, "\nports");
+    for (dk.emir_ports) |p| try out.print(a, " {d}", .{p});
+    try out.print(a, "\ndevices {d} ports {d}\n", .{ dk.n_devices, b.ports.len });
+    return out.items;
+}
+
+/// Reads `src`, elaborates it with no problem and every statement read.
+fn elaborated(a: Allocator, src: []const u8) !struct { esp.Deck, elab.Elaborated } {
+    var deck = try esp.parse(a, testing.io, .{ .path = "deck.esp", .bytes = src });
+    try testing.expectEqual(0, deck.diags.items.len);
+    const e = try elab.elaborate(a, &deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqual(std.math.maxInt(u32), e.unread);
+    return .{ deck, e };
+}
+
+test "the docs twin `divider`, bound: its probes, its drive, its output node, its source rows and its cards" {
+    // Oracle: the old pass by hand over `divider_bound`. Probes: V1's
+    // branch 2 as i(v1), then the named rows 1 (in) and 3 (out). The
+    // drive is V1: node 1, branch 2. The output node is the last net,
+    // out: 3. V1's binding row is branch 2, pos 1, neg ground 0, no
+    // distortion tones; its AC row drives its branch (ground, 2) with a
+    // zero phasor of unit 1. Cards in bound order: v1 (device 4), then
+    // r1, r2 (device 0) at their places 0 and 1. Ports: 2 and 2.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var deck = try esp.parse(a, testing.io, .{ .path = "tests/lang/examples/divider.esp" });
+    var e = try elab.elaborate(a, &deck, &fakes);
+    const dk = try publish.publish(a, &deck, &e, divider_bound);
+    try testing.expectEqualStrings(
+        \\probes 2:i(v1) 1:v(in) 3:v(out)
+        \\drive 1 2 output 3 zero 8/8
+        \\v v1:2:1:0:0:0:0:0
+        \\i
+        \\ac v1:0:2:0:0:1:0
+        \\cards d4:v1:0 d0:r1:0 d0:r2:1
+        \\ports 2 2
+        \\devices 3 ports 0
+        \\
+    , try text(a, dk));
+    try testing.expectEqualStrings("r2", dk.card_names.get(@fromBackingInt(0), 1).?);
+    try testing.expectEqualStrings("v1", dk.card_names.get(@fromBackingInt(4), 0).?);
+    try testing.expectEqual(1, dk.card_models.starts.len);
+    try testing.expectEqual(0, dk.card_models.names.len);
+    try testing.expectEqualStrings("Voltage divider", dk.title);
+    try testing.expectEqual(e.plan.queries.ptr, dk.queries.ptr);
+}
+
+test "a reordered batch, a current source with `m`, an inductor and two vcvs, bound" {
+    // Oracle: the old pass by hand. Nodes in walk order: 0, a, b, c, e,
+    // f. Bound in letter order: V1 numbers a 1, its branch 2; L1 b 3, c
+    // 4, its branch 5; I1 nothing new; E1 e 6, its branch 7; E2 f 8, its
+    // branch 9; R1 nothing new; n = 10. Binding put E2 before E1 (ids 1,
+    // 0), so e1 is at place 1 and e2 at place 0, and each probe reads its
+    // own instance's branch. Probes: the V, L and E branches in that
+    // order, each instance in deck order, then rows 1, 3, 4, 6, 8. The
+    // output node is f: 8. I1 (0 b) has pos 0 and neg 3; its `m=2` is its
+    // mfactor (key 1 of `fakes`' isource), so its AC row's unit is 2.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deck, var e = try elaborated(a,
+        \\V1 (a 0) vsource dc=2V
+        \\I1 (0 b) isource dc=1mA m=2
+        \\R1 (a b) resistor r=1k
+        \\L1 (b c) inductor l=1
+        \\E1 (e 0 b 0) vcvs gain=3
+        \\E2 (f 0 b 0) vcvs gain=1
+        \\
+    );
+    const bound: publish.Bound = .{ .n = 10, .node_rows = &.{ 0, 1, 3, 4, 6, 8 }, .batches = &.{
+        .{ .design = 2, .role = .vsource, .ports = 2, .n_u = 3, .rows = &.{ 1, 10, 2 } },
+        .{ .design = 4, .role = .branch, .ports = 2, .n_u = 3, .rows = &.{ 3, 4, 5 } },
+        .{ .design = 3, .role = .isource, .ports = 2, .n_u = 2, .rows = &.{ 10, 3 }, .mult = @fromBackingInt(1) },
+        .{ .design = 1, .role = .branch, .ports = 4, .n_u = 5, .rows = &.{ 8, 10, 3, 10, 9, 6, 10, 3, 10, 7 }, .ids = &.{ 1, 0 } },
+        .{ .design = 0, .role = .other, .ports = 2, .n_u = 2, .rows = &.{ 1, 3 } },
+    } };
+    const dk = try publish.publish(a, &deck, &e, bound);
+    try testing.expectEqualStrings(
+        \\probes 2:i(v1) 5:i(l1) 7:i(e1) 9:i(e2) 1:v(a) 3:v(b) 4:v(c) 6:v(e) 8:v(f)
+        \\drive 1 2 output 8 zero 20/20
+        \\v v1:2:1:0:0:0:0:0
+        \\i i1:0:3
+        \\ac v1:0:2:0:0:1:0 i1:0:3:0:0:2:0
+        \\cards d4:v1:0 d6:l1:0 d5:i1:0 d2:e1:1 d2:e2:0 d0:r1:0
+        \\ports 2 2 2 4 2
+        \\devices 6 ports 0
+        \\
+    , try text(a, dk));
+}
+
+test "every plan and report column reaches its deck field" {
+    // Oracle: core/plan.zig, report.zig and deck.zig by hand: each column
+    // has the deck field the old path filled from the same fact
+    // (Jobs.zig `plan`), so a stage that fills a column later is
+    // published with no edit to `publish`. Each column holds a value of
+    // its own here; the deck must hold that very slice or value.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var deck = try esp.parse(a, testing.io, .{ .path = "tests/lang/examples/divider.esp" });
+    var e = try elab.elaborate(a, &deck, &fakes);
+    const ic = [_]core.Ic{.{ .node = 1, .value = 2 }};
+    const nodeset = [_]core.Ic{.{ .node = 3, .value = 4 }};
+    const uic = [_]core.Ic{.{ .node = 3, .value = 5 }};
+    const overrides = [_]core.AcOverride{.{ .type = @fromBackingInt(0), .index = 0, .param_name = "r", .value = 1 }};
+    const gaps = [_]core.NoiseGap{.{ .card = "r1", .key = "kf" }};
+    const opvars = [_]core.OpVar{.{ .label = "@r1[i]", .batch = 1, .index = 0, .ports = 2 }};
+    const extra = [_]u32{ 2, 1, 3, 4 };
+    const extra_labels = [_][]const u8{ "", "", "", "" };
+    const labels = [_][]const u8{"p=1"};
+    const measures = [_]core.Measure{.{ .analysis = .op, .name = "m", .func = .find, .first = .{} }};
+    const stims = [_]core.Stim{.{ .serial = 7 }};
+    const times = [_]f64{1};
+    e.plan.start = .{ .ic = &ic, .nodeset = &nodeset, .uic_ic = &uic };
+    e.plan.sources.ac_overrides = &overrides;
+    e.plan.admission = .{ .topology = .{ .cutset = "out" }, .noise_gaps = &gaps };
+    e.plan.record.opvars = &opvars;
+    e.plan.record.opvar_probes = &extra;
+    e.plan.record.opvar_labels = &extra_labels;
+    e.plan.variants = .{ .labels = &labels };
+    e.plan.defaults.temp_c = 50;
+    e.plan.defaults.method = .gear_2;
+    e.plan.defaults.tol.reltol = 1e-4;
+    e.plan.mosra = .{ .tran = .{ .t_stop = 1 }, .rel_times = &times, .aged_runs = true, .models = &.{}, .names = &.{}, .terminals = &.{}, .pmos = &.{}, .temp_k = &.{}, .model = &.{}, .delvto = &.{}, .mulu0 = &.{}, .delvto_fresh = &.{}, .mulu0_fresh = &.{} };
+    e.report.measures = &measures;
+    e.report.save_op = .{ .ic = true };
+    e.report.stims = &stims;
+    e.report.soa = .{ .max_warns = 9 };
+    e.report.em_recovery = 2;
+    e.report.emir_file = "e.json";
+    const dk = try publish.publish(a, &deck, &e, divider_bound);
+    try testing.expectEqual(@as([*]const core.Ic, &ic), dk.ic.ptr);
+    try testing.expectEqual(@as([*]const core.Ic, &nodeset), dk.nodeset.ptr);
+    try testing.expectEqual(@as([*]const core.Ic, &uic), dk.uic_ic.ptr);
+    try testing.expectEqual(@as([*]const core.AcOverride, &overrides), dk.ac_overrides.ptr);
+    try testing.expectEqualStrings("out", dk.topology.cutset.?);
+    try testing.expectEqual(@as([*]const core.NoiseGap, &gaps), dk.noise_gaps.ptr);
+    try testing.expectEqual(@as([*]const core.OpVar, &opvars), dk.opvars.ptr);
+    try testing.expectEqual(@as([*]const u32, &extra), dk.opvar_probes.ptr);
+    try testing.expectEqual(@as([*]const []const u8, &extra_labels), dk.opvar_labels.ptr);
+    try testing.expectEqual(@as([*]const []const u8, &labels), dk.variants.labels.ptr);
+    try testing.expectEqual(50, dk.deck_temp.?);
+    try testing.expectEqual(core.query.Method.gear_2, dk.deck_method.?);
+    try testing.expectEqual(1e-4, dk.deck_tol.reltol);
+    try testing.expectEqual(@as([*]const f64, &times), dk.mosra.?.rel_times.ptr);
+    try testing.expectEqual(@as([*]const core.Measure, &measures), dk.measures.ptr);
+    try testing.expect(dk.save_op.?.ic);
+    try testing.expectEqual(@as([*]const core.Stim, &stims), dk.stims.ptr);
+    try testing.expectEqual(9, dk.soa.max_warns);
+    try testing.expectEqual(2, dk.em_recovery);
+    try testing.expectEqualStrings("e.json", dk.emir_file.?);
+    try testing.expectEqual(e.plan.record.probes.ptr, dk.probes.ptr);
+    try testing.expectEqual(e.report.probe_labels.ptr, dk.probe_labels.ptr);
+    try testing.expectEqual(e.report.card_names.names.ptr, dk.card_names.names.ptr);
+    try testing.expectEqual(e.plan.sources.ac_drive.ptr, dk.ac_drive.ptr);
+}
+
+test "an allocation failure while a design is published is OutOfMemory, with nothing leaked" {
+    // Oracle: std.testing.checkAllAllocationFailures over the divider.
+    const S = struct {
+        fn run(gpa: Allocator) !void {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const deck, var e = try elaborated(a, ".title \"d\"\nV1 (in 0) vsource dc=10V\nR1 (in out) resistor r=1k\nR2 (out 0) resistor r=3k\n.op\n");
+            const dk = try publish.publish(a, &deck, &e, divider_bound);
+            try testing.expectEqual(3, dk.probes.len);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{});
+}

@@ -1,0 +1,10 @@
+diff --git a/src/frontend/elab_tests.zig b/src/frontend/elab_tests.zig
+index 8a7dbbd..52b5d56 100644
+--- a/src/frontend/elab_tests.zig
++++ b/src/frontend/elab_tests.zig
+@@ -68,4 +68,5 @@ test {
+     _ = @import("elab/globals_test.zig");
+     _ = @import("elab/template_test.zig");
+     _ = @import("elab/expand_test.zig");
++    _ = @import("elab/publish_test.zig");
+ }

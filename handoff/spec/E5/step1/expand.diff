@@ -1,0 +1,54 @@
+diff --git a/src/frontend/elab/expand.zig b/src/frontend/elab/expand.zig
+index b5d8184..d6ff34a 100644
+--- a/src/frontend/elab/expand.zig
++++ b/src/frontend/elab/expand.zig
+@@ -56,12 +56,15 @@ pub const width: comptime_int = if ((std.simd.suggestVectorLength(f64) orelse 1)
+ /// the batches and the number writes; the caller sets the rest.
+ pub const Expanded = struct {
+     design: core.Design = .{},
++    /// Per batch of `design`, the instance statement each of its
++    /// instances stands for: where a problem binding finds is reported.
++    stmts: []const []const u32 = &.{},
+     /// Every problem, in the order found.
+     diags: []const core.Diag = &.{},
+ };
+ 
+ /// One batch's columns while the walk fills them.
+-const Cols = struct { names: []Name = &.{}, owners: []u32 = &.{}, pins: []NodeId = &.{}, first: []u32 = &.{} };
++const Cols = struct { names: []Name = &.{}, owners: []u32 = &.{}, pins: []NodeId = &.{}, first: []u32 = &.{}, stmts: []u32 = &.{} };
+ 
+ /// One expanded instance the walk has open: template `t`, instance `i`
+ /// of it, its instance statements `next..end` still to visit, its owner
+@@ -189,7 +192,7 @@ const Expander = struct {
+             at.* = first;
+             first += @intCast(w);
+             if (n == 0) continue;
+-            c.* = .{ .names = try arena.alloc(Name, n), .owners = try arena.alloc(u32, n), .pins = try filled(arena, NodeId, n * pins, .none), .first = try arena.alloc(u32, n + 1) };
++            c.* = .{ .names = try arena.alloc(Name, n), .owners = try arena.alloc(u32, n), .pins = try filled(arena, NodeId, n * pins, .none), .first = try arena.alloc(u32, n + 1), .stmts = try arena.alloc(u32, n) };
+             c.first[n] = first;
+         }
+         for (count, x.count, tm.list.items(.n_slots), x.frame, x.multiplied, x.mult) |n, *c, slots, *f, on, *m| {
+@@ -251,6 +254,7 @@ const Expander = struct {
+                 c.names[k] = try x.flat(name);
+                 try x.claim(c.names[k], device_bit, inst.stmt);
+                 c.owners[k] = f.owner;
++                c.stmts[k] = inst.stmt;
+                 @memcpy(c.pins[@as(usize, k) * x.pins_per[m] ..][0..inst.n_pins], x.ports.items[at..]);
+                 c.first[k] = x.next_write[m];
+                 x.next_write[m] += x.writes[j];
+@@ -477,12 +481,14 @@ pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared:
+     x.columns = try arena.alloc([]const f64, slots);
+     try x.values(W, try arena.alloc(lanes.Lanes(W), depth));
+     var batches: std.ArrayList(core.design.Batch) = .empty;
++    var stmts: std.ArrayList([]const u32) = .empty;
+     for (x.cols, x.pins_per, x.next_row, 0..) |c, pins, made, d| {
+         if (c.names.len == 0) continue;
+         assert(made == c.names.len);
+         try batches.append(arena, .{ .device = @fromBackingInt(@as(u16, @intCast(d))), .pins_per = pins, .names = c.names, .owners = c.owners, .model = try filled(arena, core.design.ModelId, c.names.len, .none), .pins = c.pins, .first = c.first });
++        try stmts.append(arena, c.stmts);
+     }
+-    return .{ .design = .{ .node_names = x.node_names.items, .node_owner = x.node_owner.items, .batches = batches.items, .param = x.param, .value = x.value }, .diags = x.diags.items };
++    return .{ .design = .{ .node_names = x.node_names.items, .node_owner = x.node_owner.items, .batches = batches.items, .param = x.param, .value = x.value }, .stmts = stmts.items, .diags = x.diags.items };
+ }
+ 
+ // ---- private ----
