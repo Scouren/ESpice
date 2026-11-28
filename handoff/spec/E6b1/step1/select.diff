@@ -1,0 +1,33 @@
+--- a/src/device/select.zig
++++ b/src/device/select.zig
+@@ -32,7 +32,9 @@
+ /// the S and W elements by port count, a delay or Laplace source), never by
+ /// a name, a letter or a LEVEL of its own. `mesa` has a family whose type
+ /// words are n and p and no parameter for them to write, so its row has no
+-/// polarity: a P-type MESA card is refused, as today.
++/// polarity: a P-type MESA card is refused, as today. A current-controlled
++/// source hides its sense pair and a mutual inductance both its ports:
++/// `device.build` wires them from `core.design.Batch.refs`.
+ pub const rows = [_]descriptor.Select{
+     .{ .model = "asmesd", .family = "asmesd", .polarity = .bjt, .polarity_key = "type", .modules = &.{"asmesd"} },
+     .{ .model = "asmesd_dio", .family = "asmesd_dio", .modules = &.{"asmesd_dio"} },
+@@ -52,8 +54,8 @@
+     .{ .model = "bsource_di" },
+     .{ .model = "bsource_i" },
+     .{ .model = "capacitor", .primitive = "capacitor", .family = "capacitor", .letter = 'c' },
+-    .{ .model = "cccs", .primitive = "cccs", .letter = 'f' },
+-    .{ .model = "ccvs", .primitive = "ccvs", .letter = 'h' },
++    .{ .model = "cccs", .primitive = "cccs", .pins_hidden = 2, .letter = 'f' },
++    .{ .model = "ccvs", .primitive = "ccvs", .pins_hidden = 2, .letter = 'h' },
+     .{ .model = "coupled_ltra" },
+     .{ .model = "coupled_ltra3" },
+     .{ .model = "coupled_ltra4" },
+@@ -76,7 +78,7 @@
+     .{ .model = "jfet", .family = "jfet", .polarity = .np, .polarity_key = "jtype", .level_letter = 'j', .levels = &.{1}, .type_drops_model = true },
+     .{ .model = "jfet2", .family = "jfet2", .polarity = .np, .polarity_key = "jtype", .level_letter = 'j', .levels = &.{2}, .type_drops_model = true },
+     .{ .model = "juncap200", .family = "juncap200", .polarity = .np, .polarity_key = "type", .level_letter = 'd', .levels = &.{6}, .modules = &.{"juncap200"} },
+-    .{ .model = "kinduc", .primitive = "mutual", .letter = 'k' },
++    .{ .model = "kinduc", .primitive = "mutual", .pins_hidden = 2, .letter = 'k' },
+     .{ .model = "l_utsoi", .family = "l_utsoi", .polarity = .np, .polarity_key = "type", .level_letter = 'm', .levels = &.{76}, .modules = &.{"l_utsoi"} },
+     .{ .model = "lossy_tline", .letter = 'o' },
+     .{ .model = "ltra" },

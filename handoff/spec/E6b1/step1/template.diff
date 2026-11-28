@@ -1,0 +1,204 @@
+--- a/src/frontend/elab/template.zig
++++ b/src/frontend/elab/template.zig
+@@ -9,13 +9,17 @@
+ //! problem. Nothing is expanded here: an instance of a subcircuit is one
+ //! row, whatever its body holds. A source's settings take the layout of
+ //! `sources.zig`; each `.tran`'s step and stop are kept for the queries
+-//! and the sources' defaults.
++//! and the sources' defaults. A behavioural source whose value is a
++//! `laplace`, `pole` or `delay` form is an instance of the filter device
++//! that runs it (`filters.zig`), its control pair two more pins.
+ //! Cites: docs/using/language.md "Subcircuits", "Parameters and
+ //! functions" (a name is its own subcircuit's first, then the top
+ //! level's), "Instances" (nodes in the master's port order); the old
+ //! reader's src/frontend/Netlist/reader_expand.zig and reader_nets.zig
+ //! (a port before ground and a `.global` net; 32 levels), which this
+-//! and `expand.zig` replace.
++//! and `expand.zig` replace; "Behavioural sources" (the forms) and
++//! models/vcvs_laplace.va, vcvs_delay.va, vccs_delay.va (the filter
++//! devices), replacing src/frontend/Circuit/net_filters.zig.
+ //!
+ //! Contents:
+ //! - `pub const depth_max`, `pub const multiplier`
+@@ -30,9 +34,11 @@
+ const rows = @import("../esp/rows.zig");
+ const expr = @import("../esp/expr.zig");
+ const prims = @import("../esp/schema_devices.zig");
++const calls = @import("../esp/schema_calls.zig");
+ const globals = @import("globals.zig");
+ const declare = @import("declare.zig");
+ const sources = @import("sources.zig");
++const filters = @import("filters.zig");
+ const assert = std.debug.assert;
+ const Allocator = std.mem.Allocator;
+ const Op = core.expr.Op;
+@@ -198,6 +204,9 @@
+     /// `rows.none` for a spelling the deck never uses.
+     ground: [3]u32 = undefined,
+     m: u32 = rows.none,
++    /// Per row of `filters.filter_models`: its row of the device table,
++    /// `rows.none` when the table has none.
++    forms: [filters.filter_models.len]u32 = undefined,
+ 
+     /// Compiles template `t`, `depth` subcircuit levels below the top
+     /// level, then every template its instances ask for that none
+@@ -320,7 +329,9 @@
+     /// into one `TInst` row with its pins and its settings; or reports
+     /// why not: a name the template has already (`duplicate_name`), a
+     /// master that is no primitive of the table and no `.subckt`
+-    /// (`unknown_master`), the wrong number of nodes (`port_count`).
++    /// (`unknown_master`), the wrong number of nodes (`port_count`). A
++    /// behavioural source with a filter form is its filter device's
++    /// instance (`filter`).
+     fn instance(c: *Compiler, devices: anytype, stmt: u32) Allocator.Error!void {
+         const deck = c.deck;
+         const i = deck.stmts.items(.row)[stmt];
+@@ -332,10 +343,16 @@
+         var dev: u32 = rows.none;
+         var sub: u32 = rows.none;
+         var master: Master = undefined;
++        var n_pins = inst.n_nodes;
+         if (inst.prim != .modelled) {
+             dev = c.prim[@backingInt(inst.prim)];
++            // A filter form's control pair is two more pins of its device.
++            if (inst.prim == .bsource) if (filters.filterOf(deck.settings(.bsource, i))) |form| {
++                dev = c.forms[form[1]];
++                n_pins += 2;
++            };
+             if (dev == rows.none) return c.report(.unknown_master, stmt, 0);
+-            if (inst.n_nodes < devices[dev].pins_required or inst.n_nodes > devices[dev].pins_shown) return c.report(.port_count, stmt, 0);
++            if (n_pins < devices[dev].pins_required or n_pins > devices[dev].pins_shown) return c.report(.port_count, stmt, 0);
+             master = .{ .ix = @intCast(dev), .kind = .device };
+         } else {
+             const m = @backingInt(inst.master);
+@@ -356,6 +373,7 @@
+         switch (inst.prim) {
+             inline else => |p| {
+                 const s = deck.settings(p, i);
++                if (comptime p == .bsource) if (filters.filterOf(s)) |form| try c.filter(devices, dev, stmt, form[0]);
+                 if (p == .modelled) try c.bind(stmt, sub, s) else if (p == .vsource or p == .isource) try c.source(devices, dev, stmt, p, s) else {
+                     inline for (comptime typed(p)) |pair| {
+                         if (bitsIn(@field(s, pair[0]))) |bits| try c.key(devices, dev, stmt, 0, pair[1], bits);
+@@ -367,7 +385,7 @@
+                 }
+             },
+         }
+-        try c.out.insts.append(c.arena, .{ .stmt = stmt, .master = master, .pins = pins, .n_pins = inst.n_nodes, .keys = keys, .n_keys = @intCast(c.out.keys.len - keys) });
++        try c.out.insts.append(c.arena, .{ .stmt = stmt, .master = master, .pins = pins, .n_pins = n_pins, .keys = keys, .n_keys = @intCast(c.out.keys.len - keys) });
+         c.seen[name] = true;
+     }
+ 
+@@ -463,6 +481,89 @@
+         }
+     }
+ 
++    /// Appends the pins and the settings of a behavioural source's filter
++    /// `form`, an instance of device row `dev` at statement `stmt`: the
++    /// control pair (`v(a)` is `v(a, 0)`), then a `laplace` form's
++    /// coefficients, element k of `num` and `den` at the array's ordinal
++    /// + k; a `pole` form's, multiplied out (`pole`); or a `delay` form's
++    /// `td`. A side past `filters.laplace_cap` is `out_of_range`; whether
++    /// a transfer is proper is judged per instance (`refs.resolve`).
++    fn filter(c: *Compiler, devices: anytype, dev: u32, stmt: u32, form: calls.Form) Allocator.Error!void {
++        assert(dev != rows.none);
++        assert(c.deck.stmts.items(.kind)[stmt] == .instance);
++        const ctl = switch (form) {
++            .laplace => |l| l.ctl,
++            .pole => |l| l.ctl,
++            .delay => |d| d.ctl,
++            .table => unreachable, // `filters.filterOf` returns none
++        };
++        try c.out.pins.append(c.arena, try c.netOf(ctl.a));
++        try c.out.pins.append(c.arena, if (ctl.b == rows.none) NetRef.ground else try c.netOf(ctl.b));
++        switch (form) {
++            .laplace => |l| {
++                if (l.num.len > filters.laplace_cap or l.den.len > filters.laplace_cap) return c.report(.out_of_range, stmt, 0);
++                try c.array(devices, dev, stmt, "num", l.num);
++                try c.array(devices, dev, stmt, "den", l.den);
++            },
++            .pole => |l| try c.pole(devices, dev, stmt, l),
++            .delay => |d| try c.key(devices, dev, stmt, 0, "td", d.td.v),
++            .table => unreachable, // as above
++        }
++    }
++
++    /// Appends a `pole` form's transfer as laplace coefficients at the
++    /// arrays' ordinals (`filters.multiply`, roots in the order written).
++    /// Its gain and roots are numbers when the template is compiled: one
++    /// that reads a subcircuit's parameter is `not_expressible`. More
++    /// poles than `filters.roots_max`, more zeros than poles, or a complex
++    /// root without its conjugate is `out_of_range`.
++    fn pole(c: *Compiler, devices: anytype, dev: u32, stmt: u32, form: calls.Pole) Allocator.Error!void {
++        var roots: [2][2 * filters.roots_max]f64 = undefined;
++        const lists = [2]@TypeOf(form.zeros){ form.zeros, form.poles };
++        var n: [2]u32 = .{ 0, 0 };
++        for (lists, &n) |list, *count| count.* = if (list) |l| l.len else 0;
++        if (n[1] > filters.roots_max or n[0] > n[1]) return c.report(.out_of_range, stmt, 0);
++        const gain = try c.constant(stmt, form.gain.v) orelse return;
++        // Bound: two sides of at most `roots_max` roots, two numbers each.
++        for (lists, n, &roots) |list, count, *side| for (0..count) |k| {
++            const pair = c.deck.item(@TypeOf(list.?), list.?, @intCast(k));
++            for ([2]u32{ pair.a.v, pair.b.v }, side[2 * k ..][0..2]) |bits, *x| x.* = try c.constant(stmt, bits) orelse return;
++        };
++        var num: [filters.laplace_cap]f64 = undefined;
++        var den: [filters.laplace_cap]f64 = undefined;
++        filters.multiply(gain, roots[0][0 .. 2 * n[0]], roots[1][0 .. 2 * n[1]], num[0 .. n[0] + 1], den[0 .. n[1] + 1]) catch return c.report(.out_of_range, stmt, 0);
++        for ([2][]const u8{ "num", "den" }, [2][]const f64{ num[0 .. n[0] + 1], den[0 .. n[1] + 1] }) |text, values| {
++            const first = devices[dev].resolve(text) orelse return c.report(.unknown_parameter, stmt, 0);
++            for (values, 0..) |v, k| try c.out.keys.append(c.arena, .{ .key = @as(u32, @backingInt(first)) + @as(u32, @intCast(k)), .number = v });
++        }
++    }
++
++    /// The value bits `bits` of statement `stmt` as a number now: null,
++    /// with its row reported, for one that has none or that reads a
++    /// subcircuit's parameter, a swept name or `temper` (`not_expressible`).
++    fn constant(c: *Compiler, stmt: u32, bits: u32) Allocator.Error!?f64 {
++        const v = try c.value(stmt, bits) orelse return null;
++        assert(v.tape.len > 0 or !std.math.isNan(v.number));
++        if (v.tape.len == 0) return v.number;
++        try c.report(.not_expressible, stmt, 0);
++        return null;
++    }
++
++    /// Appends element k of `list` as element k of device row `dev`'s
++    /// array parameter `text`: its key's ordinal, which names the first
++    /// element (descriptor.zig `spanOf`), + k. An array the device lacks
++    /// is `unknown_parameter`.
++    fn array(c: *Compiler, devices: anytype, dev: u32, stmt: u32, comptime text: []const u8, list: anytype) Allocator.Error!void {
++        const first = devices[dev].resolve(text) orelse return c.report(.unknown_parameter, stmt, 0);
++        assert(list.len <= filters.laplace_cap);
++        assert(@as(u32, @backingInt(first)) + list.len < sources.aux_base);
++        // Bound: one pass per element, `filters.laplace_cap` at most.
++        for (0..list.len) |k| {
++            const v = try c.value(stmt, c.deck.item(@TypeOf(list), list, @intCast(k)).v) orelse continue;
++            try c.out.keys.append(c.arena, .{ .key = @as(u32, @backingInt(first)) + @as(u32, @intCast(k)), .number = v.number, .tape = v.tape });
++        }
++    }
++
+     /// Appends the write of device key `text` in a source's layout: the
+     /// value bits `bits`, or the number `absent` when `bits` is 0. A key
+     /// the device lacks is `unknown_parameter`.
+@@ -569,6 +670,13 @@
+     }
+     for ([_][]const u8{ "0", "gnd", "ground" }, &c.ground) |text, *id| id.* = if (deck.names.find(text)) |n| @backingInt(n) else rows.none;
+     if (deck.names.find("m")) |n| c.m = @backingInt(n);
++    // A test's table may carry no model names: then it has no filter device.
++    @memset(&c.forms, rows.none);
++    if (comptime @hasField(@TypeOf(devices[0]), "name")) for (filters.filter_models, &c.forms) |model, *row| {
++        for (devices, 0..) |*d, k| {
++            if (std.mem.eql(u8, d.name, model)) row.* = @intCast(k);
++        }
++    };
+     try c.out.list.append(arena, .{ .stmt = rows.none });
+     try c.template(devices, 0, 0);
+     assert(c.out.list.items(.height)[0] <= depth_max);
+@@ -617,6 +725,9 @@
+         .vcvs => &[_][2][]const u8{.{ "gain", "gain" }},
+         .vccs => &[_][2][]const u8{.{ "gm", "gain" }},
+         .tline => &[_][2][]const u8{ .{ "z0", "z0" }, .{ "td", "td" }, .{ "f", "f" }, .{ "nl", "nl" } },
++        .mutual => &[_][2][]const u8{.{ "k", "k" }},
++        .cccs => &[_][2][]const u8{.{ "gain", "gain" }},
++        .ccvs => &[_][2][]const u8{.{ "r", "gain" }},
+         else => &[_][2][]const u8{}, // else: no typed setting of this file's
+     };
+     for (pairs) |pair| {

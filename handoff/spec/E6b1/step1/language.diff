@@ -1,0 +1,21 @@
+--- a/docs/using/language.md
++++ b/docs/using/language.md
+@@ -285,7 +285,8 @@
+ | `tline` | `a1 b1 a2 b2` | `z0=` resistance; `td=` time, or `f=` frequency with `nl` | `T1 a1 b1 a2 b2 Z0= TD=` |
+ 
+ `r`, `c`, `l`, `k`, `gain`, `gm`, `z0` and each `probe` are required. A
+-`tline` takes exactly one of `td` and `f`; `nl` needs `f`. The value of a
++`mutual`'s `inductors=` names exactly two inductors. A `tline` takes
++exactly one of `td` and `f`; `nl` needs `f`. The value of a
+ `resistor`, `capacitor` or `inductor` is a number or a parameter
+ expression; one that reads the circuit is a `bsource`.
+ 
+@@ -374,7 +375,7 @@
+ | Form | Meaning | SPICE |
+ |---|---|---|
+ | `laplace(v(a, b), num=[...], den=[...])` | the transfer function num(s)/den(s) of the control voltage, coefficients in rising powers of s | `E1 p n LAPLACE a b num / den` |
+-| `pole(v(a, b), gain, zeros=[(alpha, f), ...], poles=[...])` | `gain` times the control voltage through the given zeros and poles, each root s = −α + j2πf | `E1 p n POLE a b ...` |
++| `pole(v(a, b), gain, zeros=[(alpha, f), ...], poles=[...])` | the transfer `gain`·(s − z1)…(s − zn) / ((s − p1)…(s − pm)) of the control voltage, each root s = −α + j2πf; at most 8 poles and no more zeros than poles, each complex root with its conjugate; the roots are multiplied out in the order written. Its gain and roots are constants: they may read top-level parameters that no sweep varies, but not a subcircuit's own parameters nor `temper` | `E1 p n POLE a b a z1 ... / b p1 ...`, `gain` = a/b |
+ | `table(expr, points=[(x1, y1), (x2, y2), ...])` | the piecewise-linear table of an expression through the points, its corners smoothed over a tenth of the shorter segment and its ends held | `E1 p n TABLE {expr} = (x1,y1) ...` |
+ | `delay(v(a, b), td=)` | the control voltage `td` earlier | `E1 p n DELAY a b TD=` |
+ 

@@ -1,0 +1,106 @@
+--- a/src/frontend/tests/elab_agree.zig
++++ b/src/frontend/tests/elab_agree.zig
+@@ -162,6 +162,88 @@
+     \\
+ ;
+ 
++/// A current-controlled source of each kind on one voltage source (a
++/// chain of two 0 V sense branches), a mutual inductance, a laplace and a
++/// delay filter: written here in both languages (the language guide's
++/// SPICE column: `F1 p n Vsense gain`, `H1 p n Vsense r`, `K1 L1 L2 k`,
++/// `E1 p n LAPLACE a b num / den`, `E1 p n DELAY a b TD=`).
++const refs_sp =
++    \\refs
++    \\V1 a 0 DC 1
++    \\R1 a b 1k
++    \\R2 b 0 1k
++    \\F1 c 0 V1 2
++    \\R3 c 0 1k
++    \\H1 d 0 V1 500
++    \\R4 d 0 1k
++    \\L1 b e 1m
++    \\R5 e 0 1k
++    \\L2 f 0 4m
++    \\R6 f 0 1k
++    \\K1 L1 L2 0.5
++    \\E1 g 0 LAPLACE b 0 1 / 1 1m
++    \\R7 g 0 1k
++    \\G1 h 0 DELAY b 0 TD=1n
++    \\R8 h 0 1
++    \\.op
++    \\.end
++    \\
++;
++const refs_esp =
++    \\.title "refs"
++    \\V1 (a 0) vsource dc=1V
++    \\R1 (a b) resistor r=1k
++    \\R2 (b 0) resistor r=1k
++    \\F1 (c 0) cccs gain=2 probe=V1
++    \\R3 (c 0) resistor r=1k
++    \\H1 (d 0) ccvs r=500Ohm probe=V1
++    \\R4 (d 0) resistor r=1k
++    \\L1 (b e) inductor l=1mH
++    \\R5 (e 0) resistor r=1k
++    \\L2 (f 0) inductor l=4mH
++    \\R6 (f 0) resistor r=1k
++    \\K1 () mutual k=0.5 inductors=[L1, L2]
++    \\E1 (g 0) bsource v=laplace(v(b), num=[1], den=[1, 1ms])
++    \\R7 (g 0) resistor r=1k
++    \\G1 (h 0) bsource i=delay(v(b), td=1ns)
++    \\R8 (h 0) resistor r=1Ohm
++    \\.op
++    \\
++;
++
++/// A current-controlled source inside a subcircuit, twice: each instance
++/// senses its own source.
++const sensed_sp =
++    \\sensed
++    \\.subckt s p
++    \\Vs p q DC 0
++    \\Rs q 0 1k
++    \\Fs r 0 Vs 1
++    \\Rr r 0 1k
++    \\.ends s
++    \\V1 a 0 DC 1
++    \\X1 a s
++    \\X2 a s
++    \\.op
++    \\.end
++    \\
++;
++
++const sensed_esp =
++    \\.title "sensed"
++    \\.subckt s (p) {
++    \\    Vs (p q) vsource dc=0V
++    \\    Rs (q 0) resistor r=1k
++    \\    Fs (r 0) cccs gain=1 probe=Vs
++    \\    Rr (r 0) resistor r=1k
++    \\}
++    \\V1 (a 0) vsource dc=1V
++    \\X1 (a) s
++    \\X2 (a) s
++    \\.op
++    \\
++;
++
+ // ---- private ----
+ 
+ /// The corpus deck tests/conformance/tests/netlist/tran/pwl_long.sp in
+@@ -273,6 +355,14 @@
+     try agree(try pwlLong(a, true), try pwlLong(a, false));
+ }
+ 
++test "two current-controlled sources on one source, a mutual inductance, a laplace and a delay filter prepare as their legacy twin" {
++    try agree(refs_sp, refs_esp);
++}
++
++test "a current-controlled source in each of two subcircuit instances senses its own instance's source, as its legacy twin" {
++    try agree(sensed_sp, sensed_esp);
++}
++
+ test "a value a device refuses is a row at its statement; a statement no stage reads yet is NotElaborated" {
+     // Oracle: by hand. R1's r = 1e308*10 overflows to infinity, which no
+     // stage before binding refuses (the elaborator refuses NaN alone) and

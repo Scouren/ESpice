@@ -1,0 +1,50 @@
+--- a/src/frontend/tests/build_agree.zig
++++ b/src/frontend/tests/build_agree.zig
+@@ -6,7 +6,8 @@
+ //! must agree in every field the bound golden prints (tools/prepdump.zig
+ //! `dumpBound`): sizes, flags, node names, the pattern and its blocks, and
+ //! per batch its facts, each instance's rows and each parameter's bits;
+-//! and beyond the golden, per instance, its Model row and every scalar
++//! and beyond the golden, per instance, the bytes of the Model row it
++//! uses and every scalar
+ //! field of the catalog's table (host fields, integer parameters, the
+ //! Instance) and its `$param_given` bits.
+ //! Oracle: the legacy path (a differential test). Each number is written
+@@ -22,6 +23,7 @@
+ 
+ const std = @import("std");
+ const testing = std.testing;
++const assert = std.debug.assert;
+ const core = @import("core");
+ const device = @import("device");
+ const input = @import("../Jobs.zig");
+@@ -43,7 +45,8 @@
+ const no_models: [8]design.ModelId = @splat(.none);
+ 
+ /// Fails at the first field of the bound golden (`dumpBound`) where `new`
+-/// differs from `old`, or at the first instance whose Model row, scalar
++/// differs from `old`, or at the first instance whose bytes of the Model
++/// row it uses, scalar
+ /// fields or given bits differ (`expectSameRows`). Public for the
+ /// language path's differential test (elab_agree.zig).
+ pub fn expectSameCircuit(old: *device.Circuit, new: *device.Circuit) !void {
+@@ -149,11 +152,15 @@
+ }
+ 
+ /// Fails where instance `i` differs in what the golden's parameter layout
+-/// leaves out (batch_params.zig `paramField`): its Model row, every scalar
+-/// field of the catalog's table (non-f64 parameters, the host-written `__`
+-/// fields, the Instance's fields) and its Model's `$param_given` bits.
++/// leaves out (batch_params.zig `paramField`): every scalar field of the
++/// catalog's table in the Model row it uses and in its Instance (non-f64
++/// parameters, the host-written `__` fields) and that Model's
++/// `$param_given` bits. The row's
++/// index is no part of it: `device.build` shares a row only when the
++/// whole Model row is byte-identical (proto_store.zig:103-111, 133-142),
++/// while the legacy pass keeps such rows apart.
+ fn expectSameRows(t: usize, ol: device.abi.ParamLayout, nl: device.abi.ParamLayout, i: u32) !void {
+-    try testing.expectEqual(ol.model_of[i], nl.model_of[i]);
++    assert(i < ol.count and i < nl.count);
+     const name = B.descriptors[t].name;
+     const om = ol.models + @as(usize, ol.model_of[i]) * ol.model_stride;
+     const nm = nl.models + @as(usize, nl.model_of[i]) * nl.model_stride;
