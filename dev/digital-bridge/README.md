@@ -1,10 +1,20 @@
 # VerA digital bridge: evidence
 
-The VerA change lives on branch `digital-bridge` of `/home/user/vera-dev`
-(base: 0bc0092b, VerA v0.23.0, the commit ESpice pins). It changes
-`lib/sim/rt/device.zig` (the `.v` contract device) and `lib/sim/rt/State.zig`;
-ESpice is unchanged. These files re-run the comparison against an ESpice
-install whose `share/espice/vera/lib` points at that VerA.
+The change is in VerA, not in ESpice: `lib/sim/rt/device.zig` (the `.v`
+contract device) and `lib/sim/rt/State.zig`. It is two commits on top of
+VerA 0bc0092b (v0.23.0, the commit ESpice pins), kept here as patches until
+they land in VerA and `build.zig.zon` pins the result:
+
+```sh
+cd <VerA checkout at 0bc0092b>
+git am <ESpice>/dev/digital-bridge/vera/*.patch
+zig build check test-vdev test-sim test-unit      # the four new tests are in tests/host/vdev_host.zig
+```
+
+ESpice itself is unchanged. The files below re-run the comparison against an
+ESpice install whose `share/espice/vera/lib` points at the patched VerA
+(`/home/user/vera-dev` in the session that measured this; substitute your
+checkout).
 
 ## How to re-run
 
@@ -125,3 +135,14 @@ submodule checked out at its pinned a763eee:
   last visible change) runs the engine there; that is correct for a host that
   steps anywhere, and costs ESpice nothing since it lands on `land`.
 - `v4_dff_procs.sp`: see V4.
+
+## Changelog lines for the pin bump
+
+ESpice's behaviour changes only when `build.zig.zon` pins a VerA that carries
+the two patches. These are the lines for that commit (every number from the
+tables above):
+
+- `.v` devices synchronize only on visible output changes: a design with an internal 1 ns clock that no pin reads took 999 accepted steps against 357 without the clock, and its waveform differed by 21 mV; both now take 357 steps and agree exactly (`d2_clock` / `d2_plain`).
+- A late A2D crossing that wakes a process asks for one retry at the crossing + ttol/2: rejections per waking crossing fell from 7.00 to 1.00 on a 100-edge flip-flop deck (700 to 100), and accepted steps from 13047 to 11547.
+- Visible output changes less than `ttol` apart land once: an 8-bit bus skewed 1 ps per bit went from 144 to 18 breakpoint landings over 9 updates, and from 1744 to 1060 accepted steps.
+- A quiet digital engine no longer allocates a 64 KiB stdout buffer on every step that runs it: the per-step arena of a 2000-flip-flop device fell from 105912 to 9358 bytes.
