@@ -60,7 +60,7 @@ and differential oracles come first; coverage and fuzzing alone cannot see it.
 
 | Tier | Where | Contents |
 |---|---|---|
-| Edit loop | local, seconds | `zig build check --watch -fincremental`; `zig build test -Dtest-filter=… -- --filter …` |
+| Edit loop | local, seconds | `zig build check --watch -fincremental`; `zig build test -Dtest-roots=… -Dtest-filter=… -- --filter …` |
 | Merge gate | `test.yml`, `cross.yml`, `nix.yml` on every PR, push to `main` and merge queue | on Linux and macOS: `zig build test` in ReleaseSafe (every suite, fuzz-corpus replay, the corpus with its name list, metamorphic rewrites, codegen and HIP compile probes, the C API example, bench-adapter tests), every docs deck, release-matrix unit tests; every release target compiled; `nix flake check` and smoke |
 | Nightly | `nightly.yml`, 06:17 UTC | corpus with KCL certificates, the perturbed corpus (LOOSE list in the summary), `zig build test --fuzz=20M` (every fuzz target), `tools/determinism.sh` (1 thread against 8), `tools/adversarial.py`, `zig build bench` against ngspice, VACASK and Xyce |
 | Docs deploy | `pages.yml` on `main` | the playground's espice.wasm against native espice over the corpus |
