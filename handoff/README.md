@@ -143,6 +143,23 @@ session is told to.
 8. Line ceilings of the plan are estimates: E1 came to 247 for 180, E2 to 187 for 120, E3 to 353
    for 220, each accepted. A shrink pass over `src/frontend/elab/` runs before the swap.
 
+9. The owner, 2026-11-28: ESPice is a new language. Where the old reader or ngspice has a quirk
+   that contradicts `docs/using/language.md`, the guide wins: the quirk is the translator's (SPRack)
+   to rewrite, and the legacy differential is no oracle for that case (a hand derivation from the
+   guide and the device model's equations is). Decided under it, by the lead:
+   - `m=` on a subcircuit instance is m identical copies in parallel: currents scale by m,
+     voltages do not. Every device with a multiplier takes the product; a voltage-defined element
+     (V, E, H, a `v=` B) does not (parallel copies of an ideal source are that source). This is the
+     old reader's set, so E4 stands; whether an inductor's `mfactor` binds as L/m is checked at
+     integration (E4 spec, section 9).
+   - Monte Carlo and mismatch with `m=` (E12): a global (process) draw is one draw shared by the
+     copies; a local (mismatch) draw's sigma scales by 1/sqrt(m), the spread of m averaged copies.
+   - An isource's `sffm(... td=)` is a delay, as the guide says, not ngspice's modulation phase
+     (isrcload.c); without a delay field in `isource.va`, E6a refuses `td=` there.
+10. E6 is split (lead, at E6's spec): E6a sources, waves, `pwl`, AC/distortion/port rows and a plain
+   `.tran` (about 350 lines); E6b the behavioural source and `laplace pole table delay` (about 550,
+   300 of them device-owned), which also settles risk 3 (`i()` in a tape, `probe=` of F and H).
+
 Corpus facts behind 5 to 7 (`tools/corpus_counts.py`, the 1,097 `.sp` files of the corpus): `.if` inside a `.subckt` 0,
 nested `.subckt` 0, `.param` inside a top-level `.if` 0, `m=` on an X line 4.
 
@@ -152,9 +169,7 @@ nested `.subckt` 0, `.param` inside a top-level `.if` 0, `m=` on an X line 4.
   `.espice 1` header (`SPRack/grammars/espice.spgrammar:4-6`). Until it writes the final language
   no corpus deck reaches the new reader. The requirements are collected in
   `spec/E3-templates.md`, heading "For the translator (SPRack)"; add to that list as you go.
-- `m=`: which devices take the multiplier (the old reader left V, E, H, T and voltage-type B
-  alone; a multiplied voltage source changes its `i()`), and Monte Carlo or mismatch with `m=`
-  (copies draw m times, the product once). Marked "decide at integration" in the E3 spec.
+- `m=` and the isource `sffm td`: decided, section 6 decision 9.
 - PR titles are stale ("(.espice 1)" on #267, "ngspice-only reader" on #265). Draft new titles
   and bodies; `release/release-notes.md` is the draft so far. It claims no speed-up: no commit
   measured the shipped executable end to end.
