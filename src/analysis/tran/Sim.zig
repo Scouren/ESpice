@@ -44,6 +44,7 @@ const root = @import("../types.zig");
 const host_ops = @import("host_ops.zig");
 const integrator = @import("integrator.zig");
 const sim_init = @import("sim_init.zig");
+const trbdf2 = @import("trbdf2.zig");
 const Tangents = @import("Tangents.zig");
 const tran_types = @import("types.zig");
 const Emir = @import("emir.zig").Emir;
@@ -255,9 +256,15 @@ pub fn deinit(s: *Sim) void {
 }
 
 /// The scalar loop: each attempt's Newton through `converger.run`, a
-/// numerical failure retrying the step. Returns `finish`'s value, or
+/// numerical failure retrying the step; under trbdf2, `trbdf2.drive`. Returns `finish`'s value, or
 /// false when the run ended short of t_stop.
 pub fn drive(s: *Sim) !bool {
+    // TR-BDF2 has its own step machine; the OPtran fallback, which holds
+    // every source at t = 0, integrates with the trapezoid instead.
+    if (s.options.method == .trbdf2) {
+        if (!s.options.sources_at_zero) return trbdf2.drive(s);
+        s.options.method = .trapezoidal;
+    }
     while (try s.begin(HostOps{})) |a| {
         const nr = converger.run(s.ckt, s.ws, s.trial, a.t_dev, a.nr_opts, a.hook) catch |err| switch (err) {
             error.QueryCancelled, error.OutOfMemory => return err,

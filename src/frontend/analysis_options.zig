@@ -135,6 +135,7 @@ fn foldOptions(config: []const netlist.Config, dialect: netlist.Dialect, line: *
     });
     const methods = std.StaticStringMap(requests.Method).initComptime(.{
         .{ "gear", .gear_2 }, .{ "trap", .trapezoidal }, .{ "trapezoidal", .trapezoidal }, .{ "bdf", .gear_2 },
+        .{ "trbdf2", .trbdf2 },
     });
     var o: DeckOptions = .{ .tnom_c = if (dialect == .hspice) 25 else 27 };
     var maxord: ?f64 = null;

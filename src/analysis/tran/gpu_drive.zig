@@ -227,7 +227,7 @@ pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome)
 fn gpuLaneRefusal(ckt: *const root.Circuit, opts: Options) ?[]const u8 {
     if (!gpu_lanes.available) return "no GPU images";
     if (opts.uic or opts.snapshot or opts.sources_at_zero or opts.tangents.len != 0) return "uic, snapshot, OPtran or tangents";
-    if (integrator.order(opts.method) > 2) return "gear-3..6";
+    if (integrator.order(opts.method) > 2 or opts.method == .trbdf2) return "gear-3..6 or trbdf2";
     if (ckt.vpi != null or ckt.display != null or ckt.load_check != null) return "VPI, display tasks or a load check";
     if (ckt.minDelay() != null) return "a delay line";
     if (ckt.has_charge and (ckt.knobs.no_qtape or ckt.qTapeLen() == 0)) return "no charge tape";
