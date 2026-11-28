@@ -26,6 +26,7 @@ cd dev/digital-bridge
 erun python3 bridge.py ../../zig-out-dev/bin/espice metrics          # D2-D5, after
 erun python3 bridge.py /home/user/ESpice/zig-out/bin/espice metrics  # D2-D5, before (pinned VerA)
 erun python3 bridge.py ../../zig-out-dev/bin/espice expect ../../tests/conformance/tests/netlist/hdl/verilog_*.sp  # D1
+erun python3 bridge.py ../../zig-out-dev/bin/espice twin             # the .v deck against its analog twin
 ```
 
 `bridge.py` runs each deck from its own directory with a fresh
@@ -75,6 +76,34 @@ After (branch `digital-bridge`):
 D3's landings are the 4 ramp ends of the 4 output edges, before and after:
 the 17 input ticks land nowhere. Its ramps now start exactly ttol/2 = 10 ps
 after the secant crossing (the one retry `request_reject_at` asks for).
+
+## Against an analog twin (`bridge.py ESPICE twin`)
+
+The question the bridge exists to answer: does a Verilog module cost more
+than the behavioural source a designer would write in its place? `d2_twin.sp`
+is `d2_plain.sp` with the flip-flop replaced by what its D2A bridge is: a
+40 ns PULSE (1 ns edges, starting ttol/2 = 10 ps after each rising clock
+crossing) behind 1 ohm. Measured 2026-11-28, Debug `espice`,
+`ZP_TRAN_STATS=1`; `max abs dv` is v(q) of the `.v` run, interpolated, against
+the twin's samples (5 V swing).
+
+| deck | VerA | reltol | accepted | attempts | nr_iters | rej[state] | rej[lte] | bp_landings | max abs dv |
+|---|---|---|---|---|---|---|---|---|---|
+| D2 plain (.v) | 0bc0092b | default | 427 | 487 | 974 | 40 | 20 | 50 | 0.0564 V |
+| D2 plain (.v) | patched | default | 357 | 387 | 774 | 10 | 20 | 50 | 0.0668 V |
+| D2 twin (PULSE) | | default | 407 | 422 | 844 | 0 | 15 | 60 | |
+| D2 plain (.v) | 0bc0092b | 1e-5 | 747 | 827 | 1654 | 40 | 40 | 50 | 0.00794 V |
+| D2 plain (.v) | patched | 1e-5 | 697 | 762 | 1524 | 10 | 55 | 50 | 0.00954 V |
+| D2 twin (PULSE) | | 1e-5 | 747 | 782 | 1564 | 0 | 35 | 60 | |
+
+With the pinned VerA the module costs 15 % more Newton iterations than its
+twin at the default tolerances (974 against 844); with the patches it costs
+8 % fewer (774), because it lands on 50 breakpoints where the twin's second
+source adds 10 more. The waveforms differ by 67 mV at the default tolerances
+(the two runs' own bound is 2 trtol reltol vdd = 70 mV) and by 9.5 mV at
+reltol = 1e-5: the difference shrinks with the tolerance, so it is the
+solver's and the interpolation's, not the twin's. One deck, counts only: the
+digital engine's own time per step is not in them (see V4 below).
 
 ## D1
 
