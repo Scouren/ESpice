@@ -336,6 +336,13 @@ step past `tstart`, not `tstart` itself. `uic` starts from the `.ic` values inst
 operating point. Trapezoidal integration by default; `.option method=gear`
 selects Gear-2, and `.option maxord=1` backward Euler under either method.
 As in ngspice, no method runs above order 2, so `maxord` 3 to 6 is Gear-2.
+`.option method=trbdf2` selects TR-BDF2: one step is a trapezoid over the
+first 2 - sqrt(2) of it and a Gear-2 solve over the rest, so a step costs two
+Newton solves, damps the trapezoid's ringing and needs no order drop or step
+cut after a breakpoint. It runs on the CPU, one circuit at a time, and
+refuses a circuit it cannot roll back mid-step: one with a Verilog module or
+another device that keeps state between points, a delay line, VPI, `--emir`
+or tangents (`IntegratorUnsupported`, with the reason logged).
 Plot `Transient Analysis`, first column `time`.
 
 ```text
