@@ -650,12 +650,12 @@ Each light probe gave one RED run. Every probe went red:
 | norefs | 2 failed |
 | nopath | 2 failed |
 | nokind | 1 failed |
-| noctl | 1 failed |
+| noctl | the named test panics (index 8, len 6 at expand.zig:281) with only the two `c.out.pins.append` lines removed; 4 failed when `n_pins += 2` is dropped too (measured at implementation, a826ab6) |
 | propertrue | 2 failed |
 | readsbsrc | 1 failed |
 | nogain | 3 failed |
 | consttape | 1 failed |
-| rrsign | 4 failed |
+| rrsign | 5 failed: the fifth is refs_test.zig:244, the top-level-parameter writes check added in the review round (measured at implementation, a826ab6) |
 | rifactor | 1 failed |
 | pairedtrue | 2 failed |
 | trimmedlen | 2 failed |
