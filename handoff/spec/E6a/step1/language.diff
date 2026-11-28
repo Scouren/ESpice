@@ -1,0 +1,18 @@
+--- a/docs/using/language.md
++++ b/docs/using/language.md
+@@ -337,12 +337,13 @@
+ A wave's first two arguments are positional values (volts on a `vsource`,
+ amperes on an `isource`); the rest are keyed, and one left out takes the
+ default shown, else 0. A keyed time is a `time`, a frequency a
+-`frequency` and a phase an `angle` in degrees.
++`frequency` and a phase an `angle` in degrees. A wave's time or frequency is
++never negative; given as 0, it takes its default.
+ 
+ | Wave | Value over time | SPICE |
+ |---|---|---|
+ | `pulse(v1, v2, td=, tr=, tf=, pw=, per=, phase=)` | `v1` until `td`, a rise to `v2` in `tr`, `v2` for `pw`, a fall to `v1` in `tf`, repeated every `per`. `tr`, `tf` default to the `.tran` step, `pw` and `per` to its stop time, also when 0; `phase` starts the train that far into its period | `PULSE(v1 v2 td tr tf pw per phase)` |
+-| `sin(vo, va, freq=, td=, theta=, phase=)` | `vo` until `td`, then `vo` + `va`·e^(−`theta`·(t − `td`))·sin(2π·`freq`·(t − `td`) + `phase`). `theta` is the damping in 1/s, a `real`; `freq` omitted or 0 is 1/stop time | `SIN(vo va freq td theta phase)` |
++| `sin(vo, va, freq=, td=, theta=, phase=)` | until `td` its value there, `vo` + `va`·sin(`phase`) (so it is continuous), then `vo` + `va`·e^(−`theta`·(t − `td`))·sin(2π·`freq`·(t − `td`) + `phase`). `theta` is the damping in 1/s, a `real`; `freq` omitted or 0 is 1/stop time | `SIN(vo va freq td theta phase)` |
+ | `exp(v1, v2, td1=, tau1=, td2=, tau2=)` | `v1` until `td1`, an exponential toward `v2` with time constant `tau1` until `td2`, then one back toward `v1` with `tau2`. Omitted or 0, `td1`, `tau1` and `tau2` are the `.tran` step and `td2` is `td1` plus the step | `EXP(v1 v2 td1 tau1 td2 tau2)` |
+ | `pwl(points=[(t1, v1), (t2, v2), ...], r=, td=)` | straight lines through the points; `r=` repeats from that time; `td=` delays the whole table | `PWL(t1 v1 t2 v2 ...) r= td=` |
+ | `sffm(vo, va, fm=, mdi=, fc=, td=, phasem=, phasec=)` | `vo` + `va`·sin(2π·`fc`·t + `phasec` + `mdi`·sin(2π·`fm`·t + `phasem`)) after `td`. `fm` defaults to 5/stop time but must be given when a later key is, `mdi`, a `real`, to 90, `fc` (also when 0) to 500/stop time | `SFFM(vo va fm mdi fc td phasem phasec)` |

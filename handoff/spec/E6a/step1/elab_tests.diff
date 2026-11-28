@@ -1,0 +1,8 @@
+--- a/src/frontend/elab_tests.zig
++++ b/src/frontend/elab_tests.zig
+@@ -69,4 +69,5 @@
+     _ = @import("elab/template_test.zig");
+     _ = @import("elab/expand_test.zig");
+     _ = @import("elab/publish_test.zig");
++    _ = @import("elab/sources_test.zig");
+ }

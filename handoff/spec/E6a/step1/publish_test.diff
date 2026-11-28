@@ -1,0 +1,74 @@
+--- a/src/frontend/elab/publish_test.zig
++++ b/src/frontend/elab/publish_test.zig
+@@ -145,6 +145,71 @@
+     , try text(a, dk));
+ }
+ 
++test "sources' AC rows and the drive they add up to, a voltage source's tones, and a pwl's tail, bound" {
++    // Oracle: the old pass by hand (net_card.zig:100-178, net_cards.zig
++    // `sourceAc` and `sourceDisto`, net_publish.zig `acExcitation`). Nodes
++    // in walk order: 0, a, c, and V2's joint (named ""). Bound in letter
++    // order: V1 numbers a 1, its branch 2; V2 c 3, the joint 4, its
++    // branch 5; its tail's source its branch 6; I1, R1 nothing new; n = 7.
++    // Probes: the branches of V1 and V2 (the tail's source is a card
++    // alone), then the named rows 1 and 3; the output node is c, the last
++    // named net: 3. V1's tones (0.5, 30) and (0.25, 0); V2's chain ends at
++    // ground. AC rows: V1 2 at 90 degrees: unit (cos, sin) of the double
++    // nearest pi/2, (6.123233995736766e-17, 1), times 2; V2 none: 0, unit
++    // 1; I1 1 at 0 times its m = 2. The drive: each row's phasor added
++    // at its - row: V1's at row 2 (and 7 + 2), I1's at row 1 (and 8).
++    // Four statements make devices: V1, V2, I1, R1.
++    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var pts: std.ArrayList(u8) = .empty;
++    for (0..65) |k| try pts.print(a, "{s}({d}, 0)", .{ if (k == 0) "" else ", ", k });
++    const src = try std.fmt.allocPrint(a, "V1 (a 0) vsource ac=2 acphase=90 distof1=(0.5, 30) distof2=0.25\nV2 (c 0) vsource wave=pwl(points=[{s}])\nI1 (0 a) isource ac=1 m=2\nR1 (a c) resistor r=1\n", .{pts.items});
++    var deck = try esp.parse(a, testing.io, .{ .path = "deck.esp", .bytes = src });
++    try testing.expectEqual(0, deck.diags.items.len);
++    var e = try elab.elaborate(a, &deck, &@import("testing.zig").sources);
++    try testing.expectEqual(0, e.diags.len);
++    const bound: publish.Bound = .{ .n = 7, .node_rows = &.{ 0, 1, 3, 4 }, .batches = &.{
++        .{ .design = 1, .role = .vsource, .ports = 2, .n_u = 3, .rows = &.{ 1, 7, 2, 3, 4, 5, 4, 7, 6 } },
++        .{ .design = 2, .role = .isource, .ports = 2, .n_u = 2, .rows = &.{ 7, 1 }, .mult = @fromBackingInt(45) },
++        .{ .design = 0, .role = .other, .ports = 2, .n_u = 2, .rows = &.{ 1, 3 } },
++    } };
++    const dk = try publish.publish(a, &deck, &e, bound);
++    try testing.expectEqualSlices(u32, &.{ 2, 5, 1, 3 }, dk.probes);
++    for (dk.probe_labels, [_][]const u8{ "i(v1)", "i(v2)", "v(a)", "v(c)" }) |l, w| try testing.expectEqualStrings(w, l);
++    try testing.expectEqual(1, dk.source_node);
++    try testing.expectEqual(2, dk.source_branch);
++    try testing.expectEqual(3, dk.output_node);
++    const b = dk.bindings;
++    try testing.expectEqual(2, b.v_names.len);
++    try testing.expectEqualSlices(u32, &.{ 2, 5 }, b.v_branches);
++    try testing.expectEqualSlices(u32, &.{ 1, 3 }, b.v_pos);
++    try testing.expectEqualSlices(u32, &.{ 0, 0 }, b.v_neg);
++    try testing.expectEqualSlices([2]f64, &.{ .{ 0.5, 30 }, .{ 0, 0 } }, b.v_distof1);
++    try testing.expectEqualSlices([2]f64, &.{ .{ 0.25, 0 }, .{ 0, 0 } }, b.v_distof2);
++    try testing.expectEqualSlices(u32, &.{0}, b.i_pos);
++    try testing.expectEqualSlices(u32, &.{1}, b.i_neg);
++    const want = [_]core.query.Sens.AcSource{
++        .{ .name = "v1", .pos = 0, .neg = 2, .re = 1.2246467991473532e-16, .im = 2, .unit = .{ 6.123233995736766e-17, 1 } },
++        .{ .name = "v2", .pos = 0, .neg = 5, .re = 0, .im = 0, .unit = .{ 1, 0 } },
++        .{ .name = "i1", .pos = 0, .neg = 1, .re = 2, .im = 0, .unit = .{ 2, 0 } },
++    };
++    try testing.expectEqual(want.len, b.ac_sources.len);
++    for (want, b.ac_sources) |w, got| {
++        try testing.expectEqualStrings(w.name, got.name);
++        try testing.expectEqual(w.pos, got.pos);
++        try testing.expectEqual(w.neg, got.neg);
++        try testing.expectEqualSlices(f64, &.{ w.re, w.im, w.unit[0], w.unit[1] }, &.{ got.re, got.im, got.unit[0], got.unit[1] });
++    }
++    try testing.expectEqualSlices(f64, &.{ 0, 2, 1.2246467991473532e-16, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0 }, dk.ac_drive);
++    var cards: std.ArrayList(u8) = .empty;
++    for (dk.cards) |c| try cards.print(a, " d{d}:{s}:{d}", .{ @backingInt(c.type), c.name, c.index });
++    try testing.expectEqualStrings(" d4:v1:0 d4:v2:1 d4:v2:2 d5:i1:0 d0:r1:0", cards.items);
++    // The deck's device count is its statements' (the old pass's
++    // `Netlist.deviceCount`, Jobs.zig): a tail's source is none.
++    try testing.expectEqual(4, dk.n_devices);
++}
++
+ test "every plan and report column reaches its deck field" {
+     // Oracle: core/plan.zig, report.zig and deck.zig by hand: each column
+     // has the deck field the old path filled from the same fact

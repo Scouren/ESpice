@@ -1,0 +1,49 @@
+--- a/src/frontend/elab/root_test.zig
++++ b/src/frontend/elab/root_test.zig
+@@ -197,18 +197,23 @@
+ 
+ test "the first statement no stage reads yet is `unread`; a deck of statements the stages read has none" {
+     // Oracle: by hand, each deck against the list `Elaborated.unread`
+-    // gives. The first reads all through: a source's `dc` and an
+-    // instance's `m` are read. `.tran`, an `.op` at a time, a source's
+-    // `ac=`, a capacitor's or an inductor's `ic=`, a line and `.ic` are
+-    // not; the top level is looked at before the subcircuits' bodies, so
+-    // the inductor inside `s` is found after X1, which is read. The
+-    // docs twins rc_lowpass and opamp_subckt each drive a source with
+-    // `wave=` or `ac=`.
++    // gives. The first reads all through: a source's `dc`, `wave`, `ac`
++    // and a voltage source's `distof1`, an instance's `m` and a plain
++    // `.tran` are read. A `.tran` with `uic`, an `.option` a transient
++    // reads that no stage reads yet (`xmu`), an `.op` at a time, a
++    // source's `port=`, a current source's `distof1=`, a capacitor's or
++    // an inductor's `ic=`, a line and `.ic` are not; the top level is
++    // looked at before the subcircuits' bodies, so the inductor inside `s`
++    // is found after X1, which is read. In the docs twins rc_lowpass and
++    // opamp_subckt the sources are read now (`testing.sources` has the
++    // wave's fields), and the first statement not read is an analysis.
+     const cases = [_][2][]const u8{
+-        .{ "R1 (a 0) resistor r=1\nV1 (a 0) vsource dc=1V\nI1 (0 a) isource dc=1mA m=2\n.op\n", "" },
+-        .{ "R1 (a 0) resistor r=1\n.tran stop=1ms step=1us\n.op\n", ".tran" },
++        .{ "R1 (a 0) resistor r=1\nV1 (a 0) vsource dc=1V ac=1 distof1=0.5\nI1 (0 a) isource dc=1mA m=2\n.tran stop=1ms step=1us\n.op\n", "" },
++        .{ "R1 (a 0) resistor r=1\n.tran stop=1ms step=1us uic\n.op\n", ".tran" },
++        .{ ".option xmu=0.4\nR1 (a 0) resistor r=1\n", ".option" },
++        .{ "R1 (a 0) resistor r=1\nI1 (0 a) isource dc=1mA distof1=0.5\n", "I1" },
+         .{ "R1 (a 0) resistor r=1\n.op at=[1ms]\n", ".op at" },
+-        .{ "R1 (a 0) resistor r=1\nV1 (a 0) vsource dc=1V ac=1V\n", "V1" },
++        .{ "R1 (a 0) resistor r=1\nV1 (a 0) vsource dc=1V port=1\n", "V1" },
+         .{ "C1 (a 0) capacitor c=1nF ic=1V\nR1 (a 0) resistor r=1\n", "C1" },
+         .{ ".subckt s (p) { L1 (p 0) inductor l=1 ic=1mA }\nX1 (a) s\nR1 (a 0) resistor r=1\n", "L1" },
+         .{ "T1 (a 0 b 0) tline z0=50 td=1ns\nR1 (a 0) resistor r=1\n", "T1" },
+@@ -230,10 +235,10 @@
+     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+-    for ([_][2][]const u8{ .{ "rc_lowpass.esp", "V1 (in 0)" }, .{ "opamp_subckt.esp", "VIN (in 0)" } }) |twin| {
++    for ([_][2][]const u8{ .{ "rc_lowpass.esp", ".ac freq" }, .{ "opamp_subckt.esp", ".tf out" } }) |twin| {
+         const path = try std.fmt.allocPrint(a, "tests/lang/examples/{s}", .{twin[0]});
+         var deck = try esp.parse(a, testing.io, .{ .path = path });
+-        const e = try elab.elaborate(a, &deck, &fakes);
++        const e = try elab.elaborate(a, &deck, &@import("testing.zig").sources);
+         try testing.expectEqual(0, e.diags.len);
+         try testing.expectEqual(std.mem.find(u8, deck.files.items(.bytes)[0], twin[1]).?, deck.stmts.items(.at)[e.unread]);
+     }

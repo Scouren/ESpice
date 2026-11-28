@@ -1,0 +1,207 @@
+//! A deck in the ESPice language run from disk through the real
+//! `Jobs.prepare` path (`Problem.init` with a file source): its header
+//! detected and lowered before `.alter` runs split, an `.include` of a
+//! legacy file, a `.hdl` Verilog-A module instance, and a legacy deck that
+//! includes a file in the language (source.zig's hook). And a deck in the
+//! language with no header run through the reader and the elaborator
+//! (`Options.language`, `Jobs.prepareLanguage`).
+//! Oracle: the legacy reader as reference implementation. Each deck has a
+//! legacy twin written by hand from the spec's Legacy entries; both run,
+//! and every query's columns and points, and the printed `.meas` text,
+//! are the same (values by `==`; the two read to the same cards; through
+//! the elaborator, to the same circuit and deck).
+
+const std = @import("std");
+const api = @import("espice");
+const t = std.testing;
+
+/// A Verilog-A resistor whose ports are declared `(p, n)`.
+const va_r =
+    \\`include "disciplines.vams"
+    \\module va_r(p, n);
+    \\    inout p, n;
+    \\    electrical p, n;
+    \\    parameter real r = 1.0 from (0:inf);
+    \\    analog I(p, n) <+ V(p, n) / r;
+    \\endmodule
+    \\
+;
+
+/// Two equal resistors, in each dialect.
+const cells_legacy = "* legacy cells\n.subckt div2 a b g\nR1 a b 1k\nR2 b g 1k\n.ends\n";
+const cells_new =
+    \\.espice 1
+    \\.subckt div2 (a b g) {
+    \\    R1 (a b) resistor 1kOhm
+    \\    R2 (n=g p=b) resistor 1kOhm
+    \\}
+    \\
+;
+
+const top_new =
+    \\.espice 1
+    \\.title "lang deck"
+    \\.include "cells.sp"
+    \\.hdl "va_r.va"
+    \\.param rl = 1kOhm
+    \\V1    (in 0)              vsource 1V
+    \\X1    (a=in b=mid g=0)    div2
+    \\N1    (mid 0)             va_r r=2k
+    \\Rload (mid 0)             resistor rl
+    \\.op
+    \\.dc V1=lin(0, 1V, step=0.5V)
+    \\.meas dc vm = find(v(mid), at=1)
+    \\.alter {
+    \\    .param rl = 2kOhm
+    \\}
+    \\
+;
+
+const top_legacy =
+    \\lang deck
+    \\.include "cells.sp"
+    \\.hdl "va_r.va"
+    \\.param rl=1k
+    \\V1 in 0 DC 1
+    \\X1 in mid 0 div2
+    \\N1 mid 0 va_r r=2k
+    \\Rload mid 0 {rl}
+    \\.op
+    \\.dc V1 0 1 0.5
+    \\.meas dc vm find v(mid) at=1
+    \\.alter
+    \\.param rl=2k
+    \\.end
+    \\
+;
+
+/// A legacy deck reading its cells from a file; `{s}` names the file.
+const reverse = "legacy includes {s}\n.include \"{s}\"\nV1 in 0 1\nX1 in mid 0 div2\n.op\n.end\n";
+
+/// tests/lang/examples/divider.esp, the twin of docs/examples/divider.sp.
+const divider_esp = ".title \"Voltage divider\"\n// A 10 V source across 1k over 3k.\nV1 (in 0)  vsource  dc=10V\nR1 (in out) resistor r=1k\nR2 (out 0)  resistor r=3k\n.op\n";
+
+/// tests/lang/examples/sources.esp, the twin of docs/examples/sources.sp.
+const sources_esp = ".title \"Independent source waveforms\"\n// Each source drives its own 1k load, so every node shows its waveform.\nVP (p 0) vsource wave=pulse(0, 1V, td=1ms, tr=0.1ms, tf=0.1ms, pw=2ms, per=5ms)\nVS (s 0) vsource wave=sin(0.5V, 0.5V, freq=1kHz)\nVW (w 0) vsource wave=pwl(points=[(0, 0), (1ms, 1V), (3ms, 1V), (4ms, 0)])\nVE (e 0) vsource wave=exp(0, 1V, td1=1ms, tau1=0.5ms, td2=3ms, tau2=0.5ms)\nIC (0 c) isource dc=1mA\nRP (p 0) resistor r=1k\nRS (s 0) resistor r=1k\nRW (w 0) resistor r=1k\nRE (e 0) resistor r=1k\nRC (c 0) resistor r=1k\n.tran stop=5ms step=10us\n";
+
+/// Every source and controlled source the elaborator reads, a current
+/// source with `m=`, an inductor and a capacitor, in each language
+/// (src/frontend/tests/elab_agree.zig, which compares what they prepare).
+const flat_sp = "flat\nV1 a 0 DC 2\nI1 0 b 1m m=2\nR1 a b 1k\nR2 b 0 2k\nL1 b c 1u\nR3 c 0 1k\nC1 c 0 1n\nE1 e 0 b 0 3\nRE e 0 1k\nG1 0 g b 0 1m\nRG g 0 1k\n.op\n.end\n";
+const flat_esp = ".title \"flat\"\nV1 (a 0) vsource dc=2V\nI1 (0 b) isource dc=1mA m=2\nR1 (a b) resistor r=1k\nR2 (b 0) resistor r=2k\nL1 (b c) inductor l=1uH\nR3 (c 0) resistor r=1k\nC1 (c 0) capacitor c=1nF\nE1 (e 0 b 0) vcvs gain=3\nRE (e 0) resistor r=1k\nG1 (0 g b 0) vccs gm=1mS\nRG (g 0) resistor r=1k\n.op\n";
+
+// ---- private ----
+
+fn run(source: api.Source, language: bool) !*api.Problem {
+    const p = try api.Problem.init(t.allocator, t.io, .{ .source = source, .language = language });
+    errdefer p.deinit();
+    try p.run_all();
+    return p;
+}
+
+/// Runs the decks `new`, through the elaborator when `language`, and
+/// `legacy`, `queries` queries each (the `.alter` runs' included); every
+/// query and measure agrees.
+fn expectTwins(new: api.Source, language: bool, legacy: api.Source, queries: u32) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const want = try run(legacy, false);
+    defer want.deinit();
+    const got = try run(new, language);
+    defer got.deinit();
+    try t.expectEqual(queries, want.query_count());
+    try t.expectEqual(want.query_count(), got.query_count());
+    for (0..want.query_count()) |i| {
+        const id: api.QueryId = @fromBackingInt(@intCast(i));
+        try t.expectEqual((try want.query_info(id)).kind, (try got.query_info(id)).kind);
+        const w = try want.result(id);
+        const g = try got.result(id);
+        try t.expectEqual(w.npoints, g.npoints);
+        try t.expectEqual(w.varnames.len, g.varnames.len);
+        for (w.varnames, g.varnames) |wn, gn| try t.expectEqualStrings(wn, gn);
+        try t.expectEqualSlices(f64, w.data, g.data);
+    }
+    try t.expectEqualStrings(try measures(arena.allocator(), want), try measures(arena.allocator(), got));
+}
+
+fn measures(a: std.mem.Allocator, p: *api.Problem) ![]const u8 {
+    var text: std.Io.Writer.Allocating = .init(a);
+    var errors: std.Io.Writer.Allocating = .init(a);
+    try p.print_measures(&text.writer, &errors.writer);
+    try t.expectEqualStrings("", errors.written());
+    return text.written();
+}
+
+test "a deck in the language runs from disk as its legacy twin: an include, a module, .alter, and the reverse include" {
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try a.print(".zig-cache/tmp/{s}/", .{tmp.sub_path});
+    for ([_][2][]const u8{
+        .{ "va_r.va", va_r },                                                  .{ "cells.sp", cells_legacy },
+        .{ "cells_new.sp", cells_new },                                        .{ "top.sp", top_new },
+        .{ "twin.sp", top_legacy },                                            .{ "rev.sp", try a.print(reverse, .{ "cells_new.sp", "cells_new.sp" }) },
+        .{ "rev_twin.sp", try a.print(reverse, .{ "cells.sp", "cells.sp" }) },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    try expectTwins(.{ .file = try std.mem.concat(a, u8, &.{ dir, "top.sp" }) }, false, .{ .file = try std.mem.concat(a, u8, &.{ dir, "twin.sp" }) }, 4);
+    try expectTwins(.{ .file = try std.mem.concat(a, u8, &.{ dir, "rev.sp" }) }, false, .{ .file = try std.mem.concat(a, u8, &.{ dir, "rev_twin.sp" }) }, 1);
+}
+
+test "a deck in the language that does not lower fails Problem.init with ParseError" {
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.sp", .data = ".espice 1\nR1 (a 0) resistor 1M\n.tran stop=1V step=1ns\n" });
+    const path = try arena.allocator().print(".zig-cache/tmp/{s}/bad.sp", .{tmp.sub_path});
+    try t.expectError(error.ParseError, api.Problem.init(t.allocator, t.io, .{ .source = .{ .file = path } }));
+}
+
+test "the docs twin divider and a deck of every source the elaborator reads run through it as their legacy twins" {
+    // Oracle: the legacy path: the operating point's columns and names,
+    // and its values equal by `==` (so -0 and +0 count as one). The
+    // divider's legacy twin is read from docs/examples/divider.sp.
+    try expectTwins(.{ .bytes = .{ .data = divider_esp, .origin = "divider.esp" } }, true, .{ .file = "docs/examples/divider.sp" }, 1);
+    try expectTwins(.{ .bytes = .{ .data = flat_esp, .origin = "flat.esp" } }, true, .{ .bytes = .{ .data = flat_sp, .origin = "flat.sp" } }, 1);
+}
+
+test "the docs twin sources runs through the elaborator as its legacy twin: a transient of four waves" {
+    // Oracle: the legacy path: the transient's columns, names and every
+    // point, values equal by `==`; the legacy twin is read from
+    // docs/examples/sources.sp. Two queries: the transient and the
+    // operating point it starts from (`Problem.query_count` counts the
+    // prerequisites, src/espice/Problem.zig:557).
+    try expectTwins(.{ .bytes = .{ .data = sources_esp, .origin = "sources.esp" } }, true, .{ .file = "docs/examples/sources.sp" }, 2);
+}
+
+test "a sin before its td holds its value there, vo + va sin(phase), from the operating point on" {
+    // Oracle: language.md "Waveforms" (sin: until `td` its value there,
+    // `vo` + `va`·sin(`phase`)) by hand: 0.5 + 1·sin(90 deg) = 1.5 at every
+    // point before td = 1ms, the operating point at t = 0 among them.
+    const deck = "V1 (a 0) vsource wave=sin(0.5V, 1V, freq=1kHz, td=1ms, phase=90deg)\nR1 (a 0) resistor r=1k\n.tran stop=2ms step=10us\n";
+    const p = try run(.{ .bytes = .{ .data = deck, .origin = "sin.esp" } }, true);
+    defer p.deinit();
+    var before: usize = 0;
+    for (0..p.query_count()) |q| {
+        const r = try p.result(@fromBackingInt(@intCast(q)));
+        if (r.varnames.len == 0 or !std.mem.eql(u8, r.varnames[0], "time")) continue;
+        const col = for (r.varnames, 0..) |n, k| {
+            if (std.mem.eql(u8, n, "v(a)")) break k;
+        } else return error.NoColumn;
+        for (0..r.npoints) |i| if (r.data[i * r.varnames.len] < 1e-3) {
+            before += 1;
+            try t.expectApproxEqRel(1.5, r.data[i * r.varnames.len + col], 1e-12);
+        };
+    }
+    try t.expect(before >= 2);
+}
+
+test "the language path refuses what it does not read yet: a live parameter, a statement" {
+    // Oracle: Options.language's doc and Elaborated.unread, by hand.
+    try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = divider_esp, .origin = "d.esp" } }, .language = true, .live_params = &.{"r"} }));
+    try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = "R1 (a 0) resistor r=1k\n.tran stop=1ms step=1us uic\n", .origin = "t.esp" } }, .language = true }));
+}
