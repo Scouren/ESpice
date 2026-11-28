@@ -481,7 +481,10 @@ converged solve integrates one more period from its end state, which must
 repeat the first. If it does not, the digital state is not periodic at
 `f0` (a toggle flip-flop clocked at `f0` repeats only at `f0/2`), and the
 run fails with `DigitalStateNotPeriodic`, naming the device type. An
-oscillator `.pss` refuses `.v` devices.
+output edge exactly at t = T fails the same way when it drives a
+capacitive node: its ramp is under way at the end of the period but not at
+the operating point, so keep edges off the period seam. An oscillator
+`.pss` refuses `.v` devices.
 
 ```text
 .pss 1k 256
@@ -601,7 +604,7 @@ that rewind time:
 | Analysis | `.v` devices | Why |
 |---|---|---|
 | `.pss` (driven) | accepted | every period restarts from saved device state; the solve checks that the digital state repeats |
-| `.pac`, `.pxf`, `.pnoise` | run | they shoot as `.pss` does, with its restart and check, then linearize a `.v` output as its output conductance |
+| `.pac`, `.pxf`, `.pnoise` | accepted, with a warning | they shoot as `.pss` does, with its restart and check; a `.v` device's outputs are linearized as their output conductance, so no small signal passes through its logic |
 | `.envelope` | accepted | a rejected outer step restores saved device state |
 | `.pss` with an oscillator node | refused | its start-up integrates guess periods each from t = 0 |
 | `.hb`, `.hbac`, `.hbxf`, `.hbnoise`, `.hblin`, `.phasenoise` | refused | harmonic balance evaluates every time sample of the period from one device state, and the engine advances only in time order |
@@ -609,6 +612,11 @@ that rewind time:
 
 A refusal fails the query with `DigitalDeviceUnsupported` and a warning
 naming the device type and the reason.
+
+Under `.pac`, `.pxf` and `.pnoise` a clock or LO from a `.v` device
+reaches the analog circuit through the periodic orbit, but a small signal
+that would move one of its edges in time does not: each run logs a warning
+naming the device type and saying so.
 
 ## Safe operating area { #soa }
 

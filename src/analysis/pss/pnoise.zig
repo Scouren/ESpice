@@ -179,9 +179,11 @@ pub inline fn signedSqrt(d: f64) f64 {
 
 /// Contract entry: device noise sources at ctx.x_op, LPTV sweep. Point-major
 /// rows (frequency, pnoise_density); an unconverged PSS says so in the plot
-/// name rather than failing.
+/// name rather than failing. A digital device type logs
+/// `circuit_life.digital_linearized`.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const x_op = ctx.x_op;
+    _ = ctx.circuit.warnDigitalLinearized("pnoise");
 
     const scratch = ctx.scratch_allocator;
     const srcs = try ctx.circuit.collectNoiseSources(x_op, scratch);

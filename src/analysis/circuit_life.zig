@@ -20,6 +20,8 @@
 //! - `pub fn restoreState(self: *Circuit, saved: SavedState) void`
 //! - `pub fn refuseDigital(self: *const Circuit, analysis: []const u8) error{DigitalDeviceUnsupported}!void`
 //! - `pub fn digitalReason(analysis: []const u8) []const u8`
+//! - `pub const digital_linearized`
+//! - `pub fn warnDigitalLinearized(self: *const Circuit, analysis: []const u8) bool`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -218,6 +220,25 @@ pub fn digitalReason(analysis: []const u8) []const u8 {
         .{ "pss oscillator", "an oscillator's start-up integrates its guess periods each from t = 0, which a committed digital time cannot follow" },
     });
     return reasons.get(analysis) orelse "the analysis rewinds time, and a committed digital time cannot move back";
+}
+
+/// What `.pac`, `.pxf` and `.pnoise` do with a digital engine, one
+/// sentence. In any analysis but a transient a D2A bridge stamps
+/// g·(V - level) with g = 1/rout at every driven level (gz only when
+/// released), so its linearization is that conductance, and a small signal
+/// that would move an edge in time reaches nothing.
+pub const digital_linearized = "its outputs are linearized as their output conductance, so no small signal passes through its logic";
+
+/// Logs one warning per device type that runs a digital engine, naming
+/// `analysis`, the type and `digital_linearized`; returns whether it
+/// logged. The periodic small-signal analyses call it: they accept one.
+pub fn warnDigitalLinearized(self: *const Circuit, analysis: []const u8) bool {
+    var warned = false;
+    for (self.batches) |b| if (b.digital) {
+        std.log.warn("{s}: device type '{s}' runs a digital engine: {s}", .{ analysis, b.type_name, digital_linearized });
+        warned = true;
+    };
+    return warned;
 }
 
 // ---- private ----
