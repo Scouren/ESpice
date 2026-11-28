@@ -156,9 +156,12 @@ session is told to.
      copies; a local (mismatch) draw's sigma scales by 1/sqrt(m), the spread of m averaged copies.
    - An isource's `sffm(... td=)` is a delay, as the guide says, not ngspice's modulation phase
      (isrcload.c); without a delay field in `isource.va`, E6a refuses `td=` there.
-10. E6 is split (lead, at E6's spec): E6a sources, waves, `pwl`, AC/distortion/port rows and a plain
-   `.tran` (about 350 lines); E6b the behavioural source and `laplace pole table delay` (about 550,
-   300 of them device-owned), which also settles risk 3 (`i()` in a tape, `probe=` of F and H).
+10. E6 is split (lead, at E6's spec): E6a sources, waves, `pwl`, the AC and distortion rows and a plain
+   `.tran` (about 410 lines measured). E6b splits again: E6b-1 instance references (risk 3: a
+   `DeviceId` type and a `Batch.refs` column; `probe=` of F and H, `inductors=` of K, `i()`), the
+   `laplace pole delay` filters and `port z0 hblin_*` (about 350); E6b-2 the behavioural tape and
+   `table` (about 490). A negative wave time or frequency is refused (`out_of_range`): the model's
+   sentinels would make it a wrong waveform with no message.
 
 Corpus facts behind 5 to 7 (`tools/corpus_counts.py`, the 1,097 `.sp` files of the corpus): `.if` inside a `.subckt` 0,
 nested `.subckt` 0, `.param` inside a top-level `.if` 0, `m=` on an X line 4.
