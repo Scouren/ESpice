@@ -25,9 +25,10 @@
 //! no model, no `key=value`), so its value cannot move with temperature, a
 //! model or a sweep; the net is not named by an analysis, `.ic`, `.nodeset`,
 //! `.save`, `.print`, `.plot`, `.probe`, `.graph` or `.meas`/`.stim` card
-//! (any token of those cards that spells the net, compared case-blind); and
-//! no card it touches is named by one either (`i(r1)`, `@r1[i]`). Every other
-//! card pins its nets.
+//! (any token of those cards that spells the net, compared case-blind); no
+//! card it touches is named by one either (`i(r1)`, `@r1[i]`); and no card's
+//! expression reads it (`v(m)` in a behavioural source, resistor or
+//! capacitor). Every other card pins its nets.
 //!
 //! Contents:
 //! - `pub const ticer`
@@ -152,6 +153,11 @@ pub fn decide(arena: Allocator, nl: *const Netlist, fmax: f64) !Decision {
     for (1..n) |v| {
         if (named(tokens, nl.netName(.from(v)))) state[v] = .pinned;
     }
+    // A net an expression reads (`B1 out 0 v=v(m)`, a behavioural E, G, R or
+    // C) is no pin of the card reading it, so the card loop above missed it.
+    for (nl.ops) |op| if (op.code == .vprobe) for ([2]u32{ op.a, op.b }) |v| {
+        if (v != netlist.none and v < n) state[v] = .pinned;
+    };
 
     var net = try ticer.init(arena, state, a.items, b.items, kind.items, val.items);
     const stats = ticer.reduce(&net, quick_safety / (2 * std.math.pi * fmax));

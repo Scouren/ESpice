@@ -657,8 +657,9 @@ A node is eliminated only when it is not ground, every card on it is a plain
 `R` or `C` with a constant value (two nets, one number: no model, no
 `key=value`, no expression), no `.print`, `.plot`, `.probe`, `.graph`,
 `.save`, `.meas`, `.ic`, `.nodeset` or analysis card names it or a card on
-it, it has at most 8 neighbours, and eliminating it adds no element and no
-matrix entry. Nodes go in a fixed order, so a deck always reduces the same
+it, no card's expression reads it (`v(n)` in a behavioural source), it has
+at most 8 neighbours, and eliminating it adds no element and no matrix
+entry. Nodes go in a fixed order, so a deck always reduces the same
 way. One line reports the result; for the 1000-section ladder of
 `src/tests/rcreduce.zig` (10 ohm, 1 fF per section) it reads:
 
