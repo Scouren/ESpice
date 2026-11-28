@@ -3,6 +3,7 @@
 
 usage: bridge.py ESPICE expect DECK...   D1: each deck against its .expected.json
        bridge.py ESPICE metrics          D2-D5: the table in README.md
+       bridge.py ESPICE twin             d2_plain.sp against its analog twin d2_twin.sp
 
 Each deck runs from its own directory with a fresh ESPICE_CACHE (the model
 cache key does not hash VerA's sources) and ZP_TRAN_STATS=1; the waveform is
@@ -133,6 +134,19 @@ def metrics(espice):
     return ok
 
 
+def twin(espice):
+    """The `.v` deck against its analog twin: step counts, and the largest
+    difference of v(q) at the twin's sample times (the `.v` run interpolated)."""
+    dc, ds = run(espice, os.path.join(HERE, "d2_plain.sp"))
+    tc, ts = run(espice, os.path.join(HERE, "d2_twin.sp"))
+    dv = max(abs(interp(dc["time"], dc["v(q)"], x) - v) for x, v in zip(tc["time"], tc["v(q)"]))
+    print("| deck | accepted | attempts | nr_iters | rej[state] | rej[lte] | bp_landings | check |")
+    print("|---|---|---|---|---|---|---|---|")
+    for name, s, note in (("D2 plain (.v)", ds, f"max|dv| against the twin = {dv:.3g} V"), ("D2 twin (PULSE)", ts, "")):
+        print(f"| {name} | {s['accepted']} | {s['attempts']} | {s['nr_iters']} | {s['rej_state']} | {s['rej_lte']} | {s['bp_landings']} | {note} |")
+    return True
+
+
 def main():
     espice, mode = sys.argv[1], sys.argv[2]
     if mode == "expect":
@@ -146,6 +160,8 @@ def main():
         sys.exit(0 if ok else 1)
     if mode == "metrics":
         sys.exit(0 if metrics(espice) else 1)
+    if mode == "twin":
+        sys.exit(0 if twin(espice) else 1)
     raise SystemExit(__doc__)
 
 
