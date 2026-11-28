@@ -174,6 +174,33 @@ test "matex-nl: every accepted point of four nonlinear decks is within the trans
     try t.expect(!failed);
 }
 
+test "matex-nl: the linear matex decks give the same bytes as before the nonlinear path" {
+    // X1. Golden: Wyhash of each deck's MATEX rows (every f64 bit), recorded
+    // by this test from matex.zig at fdb6ca6, before krylov.zig and exprb.zig
+    // existed. A linear deck must never reach the new path.
+    const goldens = [_]struct { deck: []const u8, npoints: usize, hash: u64 }{
+        .{ .deck = "dc", .npoints = 5001, .hash = 0x754e6c1be5039954 },
+        .{ .deck = "linear_ramp", .npoints = 5001, .hash = 0x84452cf5a1b4c9ad },
+        .{ .deck = "purely_algebraic", .npoints = 2002, .hash = 0x47008c4c7d1fad99 },
+        .{ .deck = "rc_ladder_stiff", .npoints = 204, .hash = 0x48989300cabe9171 },
+        .{ .deck = "sine", .npoints = 5001, .hash = 0x000143a1a5f8891b },
+    };
+    var wrong = false;
+    for (goldens) |g| {
+        var path_buf: [128]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "tests/conformance/tests/netlist/matex/{s}.sp", .{g.deck});
+        const problem = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .file = path } });
+        defer problem.deinit();
+        try problem.run_all();
+        const r = try requestedResult(problem, 0);
+        try t.expectEqualStrings("MATEX Transient Analysis", r.plotname);
+        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(r.data));
+        std.debug.print("matex-nl X1 {s}: npoints={d} hash=0x{x:0>16}\n", .{ g.deck, r.npoints, hash });
+        if (r.npoints != g.npoints or hash != g.hash) wrong = true;
+    }
+    try t.expect(!wrong);
+}
+
 test "matex-nl: work counts of each differential deck against .tran at the same tolerance" {
     // X5: no oracle beyond completion here; run the test binary with
     // ZP_TRAN_STATS=1 and each deck prints a `matex-stats:` and a

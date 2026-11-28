@@ -1,6 +1,7 @@
 //! MATEX: matrix-exponential transient (R-MATEX). A circuit at its
 //! operating point in, the probes at every step out, as `Waveform` rows.
-//! A linear circuit (every device batch with a constant Jacobian) marches
+//! A linear circuit (every device batch with a constant Jacobian, or an
+//! independent source) marches
 //! here: two factorizations serve every step, Arnoldi on
 //! (C + gamma*G)^-1 C approximates exp(hA) (krylov.zig), and G gives the
 //! source terms. Only source transition spots and `h_output_cap` bound the
@@ -54,6 +55,10 @@ const steps_max = 10_000_000;
 const spots_max = 100_000;
 /// A step shorter than this, in seconds, ends the march.
 const step_min_s = 1e-30;
+/// Independent sources: their stamps are affine in x (a branch row and a
+/// time-dependent rhs), but the generated models declare no `constant`
+/// Jacobian. Named as `sweep/sens.zig` names them.
+const independent_sources = [_][]const u8{ "vsource", "isource" };
 
 /// Returns the march from ctx.x_op as point-major rows (time, probes...) in
 /// `ctx.allocator`. A linear circuit takes the piecewise-linear source
@@ -67,9 +72,7 @@ const step_min_s = 1e-30;
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     const ckt = ctx.circuit;
     if (ckt.n == 0) return error.EmptyCircuit;
-    for (ckt.batches) |b| {
-        if (!b.has_const_jacobian) return exprb.run(ctx, opts);
-    }
+    if (!linear(ckt)) return exprb.run(ctx, opts);
     const n: usize = ckt.n;
     const nn: u32 = ckt.n;
     assert(ctx.x_op.len >= n);
@@ -233,6 +236,18 @@ pub fn evalSourceRhs(ckt: *root.Circuit, t: f64, b_out: []f64) void {
 }
 
 // ---- private ----
+
+/// True when every batch has a constant Jacobian or is an independent
+/// source: the circuit is affine in x and the two-factorization march holds.
+fn linear(ckt: *const root.Circuit) bool {
+    for (ckt.batches) |b| {
+        if (b.has_const_jacobian) continue;
+        for (independent_sources) |name| {
+            if (std.mem.eql(u8, b.type_name, name)) break;
+        } else return false;
+    }
+    return true;
+}
 
 /// dest = -G^-1 v, which is A^-1 (C^-1 v) for A = -C^-1 G. C^-1 never
 /// appears, so a singular C (algebraic MNA rows) is fine; G must be regular.
