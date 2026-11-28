@@ -81,6 +81,9 @@ const reverse = "legacy includes {s}\n.include \"{s}\"\nV1 in 0 1\nX1 in mid 0 d
 /// tests/lang/examples/divider.esp, the twin of docs/examples/divider.sp.
 const divider_esp = ".title \"Voltage divider\"\n// A 10 V source across 1k over 3k.\nV1 (in 0)  vsource  dc=10V\nR1 (in out) resistor r=1k\nR2 (out 0)  resistor r=3k\n.op\n";
 
+/// tests/lang/examples/sources.esp, the twin of docs/examples/sources.sp.
+const sources_esp = ".title \"Independent source waveforms\"\n// Each source drives its own 1k load, so every node shows its waveform.\nVP (p 0) vsource wave=pulse(0, 1V, td=1ms, tr=0.1ms, tf=0.1ms, pw=2ms, per=5ms)\nVS (s 0) vsource wave=sin(0.5V, 0.5V, freq=1kHz)\nVW (w 0) vsource wave=pwl(points=[(0, 0), (1ms, 1V), (3ms, 1V), (4ms, 0)])\nVE (e 0) vsource wave=exp(0, 1V, td1=1ms, tau1=0.5ms, td2=3ms, tau2=0.5ms)\nIC (0 c) isource dc=1mA\nRP (p 0) resistor r=1k\nRS (s 0) resistor r=1k\nRW (w 0) resistor r=1k\nRE (e 0) resistor r=1k\nRC (c 0) resistor r=1k\n.tran stop=5ms step=10us\n";
+
 /// Every source and controlled source the elaborator reads, a current
 /// source with `m=`, an inductor and a capacitor, in each language
 /// (src/frontend/tests/elab_agree.zig, which compares what they prepare).
@@ -166,8 +169,39 @@ test "the docs twin divider and a deck of every source the elaborator reads run 
     try expectTwins(.{ .bytes = .{ .data = flat_esp, .origin = "flat.esp" } }, true, .{ .bytes = .{ .data = flat_sp, .origin = "flat.sp" } }, 1);
 }
 
+test "the docs twin sources runs through the elaborator as its legacy twin: a transient of four waves" {
+    // Oracle: the legacy path: the transient's columns, names and every
+    // point, values equal by `==`; the legacy twin is read from
+    // docs/examples/sources.sp. Two queries: the transient and the
+    // operating point it starts from (`Problem.query_count` counts the
+    // prerequisites, src/espice/Problem.zig:557).
+    try expectTwins(.{ .bytes = .{ .data = sources_esp, .origin = "sources.esp" } }, true, .{ .file = "docs/examples/sources.sp" }, 2);
+}
+
+test "a sin before its td holds its value there, vo + va sin(phase), from the operating point on" {
+    // Oracle: language.md "Waveforms" (sin: until `td` its value there,
+    // `vo` + `va`·sin(`phase`)) by hand: 0.5 + 1·sin(90 deg) = 1.5 at every
+    // point before td = 1ms, the operating point at t = 0 among them.
+    const deck = "V1 (a 0) vsource wave=sin(0.5V, 1V, freq=1kHz, td=1ms, phase=90deg)\nR1 (a 0) resistor r=1k\n.tran stop=2ms step=10us\n";
+    const p = try run(.{ .bytes = .{ .data = deck, .origin = "sin.esp" } }, true);
+    defer p.deinit();
+    var before: usize = 0;
+    for (0..p.query_count()) |q| {
+        const r = try p.result(@fromBackingInt(@intCast(q)));
+        if (r.varnames.len == 0 or !std.mem.eql(u8, r.varnames[0], "time")) continue;
+        const col = for (r.varnames, 0..) |n, k| {
+            if (std.mem.eql(u8, n, "v(a)")) break k;
+        } else return error.NoColumn;
+        for (0..r.npoints) |i| if (r.data[i * r.varnames.len] < 1e-3) {
+            before += 1;
+            try t.expectApproxEqRel(1.5, r.data[i * r.varnames.len + col], 1e-12);
+        };
+    }
+    try t.expect(before >= 2);
+}
+
 test "the language path refuses what it does not read yet: a live parameter, a statement" {
     // Oracle: Options.language's doc and Elaborated.unread, by hand.
     try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = divider_esp, .origin = "d.esp" } }, .language = true, .live_params = &.{"r"} }));
-    try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = "R1 (a 0) resistor r=1k\n.tran stop=1ms step=1us\n", .origin = "t.esp" } }, .language = true }));
+    try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = "R1 (a 0) resistor r=1k\n.tran stop=1ms step=1us uic\n", .origin = "t.esp" } }, .language = true }));
 }
