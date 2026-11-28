@@ -3,9 +3,10 @@
 # set of decks, one process per deck, so a deck that crashes the front end
 # costs its own row and no other.
 #   tools/golden.sh decks [DIR [EXT]]  every *.EXT (sp) under DIR, in byte order
-#   tools/golden.sh run [--jobs N] [--zig ZIG] PREPDUMP DECKS BOUND PLAN REPORT ROWS
+#   tools/golden.sh run [--jobs N] [--zig ZIG] [--lang] PREPDUMP DECKS BOUND PLAN REPORT ROWS
 #                                      DECKS: a directory, or a file of deck paths;
-#                                      the other four: the .tsv files to write
+#                                      the other four: the .tsv files to write;
+#                                      --lang: decks in the ESPice language (prepdump --lang)
 #   tools/golden.sh diff OLD.tsv NEW.tsv
 #                                      one reader before and after a change:
 #                                      IDENTICAL, or the decks that differ and exit 1
@@ -27,14 +28,14 @@
 # exempt deck is printed on every run (`EXEMPT path markers`), then
 # IDENTICAL, or `DIFFER path` and `UNPAIRED path` lines and exit 1.
 set -uo pipefail
-usage() { sed -n '2,28s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+usage() { sed -n '2,29s/^# \{0,1\}//p' "$0" >&2; exit 2; }
 
 decks() { find "${1:-tests/conformance/tests/netlist}" -name "*.${2:-sp}" | LC_ALL=C sort; }
 
 # One deck: prepdump's row, or a CRASH row when it wrote none.
 one() {
   local row rc
-  row=$(timeout "$limit" "$exe" ${zig:+--zig "$zig"} "$1")
+  row=$(timeout "$limit" "$exe" ${zig:+--zig "$zig"} ${lang:+--lang} "$1")
   rc=$?
   if [ "$rc" -eq 0 ] && [ -n "$row" ]; then
     printf '%s\n' "$row"
@@ -46,17 +47,19 @@ one() {
 run() {
   local jobs=1
   zig=
+  lang=
   while [ $# -gt 0 ]; do
     case $1 in
       --jobs) jobs=$2; shift 2 ;;
       --zig) zig=$2; shift 2 ;;
+      --lang) lang=1; shift ;;
       *) break ;;
     esac
   done
   [ $# -eq 6 ] || usage
   exe=$1
   limit=${GOLDEN_TIMEOUT:-900}
-  export exe zig limit
+  export exe zig limit lang
   export -f one
   work=$(mktemp -d) # Not local: the trap reads it after `run` returns.
   trap 'rm -rf "$work"' EXIT
@@ -112,7 +115,8 @@ pairs() {
   return "$rc"
 }
 
-# A stub prepdump (a crash for a deck named crash*) through 1 and 3 jobs;
+# A stub prepdump (a crash for a deck named crash*) through 1 and 3 jobs,
+# and with --lang, which reaches it;
 # `diff` on equal files, a changed row and a missing deck; `pairs` on an
 # equal pair, an exempt one, a differing one and an unpaired deck.
 self_test() {
@@ -120,7 +124,7 @@ self_test() {
   t=$(mktemp -d)
   mkdir "$t/c"
   for d in a b crash; do printf 't\n' >"$t/c/$d.sp"; done
-  printf '%s\n' '#!/usr/bin/env bash' 'd=${*: -1}' 'case $d in */crash.sp) exit 134 ;; esac' \
+  printf '%s\n' '#!/usr/bin/env bash' 'd=${*: -1}' 'case $d in */crash.sp) exit 134 ;; esac' 'case " $* " in *" --lang "*) GOLDEN_STUB=L ;; esac' \
     'printf "%s\tok\t-\tbf%s\tbs%s\tpf\tps\trf\trs\twf\tws\n" "$d" "$GOLDEN_STUB" "$GOLDEN_STUB"' >"$t/stub"
   chmod +x "$t/stub"
   export GOLDEN_STUB=1
@@ -132,6 +136,8 @@ self_test() {
   [ "$(cat "$t/b1")" = "$want" ] || { echo "self-test: bound rows"; cat "$t/b1"; exit 1; }
   [ "$(head -1 "$t/w1")" = "$(printf '%s\twf\tws\tok\t-' "$t/c/a.sp")" ] || { echo "self-test: rows rows"; cat "$t/w1"; exit 1; }
   "$0" run "$t/stub" "$t/none" "$t/b2" "$t/p2" "$t/r2" "$t/w2" 2>/dev/null && { echo "self-test: a missing deck list ran"; exit 1; }
+  "$0" run --lang "$t/stub" "$t/c" "$t/bl" "$t/pl" "$t/rl" "$t/wl" 2>/dev/null || { echo "self-test: --lang run failed"; exit 1; }
+  [ "$(head -1 "$t/bl")" = "$(printf '%s\tbfL\tbsL\tok\t-' "$t/c/a.sp")" ] || { echo "self-test: --lang did not reach prepdump"; cat "$t/bl"; exit 1; }
   printf '%s\n' "$t/c/a.sp" >"$t/list"
   GOLDEN_STUB=2 "$0" run "$t/stub" "$t/list" "$t/b2" "$t/p2" "$t/r2" "$t/w2" 2>/dev/null || { echo "self-test: list run failed"; exit 1; }
   out=$("$0" diff "$t/b1" "$t/b2")
