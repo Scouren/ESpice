@@ -94,6 +94,40 @@ const filter_letters = [_]struct { []const u8, u8 }{ .{ "vcvs_laplace", 'e' }, .
 /// cp row; `end`: the row the chain ends on, the source's own n-.
 const Links = struct { base: []u32, inner: []u32, left: []u32, tap: []u32, end: []u32 };
 
+/// One instance's scratch, sized for a device's vtable: its Model and
+/// Instance bytes, its rows (`nodes`, the ports first) and the internal
+/// unknowns' aliases `collapse` writes (`col`).
+const Slot = struct {
+    model: []align(16) u8,
+    instance: []align(16) u8,
+    nodes: []u32,
+    col: []i32,
+
+    fn init(scratch: Allocator, vt: *const abi.DeviceVtable) Allocator.Error!Slot {
+        assert(vt.n_u >= 1);
+        const model = try scratch.alignedAlloc(u8, .@"16", vt.model_size);
+        errdefer scratch.free(model);
+        const instance = try scratch.alignedAlloc(u8, .@"16", vt.instance_size);
+        errdefer scratch.free(instance);
+        const nodes = try scratch.alloc(u32, vt.n_u);
+        errdefer scratch.free(nodes);
+        const col = try scratch.alloc(i32, vt.n_u);
+        assert(col.len == nodes.len);
+        return .{ .model = model, .instance = instance, .nodes = nodes, .col = col };
+    }
+
+    fn deinit(s: Slot, scratch: Allocator) void {
+        assert(s.col.len == s.nodes.len);
+        scratch.free(s.col);
+        scratch.free(s.nodes);
+        scratch.free(s.instance);
+        scratch.free(s.model);
+    }
+};
+
+/// Where a card sits, for a refusal: batch, instance and its first write.
+const Where = struct { batch: u32, instance: u32, first: u32 };
+
 /// The kinduc parameters each winding's inductor parameter goes to:
 /// `tnom`, `temp`, `dtemp`, `tc1`, `tc2` (models/kinduc.va:36-45).
 const windings = [2][5][]const u8{
@@ -226,18 +260,12 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
     assert(vt.systf_calls.len == 0 and vt.n_u >= d.num_ports);
     const count = batch.count();
     if (count == 0) return;
-    const model = try scratch.alignedAlloc(u8, .@"16", vt.model_size);
-    defer scratch.free(model);
-    const instance = try scratch.alignedAlloc(u8, .@"16", vt.instance_size);
-    defer scratch.free(instance);
-    const nodes = try scratch.alloc(u32, vt.n_u);
-    defer scratch.free(nodes);
-    const col = try scratch.alloc(i32, vt.n_u);
-    defer scratch.free(col);
+    const slot = try Slot.init(scratch, vt);
+    defer slot.deinit(scratch);
+    const nodes = slot.nodes;
     // The batch's list writes are one run, instance by instance.
     var lw: usize = 0;
     while (lw < design.list_writes.len and design.list_writes[lw].batch < i) lw += 1;
-    var proto: ?abi.Proto = null;
     for (0..count) |k| {
         const id = links.base[i] + k;
         // A sensor's control pair is the next link of its source's chain,
@@ -272,7 +300,7 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
             _ = try b.protoOf(rb.device);
         }
         // The source's own proto, after the first instance's resistor's.
-        if (k == 0) proto = try b.protoOf(batch.device);
+        if (k == 0) _ = try b.protoOf(batch.device);
         const pins = batch.pins[k * batch.pins_per ..][0..batch.pins_per];
         // The connected pins lead; a pin left out is ground (deviceNodes).
         const shown: u8 = @intCast(std.mem.findScalar(NodeId, pins, .none) orelse pins.len);
@@ -310,26 +338,39 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
             card.param = param[0..n];
             card.value = value[0..n];
         }
-        var fail: binder.Fail = .{};
-        Bind.bindInstance(d, vt, null, card, scratch, model, instance, null, &fail) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Refused => {
-                refusal.* = refusalOf(fail, i, @intCast(k), first);
-                return error.Refused;
-            },
-        };
-        @memset(col, -1);
-        if (vt.collapse) |collapse| collapse(model.ptr, instance.ptr, col.ptr);
-        for (nodes[d.num_ports..], col[d.num_ports..]) |*row, alias|
-            row.* = if (alias >= 0) nodes[@intCast(alias)] else try b.addNode();
+        try add(b, scratch, batch.device, card, slot, .{ .batch = i, .instance = @intCast(k), .first = first }, refusal);
         links.inner[id] = if (vt.n_u > d.num_ports) nodes[d.num_ports] else no_row;
         // The pins' own rows: a sensed source's tap is no subcircuit's
         // (net_builder.zig `tagSubcircuitNodes` tags the deck's nets).
         if (batch.owners[k] != 0) for (pins[0..shown]) |p| try b.tagNodeInstance(node_rows[@backingInt(p)], batch.owners[k]);
-        try b.countCard(batch.device, "");
-        try vt.proto_add(proto.?.ctx, b.gpa, model.ptr, instance.ptr, nodes.ptr).unwrap();
     }
     assert(lw == design.list_writes.len or design.list_writes[lw].batch > i);
+}
+
+/// Binds `card` on `device` into `slot`, whose port rows are set; gives
+/// each internal unknown its row (an alias `collapse` names, else a new
+/// one); counts the card; adds the instance to the device's proto, made
+/// before when the order matters. A refused card fills `refusal` at
+/// `where`.
+fn add(b: *Builder, scratch: Allocator, device: core.DeviceType, card: binder.Card, slot: Slot, where: Where, refusal: *Refusal) Error!void {
+    const d = &catalog.builtins[@backingInt(device)];
+    const vt = b.lib.vtable(device);
+    assert(slot.nodes.len == vt.n_u and vt.n_u >= d.num_ports);
+    assert(slot.model.len == vt.model_size and slot.instance.len == vt.instance_size);
+    var fail: binder.Fail = .{};
+    Bind.bindInstance(d, vt, null, card, scratch, slot.model, slot.instance, null, &fail) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Refused => {
+            refusal.* = refusalOf(fail, where.batch, where.instance, where.first);
+            return error.Refused;
+        },
+    };
+    @memset(slot.col, -1);
+    if (vt.collapse) |collapse| collapse(slot.model.ptr, slot.instance.ptr, slot.col.ptr);
+    for (slot.nodes[d.num_ports..], slot.col[d.num_ports..]) |*row, alias|
+        row.* = if (alias >= 0) slot.nodes[@intCast(alias)] else try b.addNode();
+    try b.countCard(device, "");
+    try vt.proto_add((try b.protoOf(device)).ctx, b.gpa, slot.model.ptr, slot.instance.ptr, slot.nodes.ptr).unwrap();
 }
 
 /// The writes of mutual inductance `k` of `batch`, device `d`, as
