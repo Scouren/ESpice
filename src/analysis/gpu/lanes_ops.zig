@@ -37,6 +37,7 @@ pub const Ops = struct {
             .gear_4 => 4,
             .gear_5 => 5,
             .gear_6 => 6,
+            .trbdf2 => unreachable, // `gpu_drive.gpuLaneRefusal` keeps trbdf2 on the host
         };
     }
 
