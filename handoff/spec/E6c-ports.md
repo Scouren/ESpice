@@ -287,6 +287,10 @@ were made".
   list": a plain V first, a port with an AC drive, one with `hblin_h=1 hblin_s=-1`, a balanced port.
 - "a port first in the deck and a capacitor prepare as their legacy twin: the resistors' proto first, the cards in
   staging order".
+- "a port on a pwl past 64 points, its n- no ground, prepares as its legacy twin: n- numbered past the tail, before
+  the node behind z0" (review fix 6): `V1 a c PWL(65 points) portnum 1 z0 50`, R1 a-0, R2 c-0. Probe: build.zig's
+  port block numbers `batch.pins[k * batch.pins_per + 1]` (the first joint) instead of the tail's end pin; RED at
+  build_agree.zig:62 (`current_row`).
 - Oracle: the legacy path, every bound field and every deck field, `cards` in order.
 - Combined probe (one run): build.zig without the port block's two `rowOf` lines, and Jobs.zig `.rank = 0`.
   Expected: exactly these two tests fail, the first at `current_row` or a node name (build_agree.zig:62-63), the
@@ -431,7 +435,8 @@ $Q utest frontend-Jobs
 $Q utest tests-espice
 ```
 
-Expected: `frontend-Jobs` 135 (133 + 2); `tests-espice` 262 pass, 6 skip (268 total). Then each combined heavy probe
+Expected: `frontend-Jobs` 135 (133 + 2), 136 with the review's pwl pair; `tests-espice` 262 pass, 6 skip (268
+total). On the merged branch (after e3c6c92): 145 and 286 pass, 6 skip (292) (section 14). Then each combined heavy probe
 of section 6, once (section 14).
 
 Subject: `tests: ports against the legacy path, and a matched load by hand`
@@ -443,6 +448,8 @@ elab_agree: a deck of a plain source, a port with an AC drive, one with a
 band and a balanced port, and a deck whose first source is a port beside
 a capacitor, prepare as their legacy twins, every bound field and deck
 field: rows, batch and instance order, the cards in order, the port list.
+A port on a 65-point pwl whose n- is no ground does too: n- is numbered
+past the tail, before #res (red without step 2's tail scan).
 lang_deck: a port into a matched load and one into 3k at the operating
 point equal the guide's divider by hand: v(a) 0.5 V, i(v1) -10 mA,
 v(b) 0.75 V, i(vp) -0.25 mA. V1 and R1 alone are also in

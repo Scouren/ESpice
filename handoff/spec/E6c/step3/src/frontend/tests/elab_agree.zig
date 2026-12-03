@@ -326,6 +326,23 @@ fn pwlLong(a: std.mem.Allocator, legacy: bool) ![]const u8 {
     return std.fmt.allocPrint(a, ".title \"pwl long\"\nV1 (a 0) vsource wave=pwl(points=[{s}])\nR1 (a 0) resistor r=1k\nI1 (0 b) isource wave=pwl(points=[{s}])\nR2 (b 0) resistor r=1k\n.tran stop=150ns step=100ps\n", .{ v.items, i.items });
 }
 
+/// A port on a 65-point pwl, one past the source models' 64, whose n- is
+/// no ground, in both languages (`legacy` picks): its tail's source runs
+/// from the first joint to c, so n- is the tail's end pin, not the
+/// source's own second pin (legacy topoMark: n+, n-, `#res`, joint).
+fn portPwl(a: std.mem.Allocator, legacy: bool) ![]const u8 {
+    var v: std.ArrayList(u8) = .empty;
+    for (0..65) |k| {
+        if (legacy) {
+            try v.print(a, " {d}n {d}", .{ k, k % 2 });
+        } else {
+            try v.print(a, "{s}({d}ns, {d}V)", .{ if (k == 0) "" else ", ", k, k % 2 });
+        }
+    }
+    if (legacy) return std.fmt.allocPrint(a, "port pwl\nV1 a c PWL({s}) portnum 1 z0 50\nR1 a 0 50\nR2 c 0 1k\n.tran 100p 64n\n.end\n", .{v.items[1..]});
+    return std.fmt.allocPrint(a, ".title \"port pwl\"\nV1 (a c) vsource wave=pwl(points=[{s}]) port=1 z0=50Ohm\nR1 (a 0) resistor r=50Ohm\nR2 (c 0) resistor r=1k\n.tran stop=64ns step=100ps\n", .{v.items});
+}
+
 /// Fails unless `new` is `old` or `old` is the legacy reader's flattened
 /// form of it: the first byte where they differ starts a name piece
 /// (the text's start or after `(`) that `old` spells `<letter>.` and
@@ -430,6 +447,13 @@ test "three ports, one balanced and one with a band, prepare as their legacy twi
 
 test "a port first in the deck and a capacitor prepare as their legacy twin: the resistors' proto first, the cards in staging order" {
     try agree(port_first_sp, port_first_esp);
+}
+
+test "a port on a pwl past 64 points, its n- no ground, prepares as its legacy twin: n- numbered past the tail, before the node behind z0" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try agree(try portPwl(a, true), try portPwl(a, false));
 }
 
 test "a value a device refuses is a row at its statement; a statement no stage reads yet is NotElaborated" {

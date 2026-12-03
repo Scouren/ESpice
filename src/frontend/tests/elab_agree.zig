@@ -244,6 +244,67 @@ const sensed_esp =
     \\
 ;
 
+/// Ports (language.md "Sources"; the legacy `portnum`, net_card.zig:
+/// 107-120): a plain source first, then a port with an AC drive, one with
+/// a band, and a balanced port, each port's z0 in series into its load.
+const ports_sp =
+    \\ports
+    \\V0 x 0 DC 1
+    \\R0 x 0 1k
+    \\V1 a 0 DC 1 AC 1 portnum 1 z0 50
+    \\R1 a 0 50
+    \\V2 b 0 DC 2 portnum 2 z0 75 hblin_h=1 hblin_s=-1
+    \\R2 b 0 1k
+    \\VP d 0 DC 0 portnum 3 z0 50
+    \\VN e 0 DC 0 portnum 3 z0 50
+    \\R3 d e 100
+    \\R4 d 0 1k
+    \\R5 e 0 1k
+    \\.op
+    \\.end
+    \\
+;
+const ports_esp =
+    \\.title "ports"
+    \\V0 (x 0) vsource dc=1V
+    \\R0 (x 0) resistor r=1k
+    \\V1 (a 0) vsource dc=1V ac=1V port=1 z0=50Ohm
+    \\R1 (a 0) resistor r=50Ohm
+    \\V2 (b 0) vsource dc=2V port=2 z0=75Ohm hblin_h=1 hblin_s=-1
+    \\R2 (b 0) resistor r=1k
+    \\VP (d 0) vsource dc=0 port=3 z0=50Ohm
+    \\VN (e 0) vsource dc=0 port=3 z0=50Ohm
+    \\R3 (d e) resistor r=100Ohm
+    \\R4 (d 0) resistor r=1k
+    \\R5 (e 0) resistor r=1k
+    \\.op
+    \\
+;
+
+/// A port first, and a capacitor, whose bucket (c) the legacy pass binds
+/// between the sources' (v) and the resistors' (r): its protos come
+/// resistor, source, capacitor, its cards source, capacitor, resistor
+/// (net_builder.zig `build`, Builder.zig `countCard`).
+const port_first_sp =
+    \\port first
+    \\V1 a 0 DC 1 portnum 1 z0 50
+    \\R1 a b 50
+    \\C1 b 0 1n
+    \\R2 b 0 1k
+    \\.op
+    \\.end
+    \\
+;
+const port_first_esp =
+    \\.title "port first"
+    \\V1 (a 0) vsource dc=1V port=1 z0=50Ohm
+    \\R1 (a b) resistor r=50Ohm
+    \\C1 (b 0) capacitor c=1nF
+    \\R2 (b 0) resistor r=1k
+    \\.op
+    \\
+;
+
 // ---- private ----
 
 /// The corpus deck tests/conformance/tests/netlist/tran/pwl_long.sp in
@@ -263,6 +324,23 @@ fn pwlLong(a: std.mem.Allocator, legacy: bool) ![]const u8 {
     }
     if (legacy) return std.fmt.allocPrint(a, "pwl long\nV1 a 0 PWL({s})\nR1 a 0 1k\nI1 0 b PWL({s})\nR2 b 0 1k\n.tran 100p 150n\n.end\n", .{ v.items[1..], i.items[1..] });
     return std.fmt.allocPrint(a, ".title \"pwl long\"\nV1 (a 0) vsource wave=pwl(points=[{s}])\nR1 (a 0) resistor r=1k\nI1 (0 b) isource wave=pwl(points=[{s}])\nR2 (b 0) resistor r=1k\n.tran stop=150ns step=100ps\n", .{ v.items, i.items });
+}
+
+/// A port on a 65-point pwl, one past the source models' 64, whose n- is
+/// no ground, in both languages (`legacy` picks): its tail's source runs
+/// from the first joint to c, so n- is the tail's end pin, not the
+/// source's own second pin (legacy topoMark: n+, n-, `#res`, joint).
+fn portPwl(a: std.mem.Allocator, legacy: bool) ![]const u8 {
+    var v: std.ArrayList(u8) = .empty;
+    for (0..65) |k| {
+        if (legacy) {
+            try v.print(a, " {d}n {d}", .{ k, k % 2 });
+        } else {
+            try v.print(a, "{s}({d}ns, {d}V)", .{ if (k == 0) "" else ", ", k, k % 2 });
+        }
+    }
+    if (legacy) return std.fmt.allocPrint(a, "port pwl\nV1 a c PWL({s}) portnum 1 z0 50\nR1 a 0 50\nR2 c 0 1k\n.tran 100p 64n\n.end\n", .{v.items[1..]});
+    return std.fmt.allocPrint(a, ".title \"port pwl\"\nV1 (a c) vsource wave=pwl(points=[{s}]) port=1 z0=50Ohm\nR1 (a 0) resistor r=50Ohm\nR2 (c 0) resistor r=1k\n.tran stop=64ns step=100ps\n", .{v.items});
 }
 
 /// Fails unless `new` is `old` or `old` is the legacy reader's flattened
@@ -361,6 +439,21 @@ test "two current-controlled sources on one source, a mutual inductance, a lapla
 
 test "a current-controlled source in each of two subcircuit instances senses its own instance's source, as its legacy twin" {
     try agree(sensed_sp, sensed_esp);
+}
+
+test "three ports, one balanced and one with a band, prepare as their legacy twin: each z0 in series, its node, the port list" {
+    try agree(ports_sp, ports_esp);
+}
+
+test "a port first in the deck and a capacitor prepare as their legacy twin: the resistors' proto first, the cards in staging order" {
+    try agree(port_first_sp, port_first_esp);
+}
+
+test "a port on a pwl past 64 points, its n- no ground, prepares as its legacy twin: n- numbered past the tail, before the node behind z0" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try agree(try portPwl(a, true), try portPwl(a, false));
 }
 
 test "a value a device refuses is a row at its statement; a statement no stage reads yet is NotElaborated" {
