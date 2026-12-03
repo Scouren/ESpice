@@ -186,9 +186,14 @@ bodies, stages each step's files under `$SPEC/E7a/stepN`, and fills every **[mea
 - On every other row it is `retired`, argument `level` (lang/model.zig:126).
 - The guide's "`level=` is not a parameter" gains that exception (step 4).
 
-**Reserved keys.** These are never written to a device, on any model. Each is kept as the key row
-`models.reserved_base + k`, where `k` is its index in `models.reserved`.
-- `lmin lmax wmin wmax`, the bin bounds. The legacy binds them on no card (net_cards.zig:86-88, `read_by_builder`).
+**Reserved keys.** Each is kept as the key row `models.reserved_base + k`, where `k` is its index in
+`models.reserved`, for the frontend's own reader. **Amended (lead, phase 2):** a reserved key the device row also
+declares is written as well, as that row's own key, exactly as the legacy binds it; one the row does not declare is
+never written (section 14, "Stop").
+- `lmin lmax wmin wmax`, the bin bounds, read for the bin choice. `read_by_builder` (net_cards.zig:86-89) only
+  silences the "ignored" warning for a key the device leaves unbound; bsim4va.va:748-763 declares the four (assigned,
+  read by nothing), r2_cmc.va and r3_cmc.va declare them and warn when the drawn l or w is outside
+  (r2_cmc.va:760-771).
 - The SOA limits `vgs_max vgd_max vgb_max vds_max vbs_max vbd_max vbe_max vbc_max vce_max bv_max` (net_cards.zig:88-89).
   - They change no simulated number. Their one reader is the SOA check, which is E10's and unread until then, so a
     deck that asks for it is refused (`NotElaborated`).
@@ -937,8 +942,10 @@ Subject: `elab: .model rows and local variants; an instance's m is its multiplie
 ```
 A .model becomes a Design.models row on its first use: its family's
 device row, type= as its polarity write, its keys as number writes, the
-bin bounds and SOA limits kept and never written. A model nobody uses
-is neither refused nor bound, as the legacy reader. A model in a
+bin bounds and SOA limits kept for the frontend and written only to a
+device that declares them (bsim4, r2_cmc, r3_cmc), as the legacy binds
+them. A model nobody uses is neither refused nor bound, as the legacy
+reader. A model in a
 subcircuit body is evaluated per instance of it, equal value sets
 sharing one row. An instance's m goes to its device's multiplier at all
 three sites: mfactor where m is a diode's grading or an HFET's knee;
@@ -1072,7 +1079,8 @@ Subject: `tests: bins and scale against the legacy path, and a scaled channel by
 8. **A model is checked on first use**, as in the legacy.
    - A PDK library's unused models never refuse a deck.
    - The cost: a typo in an unused model is never reported. That moves no number.
-9. **SOA limits are inert reserved keys** until E10 (lead decision 9, argued in 2.1).
+9. **SOA limits are inert reserved keys** until E10 (lead decision 9, argued in 2.1). Amended: a reserved key a
+   device declares is also written to it, as the legacy binds it (decision 15); no device declares an SOA limit.
 10. **`scale` scales a MOSFET's geometry, and so its bin**, as the legacy and ngspice do (lead decision 4).
 11. **The guide's families with no row are `not_expressible`, not supported in E7a.**
     - `cpl`, `sparam` and `wline` need list and string values.
@@ -1083,8 +1091,9 @@ Subject: `tests: bins and scale against the legacy path, and a scaled channel by
 12. **Bins on M-card rows only** (`card_letter == 'm'`), as in the legacy.
 13. **The legacy's open slack**, verbatim.
 14. **Local bins fall through** to the global exact model, then the global bins, as in the legacy.
-15. **Reserved bounds are never written on any model**, even where a device declares them (bsim4va.va:748-763), as in
-    the legacy.
+15. **Reserved bounds are written where the device declares them** (bsim4va.va:748-763, r2_cmc.va:760-771), as the
+    legacy binds them (net_cards.zig:86-89); never on any other row. Amended in phase 2 by the lead: the original
+    "never written on any model" rested on a false fact (section 14, "Stop"). Decision 9 is amended to match.
 
 ## 11. Lead answers, and the translator
 
@@ -1307,7 +1316,7 @@ bounds decide a warning. Options for the lead:
 | 12 | the strict slack | 2.3 verbatim; decision 13 |
 | 13 | the local fall-through | tiers (2.2), test 12, decision 14 |
 | 14 | `x.N` on any family | M-card rows only (`card_letter`), test 12, decision 12 |
-| 15 | bounds on a non-bin model | never written (reserved keys), decision 15 |
+| 15 | bounds on a non-bin model | written only where the device declares them (amended), decision 15 |
 | 16 | unused models refuse PDK decks | first-use reporting (2.1), test 3, decision 8 |
 | 17 | guide families with no row | `not_expressible` with owners, test 2, decision 11 |
 | 18 | the settings signatures | verbatim from the base (section 4) |

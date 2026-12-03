@@ -479,7 +479,8 @@ the instance when each of `l` and `w` lies inside its bounds or within
 holding is E5014. With `.option wnflag=1` the width a bin sees is `w`
 per finger, `w/nf`. A subcircuit's own bins come first; when none holds,
 the top-level model `base` is used, else the top level's bins. A bound
-may read the subcircuit's parameters.
+may read the subcircuit's parameters. A family that declares the bounds
+as parameters (`bsim4`, `r2_cmc`, `r3_cmc`) also takes them as its own.
 
 A model value takes a tolerance for Monte Carlo with `tol`:
 

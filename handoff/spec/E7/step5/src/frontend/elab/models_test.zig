@@ -1,20 +1,20 @@
 //! Tests of the elaborator's models, `models.zig` and `variants.zig`,
 //! through `elaborate` over decks read by the reader, with the table
-//! `testing.fakes` (rows 19 to 24 are its models). Oracles: the guide,
+//! `testing.fakes` (rows 19 to 25 are its models). Oracles: the guide,
 //! docs/using/language.md "Models" and "Subcircuits"; the binder's
 //! `polarityWrite` (src/device/catalog/binder.zig:129); the legacy rules
 //! the elaborator replaces, each cited where a test uses it:
 //! src/frontend/lang/model.zig:95-126 (`type=` and `level=` codes),
 //! src/frontend/Circuit/net_devices.zig:203-208 (`to_mfactor`),
-//! net_cards.zig:86-89 (keys no card binds), the legacy reader's
-//! `boundCard` (a card is checked on first use) and reader_models.zig
-//! `localRow`, `readModel` (one card per distinct local value set,
-//! named as the `.model`); handoff/README.md decision 9 (a modelled
-//! device takes the product of the multipliers above it); a failing
-//! allocator. Every deck has an instance naming each model it checks:
-//! a model's problems are reported on first use. `R0` comes first so no
-//! reported name has id 0. A literal is compared to 1e-15 relative, the
-//! reader's own accuracy; a whole number exactly.
+//! net_cards.zig:86-89 (keys a card binds only where its device declares
+//! them), the legacy reader's `boundCard` (a card is checked on first use)
+//! and reader_models.zig `localRow`, `readModel` (one card per distinct
+//! local value set, named as the `.model`); handoff/README.md decision 9 (a
+//! modelled device takes the product of the multipliers above it); a
+//! failing allocator. Every deck has an instance naming each model it
+//! checks: a model's problems are reported on first use. `R0` comes first
+//! so no reported name has id 0. A literal is compared to 1e-15 relative,
+//! the reader's own accuracy; a whole number exactly.
 
 const std = @import("std");
 const testing = std.testing;
@@ -37,6 +37,7 @@ const fbjt = 20;
 const fmos = 21;
 const fhfet = 22;
 const fvar = 23;
+const fbsim4 = 25;
 
 /// The local-model deck of the two variant tests: X1 and X3 give `dl`
 /// one value set, X2 another.
@@ -52,14 +53,44 @@ const local_deck =
     \\
 ;
 
-/// Two bins of base `nch` (tests 10, 11 and 13): lengths 0 to 1u and
-/// 1u to 10u, widths to 10u.
+/// Two bins of base `nch` (tests 10 and 13): lengths 0 to 1u and 1u to
+/// 10u, widths to 10u.
 const bins =
     \\R0 (n0 0) resistor r=1
     \\.model nch.1 mos1 type=n lmin=0 lmax=1u wmin=0 wmax=10u kp=1e-4
     \\.model nch.2 mos1 type=n lmin=1u lmax=10u wmin=0 wmax=10u kp=2e-4
     \\
 ;
+
+/// `bins` on the BSIM4 row (test 11), whose instances take `nf` and
+/// whose model takes the bounds as its own writes.
+const bins4 =
+    \\R0 (n0 0) resistor r=1
+    \\.model nch.1 bsim4 type=n lmin=0 lmax=1u wmin=0 wmax=10u u0=0.04
+    \\.model nch.2 bsim4 type=n lmin=1u lmax=10u wmin=0 wmax=10u u0=0.05
+    \\
+;
+
+/// An allocator over `child` whose allocation number `fail` (from 0)
+/// alone fails; it never resizes, so a growing list allocates anew.
+const FailOnce = struct {
+    child: Allocator,
+    fail: usize,
+    n: usize = 0,
+
+    fn allocator(f: *FailOnce) Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = Allocator.noFree } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        f.n += 1;
+        return if (f.n - 1 == f.fail) null else f.child.rawAlloc(len, alignment, ret);
+    }
+};
+
+/// A key's name and its value.
+const Write = struct { []const u8, f64 };
 
 // ---- private ----
 
@@ -86,6 +117,16 @@ fn writes(a: Allocator, d: Design, dev: u16, first: u32, end: u32) ![]const u8 {
         try out.print(a, "{s}{s}:{e}", .{ if (w > first) " " else "", fakes[dev].keys[@backingInt(p)], v });
     }
     return out.items;
+}
+
+/// Checks that rows `first..end` of `d` are `want`, each key by its name
+/// on row `dev` of `fakes`, each value to 1e-15 relative.
+fn expectWrites(d: Design, dev: u16, first: u32, end: u32, want: []const Write) !void {
+    try testing.expectEqual(want.len, end - first);
+    for (d.param[first..end], d.value[first..end], want) |p, v, w| {
+        try testing.expectEqualStrings(w[0], fakes[dev].keys[@backingInt(p)]);
+        try testing.expectApproxEqRel(w[1], v, 1e-15);
+    }
 }
 
 /// The writes of model `id` of `d` (`writes`).
@@ -290,6 +331,39 @@ test "the multiplier on a .model is refused; a diode's grading m is written" {
     try testing.expectEqualStrings("m:4e-1", try modelWrites(a, e.design, 0));
 }
 
+test "a bin bound the device declares is written to it, as the legacy binds it" {
+    // Oracle: the legacy binder, by hand: net_cards.zig:86-89's
+    // `read_by_builder` only silences a key the device leaves unbound,
+    // so bsim4va.va:748-763's `lmax` is bound (lead decision 9, amended).
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model n bsim4 type=n lmax=2u u0=0.04
+        \\M1 (d g 0 0) n l=1u w=1u
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqualStrings("type:1e0 lmax:2e-6 u0:4e-2", try modelWrites(a, e.design, 0));
+}
+
+test "a bin bound or SOA limit the device does not declare is never written" {
+    // Oracle: as above: models/mos1.va declares no bound and no SOA
+    // limit, so the legacy binds none and warns of none; by hand.
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model n mos1 type=n lmin=0 lmax=2u wmin=0 wmax=10u vds_max=5 kp=1e-4
+        \\M1 (d g 0 0) n l=1u w=1u
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqualStrings("type:1e0 kp:1e-4", try modelWrites(a, e.design, 0));
+}
+
 test "a local model is one variant per distinct value set" {
     // Oracle: reader_models.zig `localRow` and `readModel` (one card per
     // distinct value set, named as the `.model`), by hand.
@@ -312,8 +386,9 @@ test "a hash collision never merges two variants" {
 }
 
 test "elaborating models frees everything when an allocation fails" {
-    // Oracle: std.testing.checkAllAllocationFailures over a deck with a
-    // top-level model, a local model in two variants and two bins.
+    // Oracle: std.testing.checkAllAllocationFailures and `FailOnce`
+    // over a deck with a top-level model, a local model in two variants
+    // and two bins.
     const S = struct {
         fn run(gpa: Allocator, src: []const u8) !void {
             var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -335,6 +410,20 @@ test "elaborating models frees everything when an allocation fails" {
         \\
     ;
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{src});
+    // The arena above meets few of `elaborate`'s allocations, and a
+    // failing allocator fails every one after the first, which hides a
+    // swallowed failure. So each allocation alone fails in turn, over
+    // the arena: a run that met it must return it, never finish.
+    var i: usize = 0;
+    // Bound: one run per allocation `elaborate` makes, then one more.
+    while (true) : (i += 1) {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var deck = try esp.parse(arena.allocator(), testing.io, .{ .path = "deck.esp", .bytes = src });
+        var once: FailOnce = .{ .child = arena.allocator(), .fail = i };
+        const e = elab.elaborate(once.allocator(), &deck, &fakes);
+        if (once.n > i) try testing.expectError(error.OutOfMemory, e) else break;
+    }
 }
 
 test "a bin is chosen by l and w, with the legacy's slack, the last declared winning" {
@@ -366,22 +455,22 @@ test "a bin is chosen by l and w, with the legacy's slack, the last declared win
 test "scale scales the geometry; the bins see the scaled values" {
     // Oracle: reader_finish.zig:94-118, by hand: `l w` times 1e-6, `ad
     // as` times 1e-12; with wnflag the bin reads W = 12e-6 / 2 = 6e-6,
-    // inside nch.1; without it 12e-6 is past every wmax.
+    // inside nch.1; without it 12e-6 is past every wmax. The model's
+    // bounds are written as the card gives them, unscaled.
     const m1 = "M1 (d g 0 0) nch l=0.5 w=12 nf=2 ad=4 as=4\n";
-    var g = try read(".option scale=1e-6 wnflag=1\n" ++ bins ++ m1);
+    var g = try read(".option scale=1e-6 wnflag=1\n" ++ bins4 ++ m1);
     defer g.deinit();
     const a = g.arena.allocator();
     const e = try elab.elaborate(a, &g.deck, &fakes);
     try testing.expectEqual(0, e.diags.len);
-    const b = batchOf(e.design, fmos);
-    const want = [_]struct { []const u8, f64 }{ .{ "l", 5e-7 }, .{ "w", 1.2e-5 }, .{ "nf", 2 }, .{ "ad", 4e-12 }, .{ "as", 4e-12 } };
-    try testing.expectEqual(want.len, b.first[1] - b.first[0]);
-    for (e.design.param[b.first[0]..b.first[1]], e.design.value[b.first[0]..b.first[1]], want) |p, v, w| {
-        try testing.expectEqualStrings(w[0], fakes[fmos].keys[@backingInt(p)]);
-        try testing.expectApproxEqRel(w[1], v, 1e-15);
-    }
+    const b = batchOf(e.design, fbsim4);
+    const geo = [_]Write{ .{ "l", 5e-7 }, .{ "w", 1.2e-5 }, .{ "nf", 2 }, .{ "ad", 4e-12 }, .{ "as", 4e-12 } };
+    try expectWrites(e.design, fbsim4, b.first[0], b.first[1], &geo);
     try testing.expectEqualStrings("nch.1", g.deck.names.str(e.design.models[0].name));
-    try expectProblems(".option scale=1e-6\n" ++ bins ++ m1, &.{.{ .code = .bin_not_found, .at = "M1", .arg = "nch" }});
+    const card = [_]Write{ .{ "type", 1 }, .{ "lmin", 0 }, .{ "lmax", 1e-6 }, .{ "wmin", 0 }, .{ "wmax", 1e-5 }, .{ "u0", 0.04 } };
+    const w = e.design.models[0].writes;
+    try expectWrites(e.design, fbsim4, w.start, w.start + w.len, &card);
+    try expectProblems(".option scale=1e-6\n" ++ bins4 ++ m1, &.{.{ .code = .bin_not_found, .at = "M1", .arg = "nch" }});
 }
 
 test "local bins fall through to the global model; a non-MOS x.N is no bin" {
@@ -433,4 +522,17 @@ test "a binned instance without l, with a live l, or a bin missing a bound" {
     try testing.expectEqual(.not_expressible, t.diags.items[0].code);
     try testing.expectEqual(std.mem.find(u8, src, "M1").?, t.diags.items[0].at);
     try testing.expectEqualStrings("l", g.deck.names.str(@fromBackingInt(t.diags.items[0].arg)));
+}
+
+test "a bins set across two families is wrong_kind" {
+    // Oracle: section 2.2 "Checks" of the spec (every candidate of one
+    // name is on one device row), by hand: nch.1 is a mos1, nch.2 a
+    // BSIM4.
+    try expectProblems(
+        \\R0 (n0 0) resistor r=1
+        \\.model nch.1 mos1 type=n lmin=0 lmax=1u wmin=0 wmax=10u
+        \\.model nch.2 bsim4 type=n lmin=1u lmax=10u wmin=0 wmax=10u
+        \\M1 (d g 0 0) nch w=1u l=2u
+        \\
+    , &.{.{ .code = .wrong_kind, .at = "M1", .arg = "nch" }});
 }

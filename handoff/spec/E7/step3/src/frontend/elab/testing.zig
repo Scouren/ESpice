@@ -63,7 +63,7 @@ pub const Fake = struct {
     }
 };
 
-/// The tests' device table, rows 0 to 24. The resistor writes `noisy`,
+/// The tests' device table, rows 0 to 25. The resistor writes `noisy`,
 /// as a port's z0 resistor needs (`expand.zig`). Every row that may take a
 /// multiplier has one, so which devices take the product above them is
 /// decided by the expansion's rule alone: `vcvs` and `vsource` have an
@@ -76,11 +76,13 @@ pub const Fake = struct {
 /// behavioural source's four devices in the catalog's order, `bsource`,
 /// `bsource_d`, `bsource_di`, `bsource_i`, with models/bsource.va's
 /// parameters (`bsource_keys`), `bsource` without `tc2`, so a key
-/// resolved on the wrong row shows. Rows 19 to 24 are models by family
+/// resolved on the wrong row shows. Rows 19 to 25 are models by family
 /// (handoff/spec/E7-models.md section 6): a diode whose `m` is its
 /// grading, a Gummel-Poon BJT whose substrate pin is optional, a level-1
-/// MOSFET, an HFET whose `m` is its knee, a varactor whose `type` is a
-/// number, and a modelled inductor; each named as its family.
+/// MOSFET with models/mos1.va's geometry (no `nf`), an HFET whose `m` is
+/// its knee, a varactor whose `type` is a number, a modelled inductor,
+/// and a BSIM4 with models/bsim4va.va's `nf` and bin bounds; each named
+/// as its model, its family as the `.model` writes it.
 pub const fakes = [_]Fake{
     .{ .primitive = "resistor", .pins_shown = 2, .pins_required = 2, .keys = &.{ "r", "tc1", "mfactor", "noisy" } },
     .{ .primitive = "capacitor", .pins_shown = 2, .pins_required = 2, .keys = &.{ "c", "mfactor" } },
@@ -103,10 +105,11 @@ pub const fakes = [_]Fake{
     .{ .name = "bsource_i", .primitive = "", .pins_shown = 2, .pins_required = 2, .keys = &bsource_keys },
     .{ .name = "diode", .primitive = "", .pins_shown = 2, .pins_required = 2, .keys = &.{ "is", "n", "m", "mfactor", "off", "level" }, .family = "diode", .card_m = @fromBackingInt(2), .card_letter = 'd' },
     .{ .name = "gummel_poon", .primitive = "", .pins_shown = 4, .pins_required = 3, .keys = &.{ "type", "is", "bf", "vaf", "m" }, .family = "gummel_poon", .polarity = .bjt, .polarity_param = @fromBackingInt(0), .card_letter = 'q' },
-    .{ .name = "mos1", .primitive = "", .pins_shown = 4, .pins_required = 4, .keys = &.{ "type", "vto", "kp", "l", "w", "nf", "ad", "as", "m" }, .family = "mos1", .polarity = .np, .polarity_param = @fromBackingInt(0), .card_letter = 'm' },
+    .{ .name = "mos1", .primitive = "", .pins_shown = 4, .pins_required = 4, .keys = &.{ "type", "vto", "kp", "l", "w", "ad", "as", "m" }, .family = "mos1", .polarity = .np, .polarity_param = @fromBackingInt(0), .card_letter = 'm' },
     .{ .name = "hfet1", .primitive = "", .pins_shown = 3, .pins_required = 3, .keys = &.{ "type", "m", "mfactor" }, .family = "hfet1", .polarity = .np, .polarity_param = @fromBackingInt(0), .card_m = @fromBackingInt(1), .card_letter = 'z' },
     .{ .name = "mosvar", .primitive = "", .pins_shown = 3, .pins_required = 3, .keys = &.{ "type", "typep" }, .family = "mosvar" },
     .{ .name = "inductor", .primitive = "", .pins_shown = 2, .pins_required = 2, .keys = &.{ "l", "tc1", "m" }, .family = "inductor", .card_letter = 'l' },
+    .{ .name = "bsim4va", .primitive = "", .pins_shown = 4, .pins_required = 4, .keys = &.{ "type", "u0", "l", "w", "nf", "ad", "as", "lmin", "lmax", "wmin", "wmax", "m" }, .family = "bsim4", .polarity = .np, .polarity_param = @fromBackingInt(0), .card_letter = 'm' },
 };
 
 /// `fakes` with the source models' parameters on its `vsource` and

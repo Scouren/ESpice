@@ -3,7 +3,8 @@
 //! the device table and the template's `.model` statements; per
 //! instance, the master's name. Out: per statement a `TModel` row with
 //! its family's device row and its settings as `Templates.keys` rows
-//! (its polarity write first, a reserved key as `reserved_base + k`);
+//! (its polarity write first, a reserved key as `reserved_base + k`
+//! and, where the row declares it, as its own write too);
 //! its problems kept in `Templates.model_diags` and reported the first
 //! time an instance asks for it, so a model no instance uses is never
 //! reported; per modelled instance a run of candidate models in
@@ -34,10 +35,12 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const ParamId = core.design.ParamId;
 
-/// The keys a `.model` takes and never writes to its device: the bin
-/// bounds (no legacy card binds them, net_cards.zig:86-88) and the SOA
-/// limits, whose one reader is the SOA check (net_cards.zig:88-89). Key
-/// k is kept as the key row `reserved_base + k`.
+/// The keys a `.model` takes for the frontend: the bin bounds and the
+/// SOA limits, whose one reader is the SOA check (net_cards.zig:86-89).
+/// Key k is kept as the key row `reserved_base + k`. A row that declares
+/// the key also takes it as its own write, as the legacy binds it: bsim4
+/// and the CMC resistors declare the bounds (bsim4va.va:748-763,
+/// r2_cmc.va:760-771).
 pub const reserved = [_][]const u8{ "lmin", "lmax", "wmin", "wmax", "vgs_max", "vgd_max", "vgb_max", "vds_max", "vbs_max", "vbd_max", "vbe_max", "vbc_max", "vce_max", "bv_max" };
 
 /// `Key.key` of reserved key 0; no ordinal, slot, plan value or
@@ -86,12 +89,13 @@ comptime {
 /// polarity, `type=` is a word or a string `typeWrite` maps (else
 /// `unknown_family` with the value: a number's text, else no argument),
 /// written first; a missing one is `missing_key` `type`. A reserved key
-/// is kept unwritten; `level=` on a row with no `level` is `retired`;
-/// `mfactor`, the row's multiplier and a key it does not declare are
-/// `unknown_parameter`. A value is `Compiler.value`'s, a tolerance its
-/// nominal; a list or a string, and a value that reads `temper` or a
-/// swept name, is `not_expressible`, its argument the key. Every problem
-/// goes to `Templates.model_diags`, for `master` to report.
+/// is kept, and written as well where the row declares it; `level=` on a
+/// row with no `level` is `retired`; `mfactor`, the row's multiplier and
+/// a key it does not declare are `unknown_parameter`. A value is
+/// `Compiler.value`'s, a tolerance its nominal; a list or a string, and a
+/// value that reads `temper` or a swept name, is `not_expressible`, its
+/// argument the key. Every problem goes to `Templates.model_diags`, for
+/// `master` to report.
 pub fn compile(c: *template.Compiler, devices: anytype, t: u32, stmts: []const u32) Allocator.Error!void {
     const deck = c.deck;
     assert(t < c.out.list.len);
@@ -204,6 +208,8 @@ fn settings(c: *template.Compiler, d: anytype, stmt: u32, params: anytype) Alloc
         if (r.live or r.temper) try c.report(.not_expressible, stmt, arg);
         if (r.live or r.temper) continue;
         try c.out.keys.append(c.arena, .{ .key = ordinal, .number = v.number, .tape = v.tape });
+        const own = if (ordinal >= reserved_base) d.resolve(text) else null;
+        if (own) |id| try c.out.keys.append(c.arena, .{ .key = @backingInt(id), .number = v.number, .tape = v.tape });
     }
 }
 

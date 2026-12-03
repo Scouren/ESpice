@@ -1,20 +1,20 @@
 //! Tests of the elaborator's models, `models.zig` and `variants.zig`,
 //! through `elaborate` over decks read by the reader, with the table
-//! `testing.fakes` (rows 19 to 24 are its models). Oracles: the guide,
+//! `testing.fakes` (rows 19 to 25 are its models). Oracles: the guide,
 //! docs/using/language.md "Models" and "Subcircuits"; the binder's
 //! `polarityWrite` (src/device/catalog/binder.zig:129); the legacy rules
 //! the elaborator replaces, each cited where a test uses it:
 //! src/frontend/lang/model.zig:95-126 (`type=` and `level=` codes),
 //! src/frontend/Circuit/net_devices.zig:203-208 (`to_mfactor`),
-//! net_cards.zig:86-89 (keys no card binds), the legacy reader's
-//! `boundCard` (a card is checked on first use) and reader_models.zig
-//! `localRow`, `readModel` (one card per distinct local value set,
-//! named as the `.model`); handoff/README.md decision 9 (a modelled
-//! device takes the product of the multipliers above it); a failing
-//! allocator. Every deck has an instance naming each model it checks:
-//! a model's problems are reported on first use. `R0` comes first so no
-//! reported name has id 0. A literal is compared to 1e-15 relative, the
-//! reader's own accuracy; a whole number exactly.
+//! net_cards.zig:86-89 (keys a card binds only where its device declares
+//! them), the legacy reader's `boundCard` (a card is checked on first use)
+//! and reader_models.zig `localRow`, `readModel` (one card per distinct
+//! local value set, named as the `.model`); handoff/README.md decision 9 (a
+//! modelled device takes the product of the multipliers above it); a
+//! failing allocator. Every deck has an instance naming each model it
+//! checks: a model's problems are reported on first use. `R0` comes first
+//! so no reported name has id 0. A literal is compared to 1e-15 relative,
+//! the reader's own accuracy; a whole number exactly.
 
 const std = @import("std");
 const testing = std.testing;
@@ -37,6 +37,7 @@ const fbjt = 20;
 const fmos = 21;
 const fhfet = 22;
 const fvar = 23;
+const fbsim4 = 25;
 
 /// The local-model deck of the two variant tests: X1 and X3 give `dl`
 /// one value set, X2 another.
@@ -51,6 +52,24 @@ const local_deck =
     \\X3 (r) cell is_p=1e-14
     \\
 ;
+
+/// An allocator over `child` whose allocation number `fail` (from 0)
+/// alone fails; it never resizes, so a growing list allocates anew.
+const FailOnce = struct {
+    child: Allocator,
+    fail: usize,
+    n: usize = 0,
+
+    fn allocator(f: *FailOnce) Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = Allocator.noResize, .remap = Allocator.noRemap, .free = Allocator.noFree } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        f.n += 1;
+        return if (f.n - 1 == f.fail) null else f.child.rawAlloc(len, alignment, ret);
+    }
+};
 
 // ---- private ----
 
@@ -281,6 +300,39 @@ test "the multiplier on a .model is refused; a diode's grading m is written" {
     try testing.expectEqualStrings("m:4e-1", try modelWrites(a, e.design, 0));
 }
 
+test "a bin bound the device declares is written to it, as the legacy binds it" {
+    // Oracle: the legacy binder, by hand: net_cards.zig:86-89's
+    // `read_by_builder` only silences a key the device leaves unbound,
+    // so bsim4va.va:748-763's `lmax` is bound (lead decision 9, amended).
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model n bsim4 type=n lmax=2u u0=0.04
+        \\M1 (d g 0 0) n l=1u w=1u
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqualStrings("type:1e0 lmax:2e-6 u0:4e-2", try modelWrites(a, e.design, 0));
+}
+
+test "a bin bound or SOA limit the device does not declare is never written" {
+    // Oracle: as above: models/mos1.va declares no bound and no SOA
+    // limit, so the legacy binds none and warns of none; by hand.
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model n mos1 type=n lmin=0 lmax=2u wmin=0 wmax=10u vds_max=5 kp=1e-4
+        \\M1 (d g 0 0) n l=1u w=1u
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqualStrings("type:1e0 kp:1e-4", try modelWrites(a, e.design, 0));
+}
+
 test "a local model is one variant per distinct value set" {
     // Oracle: reader_models.zig `localRow` and `readModel` (one card per
     // distinct value set, named as the `.model`), by hand.
@@ -303,8 +355,9 @@ test "a hash collision never merges two variants" {
 }
 
 test "elaborating models frees everything when an allocation fails" {
-    // Oracle: std.testing.checkAllAllocationFailures over a deck with a
-    // top-level model and a local model in two variants.
+    // Oracle: std.testing.checkAllAllocationFailures and `FailOnce`
+    // over a deck with a top-level model and a local model in two
+    // variants.
     const S = struct {
         fn run(gpa: Allocator, src: []const u8) !void {
             var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -322,4 +375,18 @@ test "elaborating models frees everything when an allocation fails" {
         \\
     ;
     try testing.checkAllAllocationFailures(testing.allocator, S.run, .{src});
+    // The arena above meets few of `elaborate`'s allocations, and a
+    // failing allocator fails every one after the first, which hides a
+    // swallowed failure. So each allocation alone fails in turn, over
+    // the arena: a run that met it must return it, never finish.
+    var i: usize = 0;
+    // Bound: one run per allocation `elaborate` makes, then one more.
+    while (true) : (i += 1) {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var deck = try esp.parse(arena.allocator(), testing.io, .{ .path = "deck.esp", .bytes = src });
+        var once: FailOnce = .{ .child = arena.allocator(), .fail = i };
+        const e = elab.elaborate(once.allocator(), &deck, &fakes);
+        if (once.n > i) try testing.expectError(error.OutOfMemory, e) else break;
+    }
 }
