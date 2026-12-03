@@ -7,6 +7,7 @@
 //! - `pub const abi`
 //! - `pub const Builder`
 //! - `pub const build`, `pub const Refusal`, `pub const stageRank`
+//! - `pub const bsource_tape`
 //! - `pub const Circuit`
 //! - `pub const hdl_gpu`
 //! - `pub const Library`
@@ -25,6 +26,8 @@ const cat = @import("catalog.zig");
 pub const abi = @import("device_abi");
 /// The circuit under construction, which `compilePerm` freezes.
 pub const Builder = @import("Builder.zig");
+/// The lowering of a behavioural tape to the bsource opcodes.
+pub const bsource_tape = @import("bsource_tape.zig");
 /// The frozen circuit `Circuit.freeze` builds from the protos.
 pub const Circuit = @import("Circuit.zig");
 /// Device kernels for runtime `.hdl` models.
@@ -59,6 +62,7 @@ pub const has = cat.has;
 test {
     _ = cat;
     _ = @import("tests/build.zig");
+    _ = @import("bsource_tape_test.zig");
     _ = @import("tests/catalog.zig");
     _ = @import("tests/jacobian_fd.zig");
     _ = Circuit;
