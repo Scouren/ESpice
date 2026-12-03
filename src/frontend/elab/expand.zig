@@ -33,6 +33,7 @@ const declare = @import("declare.zig");
 const template = @import("template.zig");
 const numbers = @import("numbers.zig");
 const sources = @import("sources.zig");
+const tapes = @import("tapes.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const lanes = core.expr_lanes;
@@ -115,6 +116,11 @@ pub const Expander = struct {
     tran: [2]f64,
     list_writes: std.ArrayList(core.design.ListWrite) = .empty,
     list_values: std.ArrayList(f64) = .empty,
+    /// The behavioural instances' tapes, their rows and their constants
+    /// (`tapes.emit`, `tapes.fill`).
+    tapes: std.ArrayList(core.design.Tape) = .empty,
+    ops: std.ArrayList(core.expr.Op) = .empty,
+    consts: std.ArrayList(f64) = .empty,
     /// Entry `base[j] + i`: what instance i of statement j's template
     /// made of it: its row of the batch (a device), its instance of the
     /// child (a subcircuit).
@@ -186,6 +192,10 @@ pub const Expander = struct {
                         var own: u32 = 0;
                         for (keys) |k| own += @intFromBool(k < sources.aux_base);
                         x.shapes[j] = shape;
+                        // A behavioural instance's plan values are its holes (`tapes.zig`).
+                        const holes: u64 = if (inst.behave == rows.none) 0 else tm.behave.items[inst.behave].n_holes;
+                        auxes[m] +|= count[t] *| holes;
+                        total[3] +|= count[t] *| holes;
                         x.takes[j] = x.multiplied[t] and x.mult_ord[m] != rows.none and takesProduct(x.deck, inst.stmt);
                         x.writes[j] = own + @intFromBool(x.takes[j] and std.mem.findScalar(u32, keys, x.mult_ord[m]) == null);
                         insts[m] +|= count[t] *| (1 + segs);
@@ -290,6 +300,8 @@ pub const Expander = struct {
                 const shape = x.shapes[j];
                 const segs = if (shape) |s| sources.segments(s.points) else 0;
                 const pins = x.pins_per[m];
+                const shown = @min(inst.n_pins, pins); // a behavioural source's controls are no pins of its batch
+                const holes: u32 = if (inst.behave == rows.none) 0 else tm.behave.items[inst.behave].n_holes;
                 x.next_row[m] += 1 + segs;
                 x.made[x.base[j] + f.i] = k;
                 c.names[k] = try x.flat(name);
@@ -301,17 +313,18 @@ pub const Expander = struct {
                     c.names[r] = c.names[k];
                     c.owners[r] = f.owner;
                     c.stmts[r] = inst.stmt;
-                    @memcpy(c.pins[r * pins ..][0..inst.n_pins], x.ports.items[at..]);
+                    @memcpy(c.pins[r * pins ..][0..shown], x.ports.items[at..][0..shown]);
                     c.first[r] = x.next_write[m];
                     x.next_write[m] += if (r == k) x.writes[j] else shape.?.segWrites();
                     c.aux_first[r] = x.next_aux[m];
-                    x.next_aux[m] += if (r > k) 0 else if (shape) |s| s.auxWidth() else 0;
+                    x.next_aux[m] += if (r > k) 0 else if (shape) |s| s.auxWidth() else holes;
                     if (r == k or shape.?.current) continue;
                     const joint = try x.unnamed(f.owner);
                     c.pins[(r - 1) * pins + 1] = joint;
                     c.pins[r * pins] = joint;
                 }
                 if (shape != null and shape.?.port) try x.port(c, k, pins, inst.stmt, f.owner);
+                if (inst.behave != rows.none) try tapes.emit(x, m, k, tm.behave.items[inst.behave], x.ports.items[at + pins ..]);
                 x.ports.shrinkRetainingCapacity(at);
                 continue;
             }
@@ -497,8 +510,8 @@ pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared:
         widest = @max(widest, n);
         slots = @max(slots, k);
     }
-    for ([_][]const core.expr.Span{ tm.keys.items(.tape), tm.slots.items(.tape) }) |tapes| {
-        for (tapes) |tape| {
+    for ([_][]const core.expr.Span{ tm.keys.items(.tape), tm.slots.items(.tape) }) |spans| {
+        for (spans) |tape| {
             if (tape.len > 0) depth = @max(depth, core.expr.depth(declared.scope.kept.items[tape.start..][0..tape.len]).?);
         }
     }
@@ -520,8 +533,9 @@ pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared:
         try aux.append(arena, c.aux);
         try aux_first.append(arena, c.aux_first);
     }
+    tapes.fill(&x, batches.items);
     return .{
-        .design = .{ .node_names = x.node_names.items, .node_owner = x.node_owner.items, .batches = batches.items, .param = x.param, .value = x.value, .list_writes = x.list_writes.items, .list_values = x.list_values.items },
+        .design = .{ .node_names = x.node_names.items, .node_owner = x.node_owner.items, .batches = batches.items, .param = x.param, .value = x.value, .list_writes = x.list_writes.items, .list_values = x.list_values.items, .tapes = x.tapes.items, .ops = x.ops.items, .consts = x.consts.items },
         .stmts = stmts.items,
         .aux = aux.items,
         .aux_first = aux_first.items,

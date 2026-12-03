@@ -177,18 +177,18 @@ test "a laplace past nine coefficients, an improper transfer of any instance, ar
         try testing.expectEqual(core.diag.Code.out_of_range, e.diags[0].code);
         try testing.expectEqual(std.mem.find(u8, case[0], "B1").?, e.diags[0].at);
     }
-    const unread = [_][]const u8{
+    // An expression and a `table` form are read since E6b-2b (tapes.zig).
+    const read_now = [_][]const u8{
         "R1 (i 0) resistor r=1\nB1 (o 0) bsource v=v(i)*2\n",
         "R1 (i 0) resistor r=1\nB1 (o 0) bsource v=table(v(i), points=[(0, 0), (1, 1)])\n",
     };
-    for (unread) |src| {
+    for (read_now) |src| {
         var g = try read(src);
         defer g.deinit();
         try g.expectRows(&.{});
         const e = try elab.elaborate(g.arena.allocator(), &g.deck, &fakes);
         try testing.expectEqual(0, e.diags.len);
-        try testing.expect(e.unread != @import("../esp/rows.zig").none);
-        try testing.expectEqual(std.mem.find(u8, src, "B1").?, g.deck.stmts.items(.at)[e.unread]);
+        try testing.expectEqual(@import("../esp/rows.zig").none, e.unread);
     }
 }
 

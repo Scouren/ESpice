@@ -7,7 +7,9 @@
 //! one `core.Diag` row per problem. A name is looked up in the referring
 //! instance's own subcircuit instance only, never at the top level from
 //! inside one: the old reader joins it to the instance's path
-//! (src/frontend/Netlist/reader_subst.zig:140-146). Of the sources of a
+//! (src/frontend/Netlist/reader_subst.zig:140-146). So is the name a
+//! behavioural tape's `i()` reads (`tapes.zig`), into its `i` row: a
+//! device with a branch (`probed`). Of the sources of a
 //! pwl's tail, which share their statement's name, the last is the one
 //! named: a sensor's 0 V branch then closes the whole chain
 //! (`device.build`). Last, with every value of each instance known, a
@@ -32,9 +34,13 @@ const Allocator = std.mem.Allocator;
 const Deck = rows.Deck;
 const DeviceId = core.design.DeviceId;
 
+/// The devices an `i()` of a behavioural tape may read: the ones with a
+/// branch current, by model name (handoff/spec/E6b2-tapes.md 2.4).
+const probed = [_][]const u8{ "vsource", "inductor", "vcvs", "ccvs", "vcvs_laplace", "vcvs_delay", "bsource", "bsource_d" };
+
 /// The lookup's tables: each batch's first device id and its device's
-/// primitive, each name's device, the problems, and the bytes of the
-/// name being looked up.
+/// model name (its primitive for a table row without one), each name's
+/// device, the problems, and the bytes of the name being looked up.
 const Resolver = struct {
     deck: *const Deck,
     base: []u32,
@@ -45,9 +51,9 @@ const Resolver = struct {
 
     /// The device named `n` in the subcircuit instance whose path is
     /// `path` (empty at the top level, else ending in a dot) when its
-    /// primitive is `want`; else `.none`, with the problem reported at
+    /// kind is one of `want`; else `.none`, with the problem reported at
     /// statement `stmt`.
-    fn target(r: *Resolver, arena: Allocator, stmt: u32, path: []const u8, n: core.Name, want: []const u8) Allocator.Error!DeviceId {
+    fn target(r: *Resolver, arena: Allocator, stmt: u32, path: []const u8, n: core.Name, want: []const []const u8) Allocator.Error!DeviceId {
         assert(path.len == 0 or path[path.len - 1] == '.');
         assert(want.len > 0);
         r.buf.clearRetainingCapacity();
@@ -66,7 +72,7 @@ const Resolver = struct {
         const b = for (r.base[1..], 0..) |end, k| {
             if (@backingInt(dev) < end) break k;
         } else unreachable; // every id is below the last batch's end
-        if (std.mem.eql(u8, r.kinds[b], want)) return dev;
+        for (want) |kind| if (std.mem.eql(u8, r.kinds[b], kind)) return dev;
         try r.report(arena, .wrong_kind, stmt, @backingInt(n));
         return .none;
     }
@@ -115,7 +121,7 @@ pub fn resolve(arena: Allocator, deck: *const Deck, x: *expand.Expanded, devices
     r.base[0] = 0;
     for (d.batches, r.kinds, 0..) |b, *kind, k| {
         r.base[k + 1] = r.base[k] + b.count();
-        kind.* = devices[@backingInt(b.device)].primitive;
+        kind.* = kindOf(&devices[@backingInt(b.device)]);
     }
     @memset(r.id, .none);
     // Bound: one pass per device; a later one of a name wins.
@@ -123,8 +129,8 @@ pub fn resolve(arena: Allocator, deck: *const Deck, x: *expand.Expanded, devices
         for (b.names, 0..) |n, k| r.id[@backingInt(n)] = @fromBackingInt(first + @as(u32, @intCast(k)));
     }
     const batches = try arena.dupe(core.design.Batch, d.batches);
-    for (batches, x.stmts, r.kinds) |*b, stmts, kind| {
-        const per = refsOf(kind);
+    for (batches, x.stmts) |*b, stmts| {
+        const per = refsOf(devices[@backingInt(b.device)].primitive);
         if (per == 0) continue;
         const out = try arena.alloc(DeviceId, @as(usize, b.count()) * per);
         @memset(out, .none);
@@ -132,20 +138,16 @@ pub fn resolve(arena: Allocator, deck: *const Deck, x: *expand.Expanded, devices
         for (0..b.count()) |k| {
             const stmt = stmts[k];
             const i = deck.stmts.items(.row)[stmt];
-            // The instance's path: its flattened name less its own name.
-            const flat = deck.names.str(b.names[k]);
-            const own = deck.names.str(deck.instances.items(.name)[i]);
-            assert(std.mem.endsWith(u8, flat, own));
-            const path = flat[0 .. flat.len - own.len];
+            const path = pathOf(deck, b.names[k], stmt);
             switch (deck.instances.items(.prim)[i]) {
-                inline .cccs, .ccvs => |p| out[k] = try r.target(arena, stmt, path, deck.settings(p, i).probe.n, "vsource"),
+                inline .cccs, .ccvs => |p| out[k] = try r.target(arena, stmt, path, deck.settings(p, i).probe.n, &.{"vsource"}),
                 .mutual => {
                     const list = deck.settings(.mutual, i).inductors;
                     if (list.len != 2) {
                         try r.report(arena, .arity, stmt, 0);
                         continue;
                     }
-                    for (out[2 * k ..][0..2], 0..) |*o, j| o.* = try r.target(arena, stmt, path, deck.item(@TypeOf(list), list, @intCast(j)).n, "inductor");
+                    for (out[2 * k ..][0..2], 0..) |*o, j| o.* = try r.target(arena, stmt, path, deck.item(@TypeOf(list), list, @intCast(j)).n, &.{"inductor"});
                 },
                 else => unreachable, // `refsOf` names no other primitive's device
             }
@@ -154,6 +156,16 @@ pub fn resolve(arena: Allocator, deck: *const Deck, x: *expand.Expanded, devices
         b.refs = out;
     }
     d.batches = batches;
+    // Each `i` row of a tape: the device its name is in the instance's own subcircuit instance.
+    const ops = try arena.dupe(core.expr.Op, d.ops);
+    for (d.tapes) |t| {
+        const stmt = x.stmts[t.batch][t.instance];
+        const path = pathOf(deck, d.batches[t.batch].names[t.instance], stmt);
+        for (ops[t.ops.start..][0..t.ops.len]) |*op| {
+            if (op.code == .i) op.a = @backingInt(try r.target(arena, stmt, path, @fromBackingInt(op.a), &probed));
+        }
+    }
+    d.ops = ops;
     for (d.batches, x.stmts) |b, stmts| {
         const dev = &devices[@backingInt(b.device)];
         if (!isLaplace(dev)) continue;
@@ -176,10 +188,30 @@ pub fn resolve(arena: Allocator, deck: *const Deck, x: *expand.Expanded, devices
 
 // ---- private ----
 
+/// The path of the instance named `flat` in the design, of statement
+/// `stmt`: its flattened name less the name the statement gives it.
+fn pathOf(deck: *const Deck, flat: core.Name, stmt: u32) []const u8 {
+    const text = deck.names.str(flat);
+    const own = deck.names.str(deck.instances.items(.name)[deck.stmts.items(.row)[stmt]]);
+    assert(deck.stmts.items(.kind)[stmt] == .instance);
+    assert(std.mem.endsWith(u8, text, own));
+    return text[0 .. text.len - own.len];
+}
+
+/// The kind `target` compares: device table row `dev`'s model name, or
+/// its primitive when the row has none (a test's table).
+fn kindOf(dev: anytype) []const u8 {
+    if (comptime @hasField(@TypeOf(dev.*), "name")) {
+        if (dev.name.len > 0) return dev.name;
+    }
+    assert(dev.primitive.len > 0);
+    return dev.primitive;
+}
+
 /// Whether device table row `dev` is a laplace device: a row that has a
 /// model name, `vcvs_laplace` or `vccs_laplace`.
 fn isLaplace(dev: anytype) bool {
     if (comptime !@hasField(@TypeOf(dev.*), "name")) return false;
-    assert(filters.filter_models.len == 4);
+    assert(filters.filter_models.len == 8);
     return std.mem.eql(u8, dev.name, filters.filter_models[0]) or std.mem.eql(u8, dev.name, filters.filter_models[1]);
 }

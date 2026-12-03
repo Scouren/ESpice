@@ -18,7 +18,7 @@
 //! - `pub const depth_max`, `pub const ops_max`, `pub const barred`
 //! - `pub const State = enum(u8)`, `pub const Site = enum(u1)`
 //! - `pub const Refusal = struct`, `pub const Value = struct`
-//! - `pub const Scope = struct`: `init`, `define`, `settle`, `number`, `value`
+//! - `pub const Scope = struct`: `init`, `define`, `settle`, `number`, `value`, `behavioural`
 //! - `pub fn bitsOf(val: anytype) u32`
 
 const std = @import("std");
@@ -178,6 +178,27 @@ pub const Scope = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.Refused => return null,
         };
+    }
+
+    /// The rows of value `bits` under parameter slots `slots`, expanded and
+    /// kept in `s.kept` whatever they read (no nominal); null when refused,
+    /// and `refusal` says why, as for `value`. A behavioural source's
+    /// value: its circuit reads stay rows (tapes.zig splits them from the
+    /// rest). Fails only with `OutOfMemory`.
+    pub fn behavioural(s: *Scope, bits: u32, slots: []const u32) Allocator.Error!?core.expr.Span {
+        const mark = s.out.ops.items.len;
+        defer s.out.ops.shrinkRetainingCapacity(mark);
+        assert(bits != 0);
+        assert(slots.len == 0 or slots.len == s.def.len);
+        s.put(@bitCast(bits), .{ .slots = slots }, 0) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Refused => return null,
+        };
+        const ops = s.out.ops.items[mark..];
+        assert(ops.len >= 1);
+        const span: core.expr.Span = .{ .start = @intCast(s.kept.items.len), .len = @intCast(ops.len) };
+        try s.kept.appendSlice(s.arena, ops);
+        return span;
     }
 
     // ---- private ----

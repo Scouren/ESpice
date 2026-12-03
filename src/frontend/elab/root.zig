@@ -23,7 +23,6 @@ const declare = @import("declare.zig");
 const template = @import("template.zig");
 const expand = @import("expand.zig");
 const refs = @import("refs.zig");
-const filters = @import("filters.zig");
 const sources = @import("sources.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -52,8 +51,7 @@ pub const Elaborated = struct {
     /// `.option` that gives none of `xmu delmax tran_ceiling runlvl
     /// accurate fast`, an `.op` with neither `at=` nor `sweep=` and a
     /// `.tran` with none of `start= maxstep= uic sweep=`; an instance of
-    /// a `tline`, or of a `bsource` whose value is no `laplace`, `pole` or
-    /// `delay` form (`filters.filterOf`); an instance that
+    /// a `tline`; an instance that
     /// gives an optional setting other than a source's `dc wave ac
     /// acphase` and a voltage source's `distof1 distof2 port z0 hblin_h
     /// hblin_s` (`sources.reads`). `rows.none` when every statement is
@@ -156,7 +154,7 @@ fn reads(deck: *const Deck, stmt: u32) bool {
     assert(kind == .instance);
     switch (deck.instances.items(.prim)[i]) {
         .tline => return false,
-        .bsource => return filters.filterOf(deck.settings(.bsource, i)) != null,
+        .bsource => return true,
         inline else => |p| {
             const s = deck.settings(p, i);
             const info = @typeInfo(@TypeOf(s)).@"struct";

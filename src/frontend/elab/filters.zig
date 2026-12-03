@@ -26,9 +26,14 @@ const assert = std.debug.assert;
 /// The devices that run a behavioural source's filter form, by
 /// `filterOf`'s row: a `laplace` or `pole` form's for `v=`, then for
 /// `i=`; a `delay` form's likewise (select.zig's rows; net_filters.zig's
-/// choice by card letter). A device table without one refuses its form
-/// as `unknown_master`.
-pub const filter_models = [_][]const u8{ "vcvs_laplace", "vccs_laplace", "vcvs_delay", "vccs_delay" };
+/// choice by card letter). Rows 4 to 7 run an expression or a `table`
+/// form (tapes.zig), row 4 + 2·ddt + current: without `ddt`, then with
+/// it, each for `v=` then `i=`. A device table without one refuses its
+/// form as `unknown_master`.
+pub const filter_models = [_][]const u8{
+    "vcvs_laplace", "vccs_laplace", "vcvs_delay", "vccs_delay",
+    "bsource",      "bsource_i",    "bsource_d",  "bsource_di",
+};
 
 /// Coefficients of each side of a laplace device: `num[0:8]`, `den[0:8]`
 /// (models/vcvs_laplace.va:44-45).

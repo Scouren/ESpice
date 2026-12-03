@@ -26,6 +26,7 @@
 //! - `pub const NetRef = packed struct(u32)`, `pub const Master = packed struct(u32)`
 //! - `pub const Template = struct`, `pub const TInst = struct`, `pub const Key = struct`
 //! - `pub const Templates = struct`
+//! - `pub const Compiler = struct`: `netOf`, `report` (for `tapes.zig`)
 //! - `pub fn compile(arena: Allocator, deck: *const Deck, declared: *Declared, devices: anytype) Allocator.Error!Templates`
 //! - `pub fn diagAt(deck: *const Deck, code: core.diag.Code, stmt: u32, arg: u32) core.Diag`
 
@@ -39,6 +40,7 @@ const globals = @import("globals.zig");
 const declare = @import("declare.zig");
 const sources = @import("sources.zig");
 const filters = @import("filters.zig");
+const tapes = @import("tapes.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Op = core.expr.Op;
@@ -114,6 +116,8 @@ pub const TInst = struct {
     /// Its settings: rows `keys..keys + n_keys` of `Templates.keys`.
     keys: u32,
     n_keys: u32,
+    /// A behavioural expression's row of `Templates.behave`; `rows.none` for any other instance.
+    behave: u32 = rows.none,
 };
 
 /// One setting of an instance (a row of `Templates.keys`), or one own
@@ -155,27 +159,14 @@ pub const Templates = struct {
     diags: std.ArrayList(core.Diag) = .empty,
     /// The step and the stop of each `.tran` statement, in `Declared.order`.
     tran: std.ArrayList([2]f64) = .empty,
+    /// One per behavioural source whose value is an expression or a
+    /// `table` form (`tapes.compile`), in instance order.
+    behave: std.ArrayList(tapes.Behave) = .empty,
 };
-
-/// `Template.height` of a template an instance asked for that is not
-/// compiled yet, and of the ones being compiled.
-const todo: u8 = 255;
-const open: u8 = 254;
-const primitives = @typeInfo(Primitive).@"enum".field_names.len;
-
-comptime {
-    assert(@sizeOf(NetRef) == 4);
-    assert(@sizeOf(Master) == 4);
-    assert(depth_max < open);
-}
-
-/// One own parameter of the template being compiled, as written: row k
-/// is slot k.
-const Own = struct { name: u32, bits: u32, stmt: u32, state: enum(u8) { unseen, open, placed } = .unseen };
 
 /// The compile's state: the tables `compile` returns while they grow,
 /// and what the template being compiled calls each name.
-const Compiler = struct {
+pub const Compiler = struct {
     arena: Allocator,
     deck: *const Deck,
     declared: *Declared,
@@ -344,6 +335,7 @@ const Compiler = struct {
         var sub: u32 = rows.none;
         var master: Master = undefined;
         var n_pins = inst.n_nodes;
+        var behave: u32 = rows.none;
         if (inst.prim != .modelled) {
             dev = c.prim[@backingInt(inst.prim)];
             // A filter form's control pair is two more pins of its device.
@@ -373,7 +365,12 @@ const Compiler = struct {
         switch (inst.prim) {
             inline else => |p| {
                 const s = deck.settings(p, i);
-                if (comptime p == .bsource) if (filters.filterOf(s)) |form| try c.filter(devices, dev, stmt, form[0]);
+                // An expression picks its device row, and adds its control pins, before its keys.
+                if (comptime p == .bsource) if (filters.filterOf(s)) |form| try c.filter(devices, dev, stmt, form[0]) else {
+                    const b = try tapes.compile(c, devices, stmt, s) orelse return;
+                    dev, n_pins = .{ c.forms[b.row], n_pins + b.n_controls };
+                    master.ix, behave = .{ @intCast(dev), @intCast(c.out.behave.items.len - 1) };
+                };
                 if (p == .modelled) try c.bind(stmt, sub, s) else if (p == .vsource or p == .isource) try c.source(devices, dev, stmt, p, s) else {
                     inline for (comptime typed(p)) |pair| {
                         if (bitsIn(@field(s, pair[0]))) |bits| try c.key(devices, dev, stmt, 0, pair[1], bits);
@@ -385,14 +382,14 @@ const Compiler = struct {
                 }
             },
         }
-        try c.out.insts.append(c.arena, .{ .stmt = stmt, .master = master, .pins = pins, .n_pins = n_pins, .keys = keys, .n_keys = @intCast(c.out.keys.len - keys) });
+        try c.out.insts.append(c.arena, .{ .stmt = stmt, .master = master, .pins = pins, .n_pins = n_pins, .keys = keys, .n_keys = @intCast(c.out.keys.len - keys), .behave = behave });
         c.seen[name] = true;
     }
 
     /// The net node name `n` is in the template being compiled: a port
     /// or a local met before, else ground, else a `.global` net, else a
     /// new local.
-    fn netOf(c: *Compiler, n: u32) Allocator.Error!NetRef {
+    pub fn netOf(c: *Compiler, n: u32) Allocator.Error!NetRef {
         assert(n < c.net.len);
         if (c.net[n] != rows.none) return @as(NetRef, @bitCast(c.net[n]));
         if (std.mem.findScalar(u32, &c.ground, n) != null) return NetRef.ground;
@@ -641,12 +638,28 @@ const Compiler = struct {
     }
 
     /// Appends one problem at statement `stmt` (`diagAt`).
-    fn report(c: *Compiler, code: core.diag.Code, stmt: u32, arg: u32) Allocator.Error!void {
+    pub fn report(c: *Compiler, code: core.diag.Code, stmt: u32, arg: u32) Allocator.Error!void {
         const before = c.out.diags.items.len;
         try c.out.diags.append(c.arena, diagAt(c.deck, code, stmt, arg));
         assert(c.out.diags.items.len == before + 1);
     }
 };
+
+/// `Template.height` of a template an instance asked for that is not
+/// compiled yet, and of the ones being compiled.
+const todo: u8 = 255;
+const open: u8 = 254;
+const primitives = @typeInfo(Primitive).@"enum".field_names.len;
+
+comptime {
+    assert(@sizeOf(NetRef) == 4);
+    assert(@sizeOf(Master) == 4);
+    assert(depth_max < open);
+}
+
+/// One own parameter of the template being compiled, as written: row k
+/// is slot k.
+const Own = struct { name: u32, bits: u32, stmt: u32, state: enum(u8) { unseen, open, placed } = .unseen };
 
 /// Compiles the top level of `deck` and every `.subckt` its instances
 /// reach. `devices` is the device table, a slice or an array pointer:

@@ -204,7 +204,8 @@ test "the first statement no stage reads yet is `unread`; a deck of statements t
     // reads that no stage reads yet (`xmu`), an `.op` at a time, a
     // current source's `distof1=`, a capacitor's or
     // an inductor's `ic=`, a line and `.ic` are not; a current-controlled
-    // source and a mutual inductance are read (E6b-1); the top level is
+    // source and a mutual inductance are read (E6b-1), and a behavioural
+    // expression (E6b-2b); the top level is
     // looked at before the subcircuits' bodies, so the inductor inside `s`
     // is found after X1, which is read. In the docs twins rc_lowpass and
     // opamp_subckt the sources are read now (`testing.sources` has the
@@ -221,6 +222,7 @@ test "the first statement no stage reads yet is `unread`; a deck of statements t
         .{ "T1 (a 0 b 0) tline z0=50 td=1ns\nR1 (a 0) resistor r=1\n", "T1" },
         .{ "V1 (a 0) vsource dc=1V\nR1 (a 0) resistor r=1\nF1 (b 0) cccs gain=1 probe=V1\nH1 (b 0) ccvs r=1 probe=V1\nL1 (a c) inductor l=1\nL2 (c 0) inductor l=1\nK1 () mutual k=0.5 inductors=[L1, L2]\n", "" },
         .{ "R1 (a 0) resistor r=1\n.ic v(a)=1V\n", ".ic" },
+        .{ "R1 (a 0) resistor r=1\nB1 (o 0) bsource v=v(a)*2\n", "" },
     };
     for (cases) |case| {
         var g = try read(case[0]);
