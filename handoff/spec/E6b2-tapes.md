@@ -462,7 +462,7 @@ Commit: `elab: the controlled twin end to end; late i() cards after every batch 
 | File | Lines | Part |
 |---|---|---|
 | `src/device/bsource_tape.zig` (new; one forward pass, the pow guard, a split work list) | ≈ 290 | 2a |
-| `src/device/build.zig` (301 → ≈ 388) | +87 | 2a |
+| `src/device/build.zig` (301 → ≈ 388; measured 306 → 333 → 468, lead decision, section 14) | +87, measured +162 | 2a |
 | `select.zig`, `device/root.zig`, `design.zig`, `Jobs.zig` (the buffer) | +4 | 2a |
 | **E6b-2a** | **≈ 381** | |
 | `elab/tapes.zig` (new) | ≈ 165 | 2b |
@@ -591,6 +591,21 @@ write, four `Card.lists`), its own nodes (out rows, probes, collapse) and the pi
 skeleton but its sensor, port and coupling branches. Options for the author: raise the projection (the code is what
 2.3 describes, no speculative part), or factor the bind/collapse/proto_add tail of `stage` and `bindTape` into one
 helper (estimated −25, still ≈ +130).
+
+**Lead decision after the STOP (2026-12-03): factor first, then raise the projection to the measured size.** The
+helper is the factored second instance (AGENTS.md: "factor at the second real instance"): `Slot` (one instance's
+scratch: Model, Instance, rows, aliases) and `add` (bind, refusal, collapse, internal rows, card count, proto_add)
+landed alone as a behaviour-preserving commit, 5a9ff14: build.zig 306 → 333; its oracle the unchanged runs, device 59,
+frontend-Jobs 145, tests-espice 286 pass 6 skip, light 681 (cached: no light root reads build.zig). Step 2 re-staged on
+it: build.zig 333 → 468 (+135; from the E6c base 306, +162 for both). The helper did not shrink the total: it moved
+`stage`'s tail into `add` (+27 for `Slot` and `add`'s contracts), and `bindTape` lost its own copy (−15). The residual
+excess over +87 is `bindTape`'s own Card (the `n_ops` number write, the three `u8` arrays widened to f64 for four
+`Card.lists`) and nodes (out rows, probes), with `stageTape`'s keying of `v` and `i` rows: what 2.3 describes, no
+speculative part. **New projection, the measured size: refactor +27, step 2 +135 in build.zig, +2 elsewhere.**
+Re-staged step 2, measured again: `zigq build check` 0 (149 steps); utest device 61; frontend-Jobs 148; tests-espice
+286 pass, 6 skip; light 681; fmt and style clean. Probes rerun, each RED: pieces after the main (60/61, places `[0, 2]`),
+lowering error swallowed (ABRT, `places` assert), `op_b` unwritten (146/148, A and B), no late pass (147/148, C
+refused), `Links.inner` = E6c's line (147/148, C).
 
 Step 0 (gates):
 - Section 12 rechecked on the landed tree; moved lines fixed in place: build.zig `inner` :325, `bucket()` :447-457
