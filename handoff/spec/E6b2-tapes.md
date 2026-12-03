@@ -708,6 +708,80 @@ Corrections to the spec, each derived:
     `comptime` block that built the 16-pair table as an anonymous struct of arrays, and again on a probe that left a
     local unused (instead of reporting the error). The staged test builds the table at run time.
 
+### Measured (E6b-2b phase 2, 2026-12-03, on 6f64f5b = E6b-2a landed)
+
+Same toolchain, flags and log directory as E6b-2a. Staged files: `handoff/spec/E6b2/step3` (`elab/tapes.zig`,
+`tapes_test.zig`, `globals`, `filters`, `template`, `expand`, `refs`, `root`, `testing`, `root_test`, `refs_test`,
+`elab_tests.zig`) and `handoff/spec/E6b2/step4` (`elab/publish.zig`, `publish_test.zig`, `Jobs.zig`,
+`tests/elab_agree.zig`, `tests/lang_deck.zig`, `docs/using/language.md`, `docs/using/diagnostics.md`,
+`CHANGELOGS.md`). **Verdict: no STOP.** Every probe RED, every gate green, each step within its projection.
+
+Step 0 (gates): the E6b-2a commits are the base; the light base 681 and the heavy bases (frontend-Jobs 148,
+tests-espice 286 pass, 6 skip) are E6b-2a's last measured runs. `template.zig` 491, `expand` 393, `refs` 122,
+`filters` 75, `root` 111, `globals` 191, `numbers` 190, `publish` 220, `Jobs` 361 at the base, as section 7 says.
+
+Step 3 (`q test file src/frontend/elab_tests.zig`, `-Dtest-roots=elab`):
+- GREEN: elab 95/95 (89 + E1-E7 in six tests + the root_test case; refs_test's case changed, not added).
+- `zigq build check` 0 (149/149); light 687 (lang 263, esp 99, elab 95, core 162, catalog 68); frontend-Jobs 148;
+  tests-espice 286 pass, 6 skip; `zig fmt --check` and `check_style.py` 0 on every touched file.
+- Probes, each run once, RED (logs `probes/S3-*.log`):
+  | Probe | Result |
+  |---|---|
+  | E1 hole consts not filled (NaN) | 93/95: E1, E6 |
+  | E2 table b = 2n | ABRT in refs_test (`argsOk` refuses, the refs test's `unreachable`) |
+  | E3 one-point rule dropped | 94/95: E2, E3 |
+  | E4 ddt and current swapped | 94/95: E4 |
+  | E4 keys resolved before the row | 94/95: E4 |
+  | E5 `i()` of a resistor accepted | 94/95: E5 |
+  | E5 no dotted check | 94/95: E5 |
+  | E6 `temper` pure | 94/95: E6 |
+  | E7 `i()` resolved in the top scope | 94/95: E7 |
+  | root `.bsource => false` | 89/95: root_test's case, the four refs_test filter tests (their bsource decks go unread), E1 |
+- Lines (`handoff/bin/loc`): tapes.zig 196 (≈ 165, +19%), globals +15 (+14), filters +3 (+4), template +8 (+8: 499),
+  expand +11 (+12), numbers 0 (+5), refs +21 (+22), root −1 (+1). Step 3: +253 against +231 (+9.5%).
+
+Step 4:
+- `zigq build check` 0 (149/149); light 688 (elab 96: + publish_test); frontend-Jobs 152 (148 + the four pairs,
+  each equal to legacy over every bound field and deck field); tests-espice 287 pass, 6 skip (+ lang_deck
+  `controlled`: v(in) 2, v(e) 6, v(g) 2, v(sense) 2, i(vsense) 1 mA, v(f) 2, v(h) 0.5, v(b) 1 at 1e-9 relative).
+- Probes, RED (logs `probes/S4-*.log`):
+  | Probe | Run | Result |
+  |---|---|---|
+  | publish: no second pass | elab | 95/96: publish_test's late card order |
+  | `div` lowered as `mul` | tests-espice | 286/287: lang_deck `controlled`, v(b) = 16 against 1 |
+  | `probed` without `bsource`, `bsource_d` | frontend-Jobs | 148/152: all four pairs |
+  | `ids` ignore `places` (pieces not skipped) | frontend-Jobs | 151/152, ABRT: the pieces pair, index out of bounds |
+- Lines: publish.zig 220 → 231 (+11; projected +25), Jobs.zig 361 → 381 (+20; projected +12). Step 4: +31 against
+  +37. E6b-2b: +284 against ≈ 268 (+6%). Tests: tapes_test 153, elab_agree 376 → 544, publish_test 282 → 312,
+  lang_deck 203 → 239, testing.zig 73 → 83, root_test 178 → 179, refs_test 196 → 195.
+
+Corrections to the spec, each derived:
+1. Staged path `handoff/spec/E6b2/step3..4` (as E6b-2a), not `$SPEC/E6b2b/`.
+2. Section 4's `emit` and `fill` signatures: `emit(x: *expand.Expander, m: u32, k: u32, b: Behave, controls: []const
+   NodeId)` (batch and instance are the walk's, the controls the instance's ports after its shown pins) and `fill(x:
+   *expand.Expander, batches: []const Batch) void` (the aux values and the batch remap live on the Expander; the design
+   is built after it).
+3. The behave link is a `TInst.behave` column (`rows.none` for a non-behavioural instance) into `Templates.behave`, not
+   a lookup by statement: the walk reads it per instance with no search.
+4. `refs_test.zig` edited, outside step 3's list: its "a table or an expression is not read yet" case now expects
+   them read (`unread == none`); `elab_tests.zig` imports `tapes_test.zig`. Without both the gate cannot pass.
+5. `testing.zig` row 15 `bsource` carries its `name`, rows 16-18 a `name` with primitive "": `kindOf` reads the name
+   when there is one, so the fakes resolve the rows by name as the catalog does.
+6. `template.zig` lands at 499 with destructuring assignments (`dev, n_pins = …`); the fallback of section 7 (one call
+   into tapes.zig) was not needed.
+7. The dot in names: the word characters are at lexer.zig:351 (section 14's E6b-2a record says :198).
+8. `numbers.zig` needed no change: the hole keys use `sources.aux_base + h`, which `numbers.eval` already evaluates
+   per instance.
+9. A bug E6 caught on the first green attempt: `Behave.skeleton.len` was the whole value's length, not the skeleton's
+   (ABRT on the temper deck). Fixed before GREEN.
+10. diagnostics.md: the E5003 and E5016 rows of 2.5 cannot land. The page's language section must list exactly
+    lang/diag.zig's catalogue (src/frontend/tests/lang.zig:203, an oracle), which has no 5xxx codes, and the page has
+    no elaboration section. language.md cites both codes; E4003's row gains the behavioural refusals.
+11. `Jobs.zig` +20 against +12: `idsOf` (inverting `places` through `original_ids`, the pieces as `rows.none`) is a
+    function of its own with its contracts; within step 4's total.
+12. A test-time fact: `pgrep -f 'bin/zig'` matches the waiting shell's own command line; the wait scripts use
+    `pgrep -x zig|maker|configurer`.
+
 ## 15. Review findings applied (E6b2-review.md, 24f52eb)
 
 | # | Change |
