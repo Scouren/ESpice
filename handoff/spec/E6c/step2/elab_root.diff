@@ -1,0 +1,14 @@
+--- a/src/frontend/elab/root.zig
++++ b/src/frontend/elab/root.zig
+@@ -55,8 +55,9 @@
+     /// a `tline`, or of a `bsource` whose value is no `laplace`, `pole` or
+     /// `delay` form (`filters.filterOf`); an instance that
+     /// gives an optional setting other than a source's `dc wave ac
+-    /// acphase` and a voltage source's `distof1 distof2`
+-    /// (`sources.reads`). `rows.none` when every statement is read.
++    /// acphase` and a voltage source's `distof1 distof2 port z0 hblin_h
++    /// hblin_s` (`sources.reads`). `rows.none` when every statement is
++    /// read.
+     /// Publishing a deck with one would drop what that statement says.
+     unread: u32 = rows.none,
+ };

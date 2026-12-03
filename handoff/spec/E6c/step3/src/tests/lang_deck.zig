@@ -245,15 +245,16 @@ test "a cccs, a ccvs, a laplace, a pole and a delay filter at the operating poin
 
 test "a port source into a matched load at the operating point: its z0 in series, the node behind it at the source's value" {
     // Oracle: by hand, from language.md "Sources" (`z0` in series with the
-    // source in every analysis; the node `<source>#res` behind it) and
-    // ngspice 44.2's run of the same circuit,
-    // tests/conformance/tests/netlist/op/source_portnum_z0.sp (provenance
-    // in its expected.json): V1, 1 V behind 50 Ohm into R1 = 50 Ohm, is a
-    // divider, v(a) = 0.5 V and i(v1) = -10 mA (ngspice's sign: the
-    // current into p through the source); v(v1#res) is the source's 1 V.
-    // VP, 1 V behind 1 kOhm into R2 = 3 kOhm: v(b) = 0.75 V, i(vp) =
-    // -0.25 mA, v(vp#res) = 1 V. A linear circuit: the tolerance is
-    // the solve's rounding.
+    // source in every analysis; the node `<source>#res` behind it). V1,
+    // 1 V behind 50 Ohm into R1 = 50 Ohm, is a divider: v(a) = 0.5 V and
+    // i(v1) = -10 mA (ngspice's sign: the current into p through the
+    // source); v(v1#res) is the source's 1 V. V1 and R1 alone are also
+    // in tests/conformance/tests/netlist/op/source_portnum_z0.sp, whose
+    // ngspice 44.2 run gives the same v(a) and i(v1) (provenance in its
+    // expected.json). VP has no reference run; by hand only: 1 V behind
+    // 1 kOhm into R2 = 3 kOhm, v(b) = 3k/(1k + 3k) = 0.75 V, i(vp) =
+    // -1 V/4 kOhm = -0.25 mA, v(vp#res) = 1 V. A linear circuit: the
+    // tolerance is the solve's rounding.
     const deck =
         \\V1 (a 0) vsource dc=1V port=1 z0=50Ohm
         \\R1 (a 0) resistor r=50Ohm

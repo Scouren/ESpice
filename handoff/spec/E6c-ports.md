@@ -43,8 +43,9 @@ section 14.
      (net_card.zig:103-159, net_cards.zig `sourcePort`, net_publish.zig `portList`): ports_test, publish_test.
    - The legacy path, every bound field and every deck field (elab_agree): a plain source first, and a port first
      with a capacitor (the cards in staging order, decision 3).
-   - An operating point by hand and by ngspice 44.2's run of the same circuit
-     (tests/conformance/tests/netlist/op/source_portnum_z0.sp, provenance in its expected.json): lang_deck.
+   - An operating point by hand: lang_deck. Its V1 and R1 alone are also in
+     tests/conformance/tests/netlist/op/source_portnum_z0.sp, whose ngspice 44.2 run gives the same v(a) and i(v1)
+     (provenance in its expected.json); its VP and R2 have no reference run and are derived by hand only.
 4. **SIMD.** No new lane axis (section 5).
 5. **Twins.** `two_port.esp`'s sources now elaborate; its `.sp` stays unread.
 
@@ -157,7 +158,9 @@ section 14.
    | with none of the above: a number missing below the highest, reported at the source of the highest | `port` |
 
    These are the old pass's rules (net_cards.zig `sourcePort`, net_publish.zig `portList`: "a card error wins over a
-   gap").
+   gap"), with one new rule: the number must be a whole number. The old pass accepted any number from 1 to 1024 and
+   truncated it (net_cards.zig:152-156, `@intFromFloat`), so `port=1.5` ran as port 1; here it is refused
+   (translator note 24).
 
 ### 2.3 Binding (build.zig `stage`)
 
@@ -287,7 +290,8 @@ were made".
 
 "a port source into a matched load at the operating point: its z0 in series, the node behind it at the source's
 value".
-- Oracle: by hand, and ngspice 44.2's `.op` of op/source_portnum_z0.sp: v(a) 0.5 V, i(v1) −10 mA.
+- Oracle: by hand. V1 and R1 also by ngspice 44.2's `.op` of op/source_portnum_z0.sp, which shares only those two
+  cards: v(a) 0.5 V, i(v1) −10 mA. VP and R2 by hand only: v(b) = 3k/(1k + 3k) = 0.75, i(vp) = −1/4k = −0.00025.
 - Expected values: v(a) 0.5, v(v1#res) 1, i(v1) −0.01, v(b) 0.75, v(vp#res) 1, i(vp) −0.00025. Relative tolerance
   1e-9, the solve's rounding of a linear circuit.
 - Combined probe (one run): numbers.zig `writeOf` reads `z0` one slot early (`- sources.port_width + 0`, the
@@ -432,8 +436,10 @@ band and a balanced port, and a deck whose first source is a port beside
 a capacitor, prepare as their legacy twins, every bound field and deck
 field: rows, batch and instance order, the cards in order, the port list.
 lang_deck: a port into a matched load and one into 3k at the operating
-point equal the guide's divider and ngspice 44.2's run of the same
-circuit (op/source_portnum_z0.sp): v(a) 0.5 V, i(v1) -10 mA, v(b) 0.75 V.
+point equal the guide's divider by hand: v(a) 0.5 V, i(v1) -10 mA,
+v(b) 0.75 V, i(vp) -0.25 mA. V1 and R1 alone are also in
+op/source_portnum_z0.sp, whose ngspice 44.2 run gives the same v(a) and
+i(v1); VP has no reference run.
 ```
 
 ### Totals
@@ -471,7 +477,8 @@ circuit (op/source_portnum_z0.sp): v(a) 0.5 V, i(v1) -10 mA, v(b) 0.75 V.
    - Why: the legacy binds it at the V card, so its instance order, its card index and its rows follow the source.
 2. **The checks live in the expansion** (`numbers.ports`), not in `publish`: they need every value, and `publish`
    reports nothing. The legacy's error names become `out_of_range` with the key as the argument (an existing code,
-   decision of no new code).
+   decision of no new code). The rules are the legacy's but one: a number that is not whole is refused, where the
+   legacy truncated it (2.2 item 5; translator note 24).
 3. **The cards follow the staging order** (lead, Q1).
    - The legacy lists cards in the order it binds them (Builder.zig `countCard`), bucket by bucket, while the
      resistors' proto, made at the first port, moves the resistor batch ahead of its bucket in the frozen circuit.
@@ -519,6 +526,10 @@ circuit (op/source_portnum_z0.sp): v(a) 0.5 V, i(v1) -10 mA, v(b) 0.75 V.
     legacy ran the deck and ignored them; so the translator drops them, with a warning that names the card (a
     refusal would reject a deck the legacy ran to the same numbers). SPRack's; recorded only.
 23. Two V cards on one `portnum` stay two sources on one `port`, the first in deck order the + leg.
+24. A non-integer `portnum` is now refused (`out_of_range`, argument `port`). The legacy truncated it
+    (net_cards.zig:152-156: `portnum 1.5` ran as port 1). The translator writes the truncated whole number, with a
+    warning that names the card. No corpus deck has one (every `portnum` there is a whole literal). SPRack's;
+    recorded only.
 
 ## 12. E6b-1 facts relied on (its staged files as committed in 8296557; recheck when E6b-1 lands)
 
@@ -615,3 +626,12 @@ Base 62b72c6 (E6b-1 landed). Phase 2 stopped once at the disk floor after step 2
     `run test 261 pass, 6 skip, 1 fail (268 total)`: lang_deck's port test, `actual 0.9803921568627451, not within
     relative tolerance 0.000000001 of expected 0.5` (50/51, the hand value of a 1 Ohm z0).
 - The worktree is restored: `git status --short` shows only this file and `handoff/spec/E6c/`.
+- Review round (2026-12-03, on the staged step 3 files; logs in /home/user/e6c-logs/), each probe one heavy
+  `utest frontend-Jobs` run. GREEN: `run test 135 pass (135 total)` (green-frontend-Jobs.log).
+  - Rank probe, Jobs.zig `.rank = @intCast(device.stageRank(t)),` → `.rank = 0,` alone: exit 1,
+    `run test 134 pass, 1 fail (135 total)`, the port-first pair at elab_agree.zig:367, `cards[0].type`
+    `expected @fromBackingInt(82), found @fromBackingInt(65)` (vsource 82, resistor 65) (probe-rank-frontend-Jobs.log).
+    This closes the gap of the combined probe above: the `.rank` line is shown RED on its own.
+  - protoOf probe, without the port block's `_ = try b.protoOf(rb.device);` in build.zig: exit 1,
+    `run test 134 pass, 1 fail (135 total)`, the port-first pair at build_agree.zig:68, `param_starts`
+    `expected 0 30 200 207, found 0 170 177 207` (probe-protoOf-frontend-Jobs.log).
