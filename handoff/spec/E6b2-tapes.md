@@ -5,7 +5,8 @@ Read `RULES.md` in this directory first, then all of this file. Zig is 0.18.0-de
 **Status: PHASE 1, design only, revision 2.** The independent review (`E6b2-review.md`, 24f52eb) and the lead's
 answers are applied (section 15 maps each finding to its change). Nothing here is compiled or run: the author ran no
 Zig. Every **[measure]** is phase 2's (section 14). No staged files: the surface is verbatim in section 4 and the
-algorithms in section 2; phase 2 writes the staged files at `$SPEC/E6b2a/step1..2` and `$SPEC/E6b2b/step3..4` once it
+algorithms in section 2; phase 2 writes the staged files at `$SPEC/E6b2a/step1..2` (E6b-2a's phase 2 put them at
+`handoff/spec/E6b2/step1..2`, the lead's path; section 14) and `$SPEC/E6b2b/step3..4` once it
 can compile them.
 
 - **Section.** E6b-2 of `E-elaborator-plan.md` part 4, as E6b-1's section 12 and TODO.md Part A item 3 hand it over.
@@ -75,8 +76,9 @@ can compile them.
 2. Costs, E6c's measured (its section 14): `check device` 43 s, `frontend-Jobs` 38-85 s, `tests-espice` 42 s;
    `utest device` 169 s, `frontend-Jobs` 68-152 s, `tests-espice` 278-289 s.
 3. One commit per step: the subject and body given here, then the attribution lines your session ends commits with.
-4. Base counts, E6c's finals: elab_tests 89, core 162, esp 99, `utest device` 45, `utest frontend-Jobs` 135,
-   `utest tests-espice` 262 pass, 6 skip (268). **[measure]** on the landed E6c.
+4. Base counts, E6c's finals: elab_tests 89, core 162, esp 99, `utest device` 45, `utest frontend-Jobs` 145,
+   `utest tests-espice` 286 pass, 6 skip (292) (measured on the landed E6c; the 135 and 262 written here first were
+   counts before E6c merged with main; section 14). **[measure]** on the landed E6c.
 5. `bsource_tape_test.zig` imports `bsource_tape.zig` beside it, `std` and `core`, so `$Q test file` runs it
    (SPEC-FORMAT.md: the file's directory is the module root, no `../`). `bsource_tape.zig` imports std and core only.
    **[measure]** step 0, with a trial file.
@@ -538,13 +540,13 @@ open questions remain.
 - `models/bsource.va`: lines 16-25 the opcodes; 69-79 the modules and ports p, n, c0..c7; 82-83 d0..d3; 91-96
   `n_ops from [0:64]` and the arrays; 117-262 the interpreter (`sel` 129-132, `pow` 146, `pwr` 157, `powi` 169-175,
   `powc` 176, `log10` 183, `tan` 205).
-- `src/device/build.zig` (E6c staged): :86 `filter_letters`; :135 the `tapes.len == 0` assert; :222 `hidden`; :224 the
-  pins assert; :317 `inner`; :439-449 `bucket()`.
+- `src/device/build.zig` (E6c landed, 777f205): :86 `filter_letters`; :135 the `tapes.len == 0` assert; :222 `hidden`;
+  :224 the pins assert; :325 `inner` (staged :317); :447-457 `bucket()` (staged :439-449; `bucketFirst` :439-443).
 - `src/device/select.zig` :52-55 the four bsource rows, only `bsource` with a letter; descriptor.zig:303 refuses two
   rows with one letter. `binder.Card.lists` (binder.zig:98).
 - `template.zig` (E6c staged): :113 `n_pins: u16`; :346-355 the pin count and its `port_count` check; :395-406
   `netOf`; :413-421 `c.key`.
-- Legacy: `bsrc_tape.zig` (390 lines) :51 `store`'s asserts, :106-157 `Code`, :348 `op_b`, :410-462 `table`;
+- Legacy: `bsrc_tape.zig` (520 lines; the cited lines hold) :51 `store`'s asserts, :106-157 `Code`, :348 `op_b`, :410-462 `table`;
   `net_tape.zig` :65-72 the cut loop; `net_card.zig` :187; `net_branches.zig` :110-131; `reader_behavioural.zig`
   :107-122, :166.
 - `globals.Scope.value` refuses circuit reads; `numbers.eval` asserts `!live`; keys ≥ `sources.aux_base` go to `aux`.
@@ -552,7 +554,7 @@ open questions remain.
 - `publish` asserts `b.rows.len == db.count() * n_u`.
 - `device.build` callers: Jobs.zig:249, build_agree.zig:206, device/tests/build.zig (87, 137, 169, 192, 222, OOM).
 - Lines (E6c staged): template 491, expand 393, numbers 189, publish 220, refs 122, filters 75, root 111,
-  sources 164, globals 191, build.zig 301.
+  sources 164, globals 191, build.zig 301 (landed: numbers 190, build.zig 306; the rest as staged).
 
 ## 13. Stop rules
 
@@ -573,6 +575,123 @@ Phase 2 must measure, and record here:
 - The Model bytes of every tape instance equal legacy's in build_agree pairs A-C.
 - `flowZ28pZ2cnZ29` on every `i()` target kind.
 - The hashes of E6c's landed files that this spec builds on.
+
+### Measured (E6b-2a phase 2, 2026-12-03, on 724f9ca = 777f205 + this spec)
+
+Toolchain `zigq` (0.18.0-dev.349), `-Doptimize=Debug -Dgpu=false -Dcuda-arch=none -Dhip-arch=none`, through
+`handoff/bin/q`. Full logs: `/home/user/e6b2a-logs/` (outside the tree). Staged files: `handoff/spec/E6b2/step1`
+(`bsource_tape.zig`, `bsource_tape_test.zig`, `device/root.zig`) and `handoff/spec/E6b2/step2` (`build.zig`,
+`select.zig`, `core/design.zig`, `Jobs.zig`, `device/tests/build.zig`, `frontend/tests/build_agree.zig`).
+
+**Verdict: STOP before step 2** (section 13, "a step's projection is exceeded by more than 20%"): `build.zig` measures
+306 → 462 production lines, +156 against the projected +87 (+79%); step 2 as a whole +158 against +91. Step 1 is within
+its projection (336 against ≈ 290, +16%) and every other rule holds. The excess is `bindTape` (≈ 50 lines): a
+behavioural instance binds through the binder like `stage`'s instances but with its own Card (n_ops as a number
+write, four `Card.lists`), its own nodes (out rows, probes, collapse) and the piece/main split; `stage` has the same
+skeleton but its sensor, port and coupling branches. Options for the author: raise the projection (the code is what
+2.3 describes, no speculative part), or factor the bind/collapse/proto_add tail of `stage` and `bindTape` into one
+helper (estimated −25, still ≈ +130).
+
+Step 0 (gates):
+- Section 12 rechecked on the landed tree; moved lines fixed in place: build.zig `inner` :325, `bucket()` :447-457
+  (`bucketFirst` :439-443); the other cited lines hold (expr.zig :139-140, :305, :386, :430-431, :561, :578, :593,
+  :599; select.zig :52-55; descriptor.zig :303; binder.zig :98; template :113, :346-355, :395-406, :413-421; net_tape
+  :65-72; net_card :187; net_branches :110-131; bsrc_tape :51, :106-157, :348, :410-462, though the file is 520
+  lines, not 390). Callers of `device.build`: Jobs.zig:249, build_agree.zig:206, device/tests/build.zig 87, 137,
+  169, 192, 222, OOM: as written.
+- Lines of the landed files: build.zig 306, numbers 190; template 491, expand 393, publish 220, refs 122, filters 75,
+  root 111, sources 164, globals 191 as staged.
+- Landed E6c files byte-identical to E6c's staged step2/step3 except `Jobs.zig` (the merge's lines). Blobs at
+  777f205: build.zig 52f9a9131790, select.zig db0ddc8ff76e, Jobs.zig 806840906e07, template.zig 6989bd99777c,
+  expand.zig 7656298bf133, publish.zig 089405a1a1a2, refs.zig 5faa6e95bef6.
+- `q test file` on a trial file in `src/device` importing core: exit 0, 1 test.
+- Light base (`-Dtest-roots=core,elab,esp,lang,catalog`): exit 0; lang 263, esp 99, elab 89, core 162, catalog 68
+  (681). Heavy bases (E6c record, c653dea): device 45, frontend-Jobs 145, tests-espice 286 pass, 6 skip (292); hard
+  fact 4's 135 and 262 were pre-merge counts (corrected there).
+
+Step 1 (`q test file src/device/bsource_tape_test.zig`, 14 tests: T1-T11, D1, M1, O1):
+- RED (`lower` refuses everything): exit 1, 2 passed, 12 failed (T9, T11 pass: they expect the refusal).
+- GREEN: exit 0, all 14 passed. `zig fmt --check` 0, `check_style.py` 0.
+- Probes, each run once on the final file, every one RED (failed tests; logs `probes/*-final.log`):
+  | Probe | Red |
+  |---|---|
+  | `tan` and `atan` swapped (T1) | T1, D1 (12/2) |
+  | `abs` before `powi` (T2) | T2, D1 |
+  | −3 to `powc` (T2, D1) | T2, D1 (D1 at x = −2, e = −3: 0.125 vs −0.125) |
+  | no guard (T2) | T2, D1 |
+  | `num 1` as `num 0` in `u` (T3) | T3, D1 |
+  | width written 0 (T4) | T4, T7 |
+  | ascending check dropped (T5) | T5 |
+  | a non-constant point as `NotAscending` (T5) | T5 |
+  | `fits` ignores probes (T6) | T6, ABRT (`cut` finds no candidate: its `best` assert) |
+  | split at k = m/2 (T7) | T7 |
+  | tie to the latest (T7) | T7 |
+  | every slot 0 (T8) | T8 |
+  | `int` to `floor` (T9) | T9 |
+  | `vd`'s `b` dropped (T10) | first run D1 only: T10 stayed green (the dropped b reads key 0, a second distinct key, so c1 again). T10 now also checks the probe keys `[10, 11]`; rerun: T10, D1 (12/2) |
+  | assert for the program cap (T11) | T11, ABRT |
+  | `limit` lowered as `max` (finding 1) | T9, D1 |
+  | `replace` keeps the subtree's first row (M1) | T6, ABRT (`measure`'s stack assert) before M1 runs |
+  | no `errdefer` in `lower` (O1) | O1, and the refusal tests leak (T2, T5, T9, T11, D1) |
+- Lines (`handoff/bin/loc`): bsource_tape.zig 336 production (projected ≈ 290, +16%), bsource_tape_test.zig 532 test.
+
+Step 2:
+- `q check device` 0, `q check frontend-Jobs` 0, `zigq build check` (every root, 149 steps) 0.
+- `utest device`: exit 0, 61 passed (45 + 14 of bsource_tape_test + 2 new).
+- `utest frontend-Jobs`: exit 0, 148 passed (145 + pairs A, B, C).
+- `utest tests-espice`: exit 0, 286 pass, 6 skip (292): unchanged.
+- Light roots: exit 0, 681 (unchanged; catalog sees `pins_hidden = 8` and stays green).
+- The Model bytes of every tape instance equal legacy's in pairs A-C (`expectSameRows` over every scalar field of
+  the catalog table, the given bits and every parameter's bits, pieces included): green; PJ1 shows the check reaches
+  the tape arrays (`bsource_i[0].op_b[0]: legacy and build differ`).
+- Probes, each run once, RED:
+  | Probe | Run | Result |
+  |---|---|---|
+  | PD1 pieces bound after the main | utest device | 60/61: places `[0, 2]` against `[1, 2]` |
+  | PD2 lowering error swallowed | utest device | 60/61, ABRT: `build`'s `places` assert (B2 never placed) before the test's refusal check |
+  | PJ1 `op_b` not written | utest frontend-Jobs | 146/148: A (`bsource_i[0].op_b[0]`) and B (`bsource[2].op_b[1]`) |
+  | PJ2 no second pass (late tapes staged early) | utest frontend-Jobs | 147/148: C `error.Refused` |
+  | PJ3 `Links.inner` = E6c's `nodes[d.num_ports]` | utest frontend-Jobs | 147/148: C's rows differ at index 9 |
+  Run as three probes, not one combined run: with PJ2 applied C is refused and PJ3 cannot show. PJ3 written without
+  E6c's `n_u > num_ports` guard crashes 17 tests (index out of bounds on a resistor), so the probe is E6c's line.
+- Lines: build.zig 306 → 462 (+156; projected +87), root.zig 19 → 20, Jobs.zig 360 → 361, select.zig and design.zig
+  0 (a field value, a doc line); device/tests/build.zig test 130 → 249, build_agree.zig 217 → 344.
+- `pins_shown` / `pins_per` readers, re-grepped: binder.zig:201, :404 (the Card's pin count, via `build`);
+  template.zig:355 and expand.zig:485 (the elaborator, no bsource statement until E6b-2b, then 2 shown is what 2.4
+  wants); `Descriptor.pins` (tests only); build.zig. None assumes 0 hidden for `b`.
+- The dot in net names (section 9): the lexer's word characters include `.` (lexer.zig:198), so `v(x1.out)` reads
+  one name; 2.4's dotted check is "a name with a dot".
+- `flowZ28pZ2cnZ29` per `i()` target kind, from the generated models in `.zig-cache/o/*/<model>.zig`: vsource
+  unknown 2, inductor 2, vcvs 4, ccvs 5 (its sense `flowZ28cpZ2ccnZ29` is 4, the first internal, which is why E6c's
+  `nodes[num_ports]` reads the wrong row), vcvs_laplace 4, vcvs_delay 4, bsource 10, bsource_d 14 (after d0..d3);
+  bsource_i and bsource_di have none (current outputs; `i()` of them is refused by 2.4).
+
+Corrections to the spec, each derived:
+1. Staged path `handoff/spec/E6b2/step1..2` (lead), not `$SPEC/E6b2a/`.
+2. Section 12 line moves (above) and hard fact 4's heavy counts.
+3. `Range.ddt` dropped: a piece's device follows from `tapeOf`'s `n_ddt`, so the range need not carry it; `ddt` slots
+   are numbered in `tapeOf` (written order within the range), the program's `ddt` rows carry no slot. Legacy numbers
+   per tape as well (bsrc_tape.zig `tapeOf`), so the bytes agree.
+4. The cap check in `lower` runs after each non-`num` row and at the end: a table's points arrive as a run of `num`
+   rows that `points` then folds, so checking on a `num` would refuse tables the fold makes small.
+5. No `n_ops` range assertion against the descriptor: the parameter table carries no range for `n_ops`; `tapeOf`
+   asserts `n_ops ≤ cap.ops` and the comptime block asserts the array spans (64, 64, 64, 32) and `num_ports == 10`,
+   `pins_shown == 2` for the four variants.
+6. D1 excludes `pow_abs`/`pow_real` at x = −0 with a negative odd integer exponent: bsource.va's `|x|` keeps the sign of
+   −0 (`abs` at :146 and :178 is `x < 0 ? −x : x`, so −0 stays −0), and (−0)^−1 = −inf, where `std.math.pow(|−0|, −1)`
+   = +inf. A deliberate bsource behaviour, as the other exclusions; recorded in the test's comment. No other D1 case
+   failed; the subnormal underflow concern for `powi` did not occur with seed 0x6b2.
+7. `bsource_tape_test.zig` is imported in `device/root.zig`'s test block: without it no gate runs the light file but
+   `q test file`; `utest device` then counts 45 + 14 + 2 = 61. Staged in step 1 with the export.
+8. `powerKind`: ±inf lowers to `powc`. `@mod(inf, 2)` is NaN, so the parity rule cannot class it; and |x|^e =
+   `std.math.pow(x, e)` for e = ±inf at every x (IEEE pow: |x| > 1 gives inf/0, |x| < 1 gives 0/inf, |x| = 1 gives 1,
+   whatever the sign of x), so `powc` is exact.
+9. build_agree's decks: the spec's nodes `[0 a b c d e]` hold for A; B needs `0 n1..n9 o t`, C `0 a o2 o p` (bucket
+   order v, h, b). B's E card is `E1 t 0 TABLE {v(n1)} = (0,0) … (15,15)`, written into the Design as `table` with
+   width 0.1 on a `bsource` row.
+10. A test-only finding: the self-hosted backend (`-fno-llvm`) of 0.18.0-dev.349 crashed (SEGV) compiling a
+    `comptime` block that built the 16-pair table as an anonymous struct of arrays, and again on a probe that left a
+    local unused (instead of reporting the error). The staged test builds the table at run time.
 
 ## 15. Review findings applied (E6b2-review.md, 24f52eb)
 
