@@ -26,21 +26,21 @@
 //! - `pub const NetRef = packed struct(u32)`, `pub const Master = packed struct(u32)`
 //! - `pub const Template = struct`, `pub const TInst = struct`, `pub const Key = struct`
 //! - `pub const Templates = struct`
-//! - `pub const Compiler = struct`: `netOf`, `report` (for `tapes.zig`)
+//! - `pub const Compiler = struct`: `netOf`, `key`, `value`, `report` (for `tapes.zig`, `settings.zig`)
 //! - `pub fn compile(arena: Allocator, deck: *const Deck, declared: *Declared, devices: anytype) Allocator.Error!Templates`
 //! - `pub fn diagAt(deck: *const Deck, code: core.diag.Code, stmt: u32, arg: u32) core.Diag`
+//! - `pub fn bitsIn(slot: anytype) ?u32`
 
 const std = @import("std");
 const core = @import("core");
 const rows = @import("../esp/rows.zig");
 const expr = @import("../esp/expr.zig");
 const prims = @import("../esp/schema_devices.zig");
-const calls = @import("../esp/schema_calls.zig");
 const globals = @import("globals.zig");
 const declare = @import("declare.zig");
-const sources = @import("sources.zig");
 const filters = @import("filters.zig");
 const tapes = @import("tapes.zig");
+const settings = @import("settings.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const Op = core.expr.Op;
@@ -366,12 +366,12 @@ pub const Compiler = struct {
             inline else => |p| {
                 const s = deck.settings(p, i);
                 // An expression picks its device row, and adds its control pins, before its keys.
-                if (comptime p == .bsource) if (filters.filterOf(s)) |form| try c.filter(devices, dev, stmt, form[0]) else {
+                if (comptime p == .bsource) if (filters.filterOf(s)) |form| try settings.filter(c, devices, dev, stmt, form[0]) else {
                     const b = try tapes.compile(c, devices, stmt, s) orelse return;
                     dev, n_pins = .{ c.forms[b.row], n_pins + b.n_controls };
                     master.ix, behave = .{ @intCast(dev), @intCast(c.out.behave.items.len - 1) };
                 };
-                if (p == .modelled) try c.bind(stmt, sub, s) else if (p == .vsource or p == .isource) try c.source(devices, dev, stmt, p, s) else {
+                if (p == .modelled) try c.bind(stmt, sub, s) else if (p == .vsource or p == .isource) try settings.source(c, devices, dev, stmt, p, s) else {
                     inline for (comptime typed(p)) |pair| {
                         if (bitsIn(@field(s, pair[0]))) |bits| try c.key(devices, dev, stmt, 0, pair[1], bits);
                     }
@@ -407,7 +407,7 @@ pub const Compiler = struct {
     /// bits `bits`. The language's `m` is the device's own `m`, else its
     /// `mfactor`. `name` is the key's id for the row of a key the device
     /// does not declare (`unknown_parameter`), 0 for a typed key.
-    fn key(c: *Compiler, devices: anytype, dev: u32, stmt: u32, name: u32, text: []const u8, bits: u32) Allocator.Error!void {
+    pub fn key(c: *Compiler, devices: anytype, dev: u32, stmt: u32, name: u32, text: []const u8, bits: u32) Allocator.Error!void {
         assert(dev != rows.none);
         assert(text.len > 0);
         var id = devices[dev].resolve(text);
@@ -415,175 +415,6 @@ pub const Compiler = struct {
         const ordinal = id orelse return c.report(.unknown_parameter, stmt, name);
         const v = try c.value(stmt, bits) orelse return;
         try c.out.keys.append(c.arena, .{ .key = @backingInt(ordinal), .number = v.number, .tape = v.tape });
-    }
-
-    /// Appends the settings `s` of source statement `stmt`, an instance of
-    /// device row `dev`, in the layout of `sources.zig`. With a wave: `dc`
-    /// (0 when not given), `waveform`, each field of the wave (one left out
-    /// at its `sources.Field` value; an argument the device has no field
-    /// for is `unknown_parameter` when given), then `pulse_td` parked at
-    /// 1e30 for a wave that is no pulse. With none:
-    /// `dc` when given, and the parked `pulse_td`, so the pulse a source
-    /// does not run makes no breakpoint (the old pass: Circuit/
-    /// net_publish.zig `resolvePulseDefaults`). Then a current source's
-    /// `m`, the one other key a source takes (the old pass refused the
-    /// rest: net_waves.zig `refuseUnknownKey`); any other is
-    /// `unknown_parameter`. Last, the plan values, as `sources.aux_base +
-    /// k` keys, a port's last (`sources.port_width`).
-    fn source(c: *Compiler, devices: anytype, dev: u32, stmt: u32, comptime p: Primitive, s: prims.SpecOf(p)) Allocator.Error!void {
-        const deck = c.deck;
-        assert(p == .vsource or p == .isource);
-        assert(dev != rows.none);
-        if (s.wave) |w| {
-            try c.fixed(devices, dev, stmt, "dc", bitsIn(s.dc) orelse 0, 0);
-            try c.fixed(devices, dev, stmt, "waveform", 0, @floatFromInt(@backingInt(std.meta.activeTag(w)) + 1));
-            switch (w) {
-                .pwl => |pw| {
-                    try c.fixed(devices, dev, stmt, "pwl_len", 0, @floatFromInt(@min(pw.points.len, sources.pwl_cap)));
-                    try c.fixed(devices, dev, stmt, "pwl_td", bitsIn(pw.td) orelse 0, 0);
-                    try c.fixed(devices, dev, stmt, "pwl_repeat", bitsIn(pw.r) orelse 0, -1);
-                },
-                inline else => |call, tag| inline for (@typeInfo(@TypeOf(call)).@"struct".field_names, comptime sources.fieldsOf(tag, p == .isource)) |name, f| {
-                    const bits = bitsIn(@field(call, name)) orelse 0;
-                    if (f[0].len > 0) try c.fixed(devices, dev, stmt, f[0], bits, f[1]) else if (bits != 0) try c.report(.unknown_parameter, stmt, 0);
-                },
-            }
-            if (w != .pulse) try c.fixed(devices, dev, stmt, "pulse_td", 0, 1e30);
-        } else {
-            if (bitsIn(s.dc)) |bits| try c.key(devices, dev, stmt, 0, "dc", bits);
-            if (devices[dev].resolve("pulse_td")) |id| try c.out.keys.append(c.arena, .{ .key = @backingInt(id), .number = 1e30 });
-        }
-        for (0..s.rest.len) |k| {
-            const kv = deck.item(@TypeOf(s.rest), s.rest, @intCast(k));
-            const text = deck.names.str(kv.key.n);
-            if (p == .isource and std.mem.eql(u8, text, "m")) try c.key(devices, dev, stmt, @backingInt(kv.key.n), text, kv.val.v) else try c.report(.unknown_parameter, stmt, @backingInt(kv.key.n));
-        }
-        for ([_]?u32{ bitsIn(s.ac), bitsIn(s.acphase) }, 0..) |bits, k| {
-            if (bits) |b| try c.aux(stmt, @intCast(k), b, 0);
-        }
-        if (comptime p == .vsource) for ([_]?prims.Disto{ s.distof1, s.distof2 }, 0..) |tone, k| if (tone) |d| {
-            const slot: u32 = 2 + 2 * @as(u32, @intCast(k));
-            switch (d) {
-                .a => |pair| for ([_]u32{ pair.a.v, pair.b.v }, 0..) |b, q| try c.aux(stmt, slot + @as(u32, @intCast(q)), b, 0),
-                .b => |mag| for ([_]u32{ mag.v, 0 }, 0..) |b, q| try c.aux(stmt, slot + @as(u32, @intCast(q)), b, 0),
-            }
-        };
-        if (comptime p == .vsource) if (s.port) |port| {
-            const at = sources.shapeOf(deck, stmt).?.auxWidth() - sources.port_width;
-            for ([_]?u32{ port.v, bitsIn(s.z0), bitsIn(s.hblin_h), bitsIn(s.hblin_s) }, [_]f64{ 0, 50, 0, 1 }, 0..) |bits, absent, k| try c.aux(stmt, at + @as(u32, @intCast(k)), bits orelse 0, absent);
-        };
-        const w = s.wave orelse return;
-        if (w != .pwl) return;
-        for (0..w.pwl.points.len) |k| {
-            const pt = deck.item(@TypeOf(w.pwl.points), w.pwl.points, @intCast(k));
-            const slot = sources.aux_fixed + 2 * @as(u32, @intCast(k));
-            try c.aux(stmt, slot, pt.a.v, 0);
-            try c.aux(stmt, slot + 1, pt.b.v, 0);
-        }
-    }
-
-    /// Appends the pins and the settings of a behavioural source's filter
-    /// `form`, an instance of device row `dev` at statement `stmt`: the
-    /// control pair (`v(a)` is `v(a, 0)`), then a `laplace` form's
-    /// coefficients, element k of `num` and `den` at the array's ordinal
-    /// + k; a `pole` form's, multiplied out (`pole`); or a `delay` form's
-    /// `td`. A side past `filters.laplace_cap` is `out_of_range`; whether
-    /// a transfer is proper is judged per instance (`refs.resolve`).
-    fn filter(c: *Compiler, devices: anytype, dev: u32, stmt: u32, form: calls.Form) Allocator.Error!void {
-        assert(dev != rows.none);
-        assert(c.deck.stmts.items(.kind)[stmt] == .instance);
-        const ctl = switch (form) {
-            .laplace => |l| l.ctl,
-            .pole => |l| l.ctl,
-            .delay => |d| d.ctl,
-            .table => unreachable, // `filters.filterOf` returns none
-        };
-        try c.out.pins.append(c.arena, try c.netOf(ctl.a));
-        try c.out.pins.append(c.arena, if (ctl.b == rows.none) NetRef.ground else try c.netOf(ctl.b));
-        switch (form) {
-            .laplace => |l| {
-                if (l.num.len > filters.laplace_cap or l.den.len > filters.laplace_cap) return c.report(.out_of_range, stmt, 0);
-                try c.array(devices, dev, stmt, "num", l.num);
-                try c.array(devices, dev, stmt, "den", l.den);
-            },
-            .pole => |l| try c.pole(devices, dev, stmt, l),
-            .delay => |d| try c.key(devices, dev, stmt, 0, "td", d.td.v),
-            .table => unreachable, // as above
-        }
-    }
-
-    /// Appends a `pole` form's transfer as laplace coefficients at the
-    /// arrays' ordinals (`filters.multiply`, roots in the order written).
-    /// Its gain and roots are numbers when the template is compiled: one
-    /// that reads a subcircuit's parameter is `not_expressible`. More
-    /// poles than `filters.roots_max`, more zeros than poles, or a complex
-    /// root without its conjugate is `out_of_range`.
-    fn pole(c: *Compiler, devices: anytype, dev: u32, stmt: u32, form: calls.Pole) Allocator.Error!void {
-        var roots: [2][2 * filters.roots_max]f64 = undefined;
-        const lists = [2]@TypeOf(form.zeros){ form.zeros, form.poles };
-        var n: [2]u32 = .{ 0, 0 };
-        for (lists, &n) |list, *count| count.* = if (list) |l| l.len else 0;
-        if (n[1] > filters.roots_max or n[0] > n[1]) return c.report(.out_of_range, stmt, 0);
-        const gain = try c.constant(stmt, form.gain.v) orelse return;
-        // Bound: two sides of at most `roots_max` roots, two numbers each.
-        for (lists, n, &roots) |list, count, *side| for (0..count) |k| {
-            const pair = c.deck.item(@TypeOf(list.?), list.?, @intCast(k));
-            for ([2]u32{ pair.a.v, pair.b.v }, side[2 * k ..][0..2]) |bits, *x| x.* = try c.constant(stmt, bits) orelse return;
-        };
-        var num: [filters.laplace_cap]f64 = undefined;
-        var den: [filters.laplace_cap]f64 = undefined;
-        filters.multiply(gain, roots[0][0 .. 2 * n[0]], roots[1][0 .. 2 * n[1]], num[0 .. n[0] + 1], den[0 .. n[1] + 1]) catch return c.report(.out_of_range, stmt, 0);
-        for ([2][]const u8{ "num", "den" }, [2][]const f64{ num[0 .. n[0] + 1], den[0 .. n[1] + 1] }) |text, values| {
-            const first = devices[dev].resolve(text) orelse return c.report(.unknown_parameter, stmt, 0);
-            for (values, 0..) |v, k| try c.out.keys.append(c.arena, .{ .key = @as(u32, @backingInt(first)) + @as(u32, @intCast(k)), .number = v });
-        }
-    }
-
-    /// The value bits `bits` of statement `stmt` as a number now: null,
-    /// with its row reported, for one that has none or that reads a
-    /// subcircuit's parameter, a swept name or `temper` (`not_expressible`).
-    fn constant(c: *Compiler, stmt: u32, bits: u32) Allocator.Error!?f64 {
-        const v = try c.value(stmt, bits) orelse return null;
-        assert(v.tape.len > 0 or !std.math.isNan(v.number));
-        if (v.tape.len == 0) return v.number;
-        try c.report(.not_expressible, stmt, 0);
-        return null;
-    }
-
-    /// Appends element k of `list` as element k of device row `dev`'s
-    /// array parameter `text`: its key's ordinal, which names the first
-    /// element (descriptor.zig `spanOf`), + k. An array the device lacks
-    /// is `unknown_parameter`.
-    fn array(c: *Compiler, devices: anytype, dev: u32, stmt: u32, comptime text: []const u8, list: anytype) Allocator.Error!void {
-        const first = devices[dev].resolve(text) orelse return c.report(.unknown_parameter, stmt, 0);
-        assert(list.len <= filters.laplace_cap);
-        assert(@as(u32, @backingInt(first)) + list.len < sources.aux_base);
-        // Bound: one pass per element, `filters.laplace_cap` at most.
-        for (0..list.len) |k| {
-            const v = try c.value(stmt, c.deck.item(@TypeOf(list), list, @intCast(k)).v) orelse continue;
-            try c.out.keys.append(c.arena, .{ .key = @as(u32, @backingInt(first)) + @as(u32, @intCast(k)), .number = v.number, .tape = v.tape });
-        }
-    }
-
-    /// Appends the write of device key `text` in a source's layout: the
-    /// value bits `bits`, or the number `absent` when `bits` is 0. A key
-    /// the device lacks is `unknown_parameter`.
-    fn fixed(c: *Compiler, devices: anytype, dev: u32, stmt: u32, text: []const u8, bits: u32, absent: f64) Allocator.Error!void {
-        assert(dev != rows.none);
-        assert(text.len > 0);
-        if (bits != 0) return c.key(devices, dev, stmt, 0, text, bits);
-        const id = devices[dev].resolve(text) orelse return c.report(.unknown_parameter, stmt, 0);
-        try c.out.keys.append(c.arena, .{ .key = @backingInt(id), .number = absent });
-    }
-
-    /// Appends plan value `slot` of source statement `stmt`: the value
-    /// bits `bits`, or the number `number` when `bits` is 0.
-    fn aux(c: *Compiler, stmt: u32, slot: u32, bits: u32, number: f64) Allocator.Error!void {
-        assert(c.deck.stmts.items(.kind)[stmt] == .instance);
-        assert(slot < multiplier - sources.aux_base);
-        if (bits == 0) return c.out.keys.append(c.arena, .{ .key = sources.aux_base + slot, .number = number });
-        const v = try c.value(stmt, bits) orelse return;
-        try c.out.keys.append(c.arena, .{ .key = sources.aux_base + slot, .number = v.number, .tape = v.tape });
     }
 
     /// Appends the settings `s` of an instance of the `.subckt`
@@ -622,7 +453,7 @@ pub const Compiler = struct {
     /// compiled: a number, or a tape when the value reads an own
     /// parameter, a swept name, `temper` or a distribution. Null when it
     /// has none, with its row reported.
-    fn value(c: *Compiler, stmt: u32, bits: u32) Allocator.Error!?globals.Value {
+    pub fn value(c: *Compiler, stmt: u32, bits: u32) Allocator.Error!?globals.Value {
         const scope = &c.declared.scope;
         assert(stmt < c.deck.stmts.len);
         assert(bits != 0);
@@ -727,6 +558,15 @@ pub fn diagAt(deck: *const Deck, code: core.diag.Code, stmt: u32, arg: u32) core
     return .{ .code = code, .file = @fromBackingInt(@as(u16, @intCast(file))), .at = deck.stmts.items(.at)[stmt], .arg = arg };
 }
 
+/// The value bits of a typed setting, null when the statement does not
+/// give it. A value slot holds a number, a name or an expression.
+pub fn bitsIn(slot: anytype) ?u32 {
+    const bits: u32 = if (@typeInfo(@TypeOf(slot)) == .optional) (slot orelse return null).v else slot.v;
+    assert(@as(expr.Val, @bitCast(bits)).tag != .none);
+    assert(@as(expr.Val, @bitCast(bits)).tag != .call);
+    return bits;
+}
+
 // ---- private ----
 
 /// The typed settings of primitive `p` this file compiles: the
@@ -752,13 +592,4 @@ fn typed(comptime p: Primitive) []const [2][]const u8 {
         assert(pair[1].len > 0);
     }
     return pairs;
-}
-
-/// The value bits of a typed setting, null when the statement does not
-/// give it. A value slot holds a number, a name or an expression.
-fn bitsIn(slot: anytype) ?u32 {
-    const bits: u32 = if (@typeInfo(@TypeOf(slot)) == .optional) (slot orelse return null).v else slot.v;
-    assert(@as(expr.Val, @bitCast(bits)).tag != .none);
-    assert(@as(expr.Val, @bitCast(bits)).tag != .call);
-    return bits;
 }
