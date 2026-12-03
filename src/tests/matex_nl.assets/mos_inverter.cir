@@ -1,9 +1,10 @@
 * matex-nl X3: resistor-loaded MOS inverter driven by a PULSE. VDMOS with
-* constant gate capacitances (CGDMIN = CGDMAX) keeps the charge linear; the
+* constant gate capacitances (CGDMIN = CGDMAX) and CJO = 0 (ngspice's and
+* the VDMOS model's default is 5e-10 F) keep the charge linear; the
 * model's body diode and its path-latched charge are present but idle.
 Vdd vdd 0 DC 5
 Vin in 0 PULSE(0 5 100n 20n 20n 400n 1u)
 Rd vdd out 10k
 M1 out in 0 vmod
 Cl out 0 1p
-.model vmod VDMOS(VTO=1 KP=2e-4 CGS=0.2p CGDMIN=0.05p CGDMAX=0.05p)
+.model vmod VDMOS(VTO=1 KP=2e-4 CGS=0.2p CGDMIN=0.05p CGDMAX=0.05p CJO=0)
