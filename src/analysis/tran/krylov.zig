@@ -89,6 +89,10 @@ pub const Operator = struct {
 
 /// A finite f64 is below 2^1024, so 1025 halvings bring it under 0.5.
 const halvings_max = 1025;
+/// An Arnoldi step whose new direction is below this share of ||S v_j||
+/// is near breakdown: its basis vector carries round-off amplified by more
+/// than 1e4, and `arnoldi` asks `exactPosterior` before going on.
+const near_breakdown_rel = 1e-4;
 
 const W = std.simd.suggestVectorLength(f64) orelse 8;
 const V = @Vector(W, f64);
@@ -327,8 +331,16 @@ fn arnoldi(
         H[(jj + 1) * m_max + jj] = h_next;
         num.scale(basis[(jj + 1) * nn ..][0..nn], 1.0 / h_next, tmp2[0..nn]);
         // ponytail: the full expm posterior every 5 iterations from m = 5;
-        // see posteriorOk for what it approximates.
-        if (j >= 3 and (j + 1) % 5 == 0) {
+        // see posteriorOk for what it approximates. Under per-unknown
+        // bounds (exprb) a near breakdown is checked as well: v_{j+1} is
+        // then S v_j's cancellation against the space, its round-off
+        // amplified by w_norm / h_next. Taken in, it can put a spurious
+        // near-zero on H_m's diagonal, whose inverse reaches NaN through
+        // expm's squarings, and every shorter step builds the same space.
+        // The dropped direction's whole contribution is the estimate, so
+        // the bounds decide whether it is needed.
+        const near_breakdown = exact != null and h_next <= near_breakdown_rel * w_norm;
+        if (near_breakdown or (j >= 3 and (j + 1) % 5 == 0)) {
             const ok = if (exact) |e|
                 exactPosterior(j + 1, m_max, H, h_next, h_step, beta, e, basis[(jj + 1) * nn ..][0..nn], piv)
             else
