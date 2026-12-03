@@ -7,7 +7,10 @@
 //! counts every row from the templates alone. `walk` visits every
 //! expanded instance once, depth-first in statement order, and gives
 //! each node and each device its row and its name where the walk first
-//! meets it: the old reader's order. The third, the numbers, is
+//! meets it: the old reader's order. A port source's z0 resistor and the
+//! node behind it are placed with it (net_card.zig:107-120): the resistor
+//! is one of the first rows of the resistor batch, in walk order, and the
+//! source names it in `Batch.refs`. The third pass, the numbers, is
 //! `numbers.zig`'s, over this file's `Expander`.
 //! Cites: docs/using/language.md "Names" (a name inside a subcircuit
 //! instance is the instance path joined by dots), "Subcircuits"; the old
@@ -39,6 +42,7 @@ const Templates = template.Templates;
 const Name = core.Name;
 const NodeId = core.design.NodeId;
 const ParamId = core.design.ParamId;
+const DeviceId = core.design.DeviceId;
 
 /// The most rows of one kind a design holds: expanded instances (devices
 /// and subcircuit instances together), nodes, number writes. A `u32` row
@@ -136,6 +140,8 @@ pub const Expander = struct {
     out: []f64 = &.{},
     temper: []f64 = &.{},
     columns: [][]const f64 = &.{},
+    /// The ports' z0 resistors (`port`).
+    res: Res = .{},
 
     /// Counts what the expansion holds, from the templates alone, then
     /// allocates it. False, with one `design_too_large` row at the
@@ -148,10 +154,11 @@ pub const Expander = struct {
         const insts = try filled(arena, u64, devices.len, 0);
         const writes = try filled(arena, u64, devices.len, 0);
         const auxes = try filled(arena, u64, devices.len, 0);
+        const ported = try filled(arena, bool, devices.len, false);
         // Made instances, nodes (ground and every name for a `.global`
-        // net counted up front), number writes, plan values and the
-        // sources of pwl tails.
-        var total = [4]u64{ 0, 1 + x.shared.len, 0, 0 };
+        // net counted up front), number writes, plan values, the
+        // sources of pwl tails and the ports' resistors.
+        var total = [5]u64{ 0, 1 + x.shared.len, 0, 0, 0 };
         assert(heights[0] <= template.depth_max);
         count[0] = 1;
         var h: u8 = heights[0];
@@ -187,7 +194,16 @@ pub const Expander = struct {
                         if (shape) |s| {
                             auxes[m] +|= count[t] *| s.auxWidth();
                             total[3] +|= count[t] *| (s.auxWidth() + segs);
-                            if (!s.current) total[1] +|= count[t] *| segs;
+                            if (!s.current) total[1] +|= count[t] *| (segs + @intFromBool(s.port));
+                            if (s.port) {
+                                // The device table has a resistor (`Res`).
+                                assert(x.res.row != rows.none);
+                                ported[m] = true;
+                                insts[x.res.row] +|= count[t];
+                                writes[x.res.row] +|= 2 *| count[t];
+                                total[2] +|= 2 *| count[t];
+                                total[4] +|= count[t];
+                            }
                         }
                     }
                     // A child's count is at most `total[0]`: each instance it has was counted there.
@@ -199,13 +215,23 @@ pub const Expander = struct {
             if (h == 0) break;
         }
         var first: u32 = 0;
-        for (x.cols, insts, writes, auxes, x.pins_per, x.next_write) |*c, n, w, ax, pins, *at| {
+        for (x.cols, insts, writes, auxes, x.pins_per, x.next_write, ported, 0..) |*c, n, w, ax, pins, *at, on, m| {
             at.* = first;
             first += @intCast(w);
+            if (m < x.res.row) x.res.base += @intCast(n);
             if (n == 0) continue;
-            c.* = .{ .names = try arena.alloc(Name, n), .owners = try arena.alloc(u32, n), .pins = try filled(arena, NodeId, n * pins, .none), .first = try arena.alloc(u32, n + 1), .stmts = try arena.alloc(u32, n), .aux = try filled(arena, f64, ax, std.math.nan(f64)), .aux_first = try arena.alloc(u32, n + 1) };
+            c.* = .{ .names = try arena.alloc(Name, n), .owners = try arena.alloc(u32, n), .pins = try filled(arena, NodeId, n * pins, .none), .first = try arena.alloc(u32, n + 1), .stmts = try arena.alloc(u32, n), .aux = try filled(arena, f64, ax, std.math.nan(f64)), .aux_first = try arena.alloc(u32, n + 1), .refs = if (on) try filled(arena, DeviceId, n, .none) else &.{} };
             c.first[n] = first;
             c.aux_first[n] = @intCast(ax);
+        }
+        // The ports' resistors are the first rows of their batch, and
+        // their writes its first (`device.build` numbers each with its
+        // source).
+        x.res.n = @intCast(total[4]);
+        if (x.res.n > 0) {
+            x.res.write = x.next_write[x.res.row];
+            x.next_write[x.res.row] += 2 * x.res.n;
+            x.next_row[x.res.row] = x.res.n;
         }
         for (count, x.count, tm.list.items(.n_slots), x.frame, x.multiplied, x.mult) |n, *c, slots, *f, on, *m| {
             c.* = @intCast(n);
@@ -285,6 +311,7 @@ pub const Expander = struct {
                     c.pins[(r - 1) * pins + 1] = joint;
                     c.pins[r * pins] = joint;
                 }
+                if (shape != null and shape.?.port) try x.port(c, k, pins, inst.stmt, f.owner);
                 x.ports.shrinkRetainingCapacity(at);
                 continue;
             }
@@ -336,6 +363,34 @@ pub const Expander = struct {
         return id;
     }
 
+    /// Makes source row `k` of columns `c`, `pins` pins each, at statement
+    /// `stmt` in subcircuit instance `owner`, a port: a new node named
+    /// `<its name>#res` (net_card.zig:118) becomes the source's n+, and
+    /// the next port resistor goes from the old n+ to that node, `noisy`
+    /// 0, its `r` the port's z0 (`numbers.values`). The source names the
+    /// resistor in its `refs`.
+    fn port(x: *Expander, c: Cols, k: u32, pins: u16, stmt: u32, owner: u32) Allocator.Error!void {
+        const r = x.cols[x.res.row];
+        const q = x.res.next;
+        assert(q < x.res.n and x.pins_per[x.res.row] == 2);
+        assert(c.refs.len == c.names.len and c.refs[k] == .none);
+        x.res.next += 1;
+        r.names[q] = try x.deck.names.intern(x.arena, try std.mem.concat(x.arena, u8, &.{ x.deck.names.str(c.names[k]), "#res" }));
+        try x.claim(r.names[q], node_bit, stmt);
+        const behind: NodeId = @fromBackingInt(@as(u32, @intCast(x.node_names.items.len)));
+        x.node_names.appendAssumeCapacity(r.names[q]);
+        x.node_owner.appendAssumeCapacity(owner);
+        r.owners[q] = owner;
+        r.stmts[q] = stmt;
+        r.pins[2 * q ..][0..2].* = .{ c.pins[k * pins], behind };
+        c.pins[k * pins] = behind;
+        r.first[q] = x.res.write + 2 * q;
+        r.aux_first[q] = 0;
+        x.param[r.first[q]..][0..2].* = x.res.ord;
+        x.value[r.first[q] + 1] = 0;
+        c.refs[k] = @fromBackingInt(x.res.base + q);
+    }
+
     /// The name `n` in the instance on top of the walk: its path, then
     /// `n` (language.md "Names"). The bytes of `n` are copied before the
     /// pool grows: `intern` moves them.
@@ -362,7 +417,14 @@ pub const Expander = struct {
 };
 
 /// One batch's columns while the walk fills them.
-const Cols = struct { names: []Name = &.{}, owners: []u32 = &.{}, pins: []NodeId = &.{}, first: []u32 = &.{}, stmts: []u32 = &.{}, aux: []f64 = &.{}, aux_first: []u32 = &.{} };
+const Cols = struct { names: []Name = &.{}, owners: []u32 = &.{}, pins: []NodeId = &.{}, first: []u32 = &.{}, stmts: []u32 = &.{}, aux: []f64 = &.{}, aux_first: []u32 = &.{}, refs: []DeviceId = &.{} };
+
+/// The ports' z0 resistors: the device table's `resistor` row
+/// (`rows.none` for a table with none, or none that writes `noisy`) and
+/// its `r` and `noisy` ordinals; how many `size` counted, the first
+/// device id of their batch, the next one the walk places and the first
+/// write of the first.
+const Res = struct { row: u32 = rows.none, ord: [2]ParamId = undefined, n: u32 = 0, base: u32 = 0, next: u32 = 0, write: u32 = 0 };
 
 /// One expanded instance the walk has open: template `t`, instance `i`
 /// of it, its instance statements `next..end` still to visit, its owner
@@ -416,6 +478,9 @@ pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared:
         .next_aux = try filled(arena, u32, devices.len, 0),
         .shared = try filled(arena, NodeId, declared.global.len, .none),
     };
+    for (devices, 0..) |*d, k| if (std.mem.eql(u8, d.primitive, "resistor") and d.resolve("noisy") != null) {
+        x.res = .{ .row = @intCast(k), .ord = .{ d.resolve("r").?, d.resolve("noisy").? } };
+    };
     for (devices, x.pins_per, x.mult_ord) |*d, *pins, *ord| {
         pins.* = d.pins_shown;
         const id = d.resolve("m") orelse d.resolve("mfactor");
@@ -442,6 +507,7 @@ pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared:
     x.columns = try arena.alloc([]const f64, slots);
     try numbers.values(&x, W, try arena.alloc(lanes.Lanes(W), depth));
     try numbers.lists(&x, devices);
+    if (!core.diag.hasError(x.diags.items)) try numbers.ports(&x);
     var batches: std.ArrayList(core.design.Batch) = .empty;
     var stmts: std.ArrayList([]const u32) = .empty;
     var aux: std.ArrayList([]const f64) = .empty;
@@ -449,7 +515,7 @@ pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared:
     for (x.cols, x.pins_per, x.next_row, 0..) |c, pins, made, d| {
         if (c.names.len == 0) continue;
         assert(made == c.names.len);
-        try batches.append(arena, .{ .device = @fromBackingInt(@as(u16, @intCast(d))), .pins_per = pins, .names = c.names, .owners = c.owners, .model = try filled(arena, core.design.ModelId, c.names.len, .none), .pins = c.pins, .first = c.first });
+        try batches.append(arena, .{ .device = @fromBackingInt(@as(u16, @intCast(d))), .pins_per = pins, .refs_per = @intFromBool(c.refs.len > 0), .names = c.names, .owners = c.owners, .model = try filled(arena, core.design.ModelId, c.names.len, .none), .pins = c.pins, .first = c.first, .refs = c.refs });
         try stmts.append(arena, c.stmts);
         try aux.append(arena, c.aux);
         try aux_first.append(arena, c.aux_first);

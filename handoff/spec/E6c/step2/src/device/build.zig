@@ -237,6 +237,7 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
     // The batch's list writes are one run, instance by instance.
     var lw: usize = 0;
     while (lw < design.list_writes.len and design.list_writes[lw].batch < i) lw += 1;
+    var proto: ?abi.Proto = null;
     for (0..count) |k| {
         const id = links.base[i] + k;
         // A sensor's control pair is the next link of its source's chain,
@@ -261,10 +262,17 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
                 r -= x.count();
             } else unreachable; // every id is below `deviceCount`
             assert(rb.pins_per == 2 and rb.refs_per == 0);
+            // A pwl's tail follows the source under its name; n- is its
+            // last source's second pin (publish.zig's `end`).
+            var end = k;
+            while (end + 1 < count and batch.names[end + 1] == batch.names[k]) end += 1;
+            assert(end == k or batch.refs[end] == .none);
             _ = try rowOf(b, design, names, node_rows, rb.pins[2 * r]);
-            _ = try rowOf(b, design, names, node_rows, batch.pins[k * batch.pins_per + 1]);
+            _ = try rowOf(b, design, names, node_rows, batch.pins[end * batch.pins_per + 1]);
             _ = try b.protoOf(rb.device);
         }
+        // The source's own proto, after the first instance's resistor's.
+        if (k == 0) proto = try b.protoOf(batch.device);
         const pins = batch.pins[k * batch.pins_per ..][0..batch.pins_per];
         // The connected pins lead; a pin left out is ground (deviceNodes).
         const shown: u8 = @intCast(std.mem.findScalar(NodeId, pins, .none) orelse pins.len);
@@ -319,7 +327,7 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
         // (net_builder.zig `tagSubcircuitNodes` tags the deck's nets).
         if (batch.owners[k] != 0) for (pins[0..shown]) |p| try b.tagNodeInstance(node_rows[@backingInt(p)], batch.owners[k]);
         try b.countCard(batch.device, "");
-        try vt.proto_add((try b.protoOf(batch.device)).ctx, b.gpa, model.ptr, instance.ptr, nodes.ptr).unwrap();
+        try vt.proto_add(proto.?.ctx, b.gpa, model.ptr, instance.ptr, nodes.ptr).unwrap();
     }
     assert(lw == design.list_writes.len or design.list_writes[lw].batch > i);
 }

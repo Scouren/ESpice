@@ -54,7 +54,8 @@ pub const Fake = struct {
     }
 };
 
-/// The tests' device table, rows 0 to 15. Every row that may take a
+/// The tests' device table, rows 0 to 15. The resistor writes `noisy`,
+/// as a port's z0 resistor needs (`expand.zig`). Every row that may take a
 /// multiplier has one, so which devices take the product above them is
 /// decided by the expansion's rule alone: `vcvs` and `vsource` have an
 /// `mfactor` and still take none. `vccs` has its own `m`; `inductor`
@@ -65,7 +66,7 @@ pub const Fake = struct {
 /// nine-element arrays and vcvs_delay.va's `td`; row 15 the behavioural
 /// source.
 pub const fakes = [_]Fake{
-    .{ .primitive = "resistor", .pins_shown = 2, .pins_required = 2, .keys = &.{ "r", "tc1", "mfactor" } },
+    .{ .primitive = "resistor", .pins_shown = 2, .pins_required = 2, .keys = &.{ "r", "tc1", "mfactor", "noisy" } },
     .{ .primitive = "capacitor", .pins_shown = 2, .pins_required = 2, .keys = &.{ "c", "mfactor" } },
     .{ .primitive = "vcvs", .pins_shown = 4, .pins_required = 4, .keys = &.{ "gain", "mfactor" } },
     .{ .primitive = "vccs", .pins_shown = 4, .pins_required = 4, .keys = &.{ "gain", "m" } },

@@ -137,8 +137,10 @@ pub fn lists(x: *Expander, devices: anytype) Allocator.Error!void {
 /// none of these, so is a number missing below the highest, at the
 /// source of the highest. A port source is a row its batch's `refs`
 /// names a resistor for; its last `sources.port_width` plan values are
-/// its number, `z0`, `hblin_h` and `hblin_s`. Run after `values`.
+/// its number, `z0`, `hblin_h` and `hblin_s`. Run after `values`. A
+/// design with no port allocates nothing.
 pub fn ports(x: *Expander) Allocator.Error!void {
+    if (x.res.n == 0) return;
     const max = sources.port_max;
     // Per number: its legs, and the first leg's z0 and n-.
     const legs = try x.arena.alloc(u8, max + 1);

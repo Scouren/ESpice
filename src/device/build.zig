@@ -13,20 +13,24 @@
 //! sense pair is the next link of a 0 V chain from a tap its voltage
 //! source drives to that source's n-, and a mutual inductance's two ports
 //! are its inductors' branch rows, its `k` the coupling times
-//! sqrt(L1 L2).
+//! sqrt(L1 L2). A port source names its z0 resistor: the source's n+ is
+//! the resistor's first pin, numbered with its n- before the node behind
+//! the resistor, and the resistor's proto is made before the source's.
 //! Cites spec A2 (`core.Design`); spec D 2.2 items 1, 2 (c) and 6 (the
 //! binder over Design rows, a refusal's code); the legacy pass it numbers
 //! like: frontend/Circuit/net_builder.zig `build` (bucket order) and
 //! `tagSubcircuitNodes`, net_devices.zig `deviceNodes` (a pin left out is
 //! ground), Builder.zig `addDevice` (internal unknowns), net_card.zig:
 //! 120-128 (a sensed source's tap), net_passive.zig `addBranchRef` (the
-//! chain), `addKinduc` and `winding` (M and the windings' temperatures).
+//! chain), `addKinduc` and `winding` (M and the windings' temperatures),
+//! net_card.zig:103-120 (a portnum V card: n+, n-, then `#res`).
 //!
 //! Contents:
 //! - `pub const no_row: u32`, `pub const no_write: u32`
 //! - `pub const Refusal = struct`
 //! - `pub const Error`
 //! - `pub fn build(gpa: Allocator, scratch: Allocator, lib: *const Library, design: *const core.Design, names: *const core.InternPool, tol: core.numerics.Tolerances, node_rows: []u32, refusal: *Refusal) Error!Circuit`
+//! - `pub fn stageRank(device: core.DeviceType) usize`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -107,13 +111,14 @@ const winding_keys = [5][]const u8{ "tnom", "temp", "dtemp", "tc1", "tc2" };
 /// the host fields a model reads through `$simparam`. Fails with `Refused`,
 /// `refusal` filled, at the first instance the binder refuses, having freed
 /// everything; on any error every `node_rows` entry is `no_row`. Asserts
-/// what the expansion (E4) guarantees and what a later section adds first:
+/// what the expansion (E4, E6c) guarantees and what a later section adds first:
 /// no model rows (E7), text writes (E7) or tapes (E6b-2); list writes of
 /// instances alone, in `core.Design`'s order; at most
 /// one batch per device type (a second would join the first's proto); every
 /// batch a built-in with `pins_per` its shown pins, and a hidden pair only
 /// on a current-controlled source (one reference, a voltage source) or a
 /// mutual inductance (two, inductors), told by the catalog's device type;
+/// a voltage source's one reference, its port's z0 resistor or `.none`;
 /// finite host values.
 pub fn build(
     gpa: Allocator,
@@ -189,6 +194,20 @@ pub fn build(
     return circuit;
 }
 
+/// Where `build` stages a batch of device type `device` among the
+/// others: its bucket's place, then the deferred letters after every
+/// bucket, in `deferred` order. Lower stages first; batches of one rank
+/// stage in design order. The legacy pass lists its cards in this order
+/// (Builder.zig `countCard`), while a port's resistor makes its proto
+/// early, so the frozen batches can come in another one.
+pub fn stageRank(device: core.DeviceType) usize {
+    assert(@backingInt(device) < catalog.builtins.len);
+    const late = std.mem.findScalar(u8, deferred, catalog.builtins[@backingInt(device)].letter);
+    const rank = if (late) |k| bucket_order.len + 1 + k else bucket(device);
+    assert(rank <= bucket_order.len + deferred.len);
+    return rank;
+}
+
 // ---- private ----
 
 /// Binds and stages every instance of batch `i`, in batch order.
@@ -199,10 +218,11 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
     const vt = b.lib.vtable(batch.device);
     const sensor = sensing(batch);
     const coupling = batch.device == catalog.Builtins.deviceType(.kinduc);
+    const port = batch.device == catalog.Builtins.deviceType(.vsource) and batch.refs_per == 1;
     const hidden: u8 = if (sensor or coupling) 2 else 0;
     const named: u8 = if (sensor) 1 else if (coupling) 2 else 0;
     assert(batch.pins_per == d.pins_shown and d.num_ports - d.pins_shown == hidden);
-    assert(batch.refs_per == named);
+    assert(batch.refs_per == named or port);
     assert(vt.systf_calls.len == 0 and vt.n_u >= d.num_ports);
     const count = batch.count();
     if (count == 0) return;
@@ -214,10 +234,10 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
     defer scratch.free(nodes);
     const col = try scratch.alloc(i32, vt.n_u);
     defer scratch.free(col);
-    const proto = try b.protoOf(batch.device);
     // The batch's list writes are one run, instance by instance.
     var lw: usize = 0;
     while (lw < design.list_writes.len and design.list_writes[lw].batch < i) lw += 1;
+    var proto: ?abi.Proto = null;
     for (0..count) |k| {
         const id = links.base[i] + k;
         // A sensor's control pair is the next link of its source's chain,
@@ -231,6 +251,28 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
             links.tap[v] = nodes[d.pins_shown + 1];
             links.left[v] -= 1;
         }
+        // A port source: its n+, its resistor's first pin, and its n- take
+        // their rows before the node behind the resistor, and the
+        // resistor's proto is made before the source's (net_card.zig:103-120).
+        if (port and batch.refs[k] != .none) {
+            var r = @backingInt(batch.refs[k]);
+            // Bound: one pass per batch; the one whose run holds the id.
+            const rb = for (design.batches) |x| {
+                if (r < x.count()) break x;
+                r -= x.count();
+            } else unreachable; // every id is below `deviceCount`
+            assert(rb.pins_per == 2 and rb.refs_per == 0);
+            // A pwl's tail follows the source under its name; n- is its
+            // last source's second pin (publish.zig's `end`).
+            var end = k;
+            while (end + 1 < count and batch.names[end + 1] == batch.names[k]) end += 1;
+            assert(end == k or batch.refs[end] == .none);
+            _ = try rowOf(b, design, names, node_rows, rb.pins[2 * r]);
+            _ = try rowOf(b, design, names, node_rows, batch.pins[end * batch.pins_per + 1]);
+            _ = try b.protoOf(rb.device);
+        }
+        // The source's own proto, after the first instance's resistor's.
+        if (k == 0) proto = try b.protoOf(batch.device);
         const pins = batch.pins[k * batch.pins_per ..][0..batch.pins_per];
         // The connected pins lead; a pin left out is ground (deviceNodes).
         const shown: u8 = @intCast(std.mem.findScalar(NodeId, pins, .none) orelse pins.len);
@@ -285,7 +327,7 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
         // (net_builder.zig `tagSubcircuitNodes` tags the deck's nets).
         if (batch.owners[k] != 0) for (pins[0..shown]) |p| try b.tagNodeInstance(node_rows[@backingInt(p)], batch.owners[k]);
         try b.countCard(batch.device, "");
-        try vt.proto_add(proto.ctx, b.gpa, model.ptr, instance.ptr, nodes.ptr).unwrap();
+        try vt.proto_add(proto.?.ctx, b.gpa, model.ptr, instance.ptr, nodes.ptr).unwrap();
     }
     assert(lw == design.list_writes.len or design.list_writes[lw].batch > i);
 }
@@ -397,14 +439,14 @@ fn refusalOf(fail: binder.Fail, batch: u32, instance: u32, first: u32) Refusal {
 fn bucketFirst(batches: []const core.design.Batch, a: u32, b: u32) bool {
     assert(a < batches.len and b < batches.len);
     assert(a != b);
-    return bucket(batches[a]) < bucket(batches[b]);
+    return bucket(batches[a].device) < bucket(batches[b].device);
 }
 
 /// The place of a batch's device in `bucket_order`: its card letter, else
 /// its `.model` LEVEL letter; past the end for a device with neither.
-fn bucket(batch: core.design.Batch) usize {
-    assert(@backingInt(batch.device) < catalog.builtins.len);
-    const d: *const Descriptor = &catalog.builtins[@backingInt(batch.device)];
+fn bucket(device: core.DeviceType) usize {
+    assert(@backingInt(device) < catalog.builtins.len);
+    const d: *const Descriptor = &catalog.builtins[@backingInt(device)];
     // A filter device has no letter of its own: its card's is E or G.
     const filter = for (filter_letters) |f| {
         if (std.mem.eql(u8, d.name, f[0])) break f[1];

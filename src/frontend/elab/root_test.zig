@@ -199,9 +199,10 @@ test "the first statement no stage reads yet is `unread`; a deck of statements t
     // Oracle: by hand, each deck against the list `Elaborated.unread`
     // gives. The first reads all through: a source's `dc`, `wave`, `ac`
     // and a voltage source's `distof1`, an instance's `m` and a plain
-    // `.tran` are read. A `.tran` with `uic`, an `.option` a transient
+    // `.tran` are read; so is a port, `port z0 hblin_h hblin_s` (E6c). A
+    // `.tran` with `uic`, an `.option` a transient
     // reads that no stage reads yet (`xmu`), an `.op` at a time, a
-    // source's `port=`, a current source's `distof1=`, a capacitor's or
+    // current source's `distof1=`, a capacitor's or
     // an inductor's `ic=`, a line and `.ic` are not; a current-controlled
     // source and a mutual inductance are read (E6b-1); the top level is
     // looked at before the subcircuits' bodies, so the inductor inside `s`
@@ -214,7 +215,7 @@ test "the first statement no stage reads yet is `unread`; a deck of statements t
         .{ ".option xmu=0.4\nR1 (a 0) resistor r=1\n", ".option" },
         .{ "R1 (a 0) resistor r=1\nI1 (0 a) isource dc=1mA distof1=0.5\n", "I1" },
         .{ "R1 (a 0) resistor r=1\n.op at=[1ms]\n", ".op at" },
-        .{ "R1 (a 0) resistor r=1\nV1 (a 0) vsource dc=1V port=1\n", "V1" },
+        .{ "R1 (a 0) resistor r=1\nV1 (a 0) vsource dc=1V port=1 z0=50Ohm hblin_h=1 hblin_s=-1\n", "" },
         .{ "C1 (a 0) capacitor c=1nF ic=1V\nR1 (a 0) resistor r=1\n", "C1" },
         .{ ".subckt s (p) { L1 (p 0) inductor l=1 ic=1mA }\nX1 (a) s\nR1 (a 0) resistor r=1\n", "L1" },
         .{ "T1 (a 0 b 0) tline z0=50 td=1ns\nR1 (a 0) resistor r=1\n", "T1" },

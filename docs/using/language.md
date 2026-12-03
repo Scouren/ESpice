@@ -317,11 +317,16 @@ name (p n) vsource [dc=] [wave=] [ac=] [acphase=] [port= z0=] [distof1=] [distof
 | `port` | integer | makes the source S-parameter port `n` for `.sp`, `.lin`, `.hblin` |
 | `z0` | resistance | the port's reference impedance, default 50 Ω; it sits in series with the source in every analysis and adds no noise |
 | `distof1`, `distof2` | real, or the pair `(mag, phase)` | marks a `.disto` drive tone |
-| `hblin_h`, `hblin_s` | integer | the band `.hblin` reads the port in: sign `hblin_s` (1 or −1, default 1) times the input frequency plus `hblin_h` (default 0) times the fundamental |
+| `hblin_h`, `hblin_s` | integer | the band `.hblin` reads the port in: sign `hblin_s` (1 or −1, default 1) times the input frequency plus `hblin_h` (default 0) times the fundamental; they need `port` on the same source |
 
-`acphase` needs `ac` and `z0` needs `port`; an `isource` takes neither
-`port` nor `z0`, and takes `m`, a multiplier. Two `vsource`s on one port
-number make one balanced port.
+`acphase` needs `ac` and `z0` needs `port`. A `port` is a whole number
+from 1 to 1024, and a deck's ports are numbered from 1 with none left out;
+`z0` is above 0, `hblin_h` a whole number from −1024 to 1024. The source
+drives a node of its own behind `z0`, named `<source>#res` (`v(Vp#res)`);
+the port's voltage is `p` against `n`. An `isource` takes neither `port`
+nor `z0`, and takes `m`, a multiplier. Two `vsource`s on one port number,
+with one `z0` and one `n` node, make one balanced port, the first its +
+leg; a third is refused.
 
 ```espice
 Vdd (vdd 0) vsource dc=1.8V

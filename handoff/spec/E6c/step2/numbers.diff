@@ -41,7 +41,7 @@
              const own = x.value[c.first[k]..c.first[k + 1]];
              const segs = sources.segments(s.points);
              if (s.repeat and !sources.repeats(pts, own[4], segs)) {
-@@ -119,13 +127,72 @@
+@@ -119,13 +127,74 @@
      }
  }
  
@@ -55,8 +55,10 @@
 +/// none of these, so is a number missing below the highest, at the
 +/// source of the highest. A port source is a row its batch's `refs`
 +/// names a resistor for; its last `sources.port_width` plan values are
-+/// its number, `z0`, `hblin_h` and `hblin_s`. Run after `values`.
++/// its number, `z0`, `hblin_h` and `hblin_s`. Run after `values`. A
++/// design with no port allocates nothing.
 +pub fn ports(x: *Expander) Allocator.Error!void {
++    if (x.res.n == 0) return;
 +    const max = sources.port_max;
 +    // Per number: its legs, and the first leg's z0 and n-.
 +    const legs = try x.arena.alloc(u8, max + 1);
@@ -115,7 +117,7 @@
  /// subcircuit instance's: each setting into its slot of the child's
  /// frame, and the product of the multipliers above the child, its own
  /// `m` among them. A NaN is `not_a_number` at the statement, once.
-@@ -172,6 +239,10 @@
+@@ -172,6 +241,10 @@
      }
      if (inst.master.kind == .template) return;
      const c = x.cols[m];

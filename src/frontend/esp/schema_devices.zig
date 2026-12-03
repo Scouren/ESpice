@@ -7,8 +7,8 @@
 //! Cites: docs/using/language.md "Instances", "Primitives", "Sources",
 //! "Behavioural sources" (`r`, `c`, `l`, `k`, `gain`, `gm`, `z0` and each
 //! `probe` are required; a `tline` takes exactly one of `td` and `f`,
-//! `nl` needs `f`; `acphase` needs `ac`, `z0` needs `port`; a `bsource`
-//! takes exactly one of `v` and `i`).
+//! `nl` needs `f`; `acphase` needs `ac`; `z0`, `hblin_h` and `hblin_s`
+//! need `port`; a `bsource` takes exactly one of `v` and `i`).
 //!
 //! Contents:
 //! - `pub const Primitive = enum(u8)`
@@ -94,7 +94,7 @@ pub const Vsource = struct {
     hblin_h: ?Int,
     hblin_s: ?Int,
     rest: Rest,
-    pub const rules = .{ .{ .requires, "acphase", "ac" }, .{ .requires, "z0", "port" } };
+    pub const rules = .{ .{ .requires, "acphase", "ac" }, .{ .requires, .{ "z0", "hblin_h", "hblin_s" }, "port" } };
 };
 
 /// `name (p n) isource [dc=] [wave=] [ac=] [acphase=] ...`.

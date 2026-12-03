@@ -265,6 +265,7 @@ pub fn prepareLanguage(io: std.Io, lib: *const device.Library, sim_arena: Alloca
             .role = if (t == B.deviceType(.vsource)) .vsource else if (t == B.deviceType(.isource)) .isource else if (probed(t)) .branch else .other,
             .ports = lib.vtable(t).num_ports,
             .n_u = cb.n_u,
+            .rank = @intCast(device.stageRank(t)),
             .rows = cb.hooks.scatter_tapes(cb.ctx).rows,
             .ids = if (cb.hooks.original_ids) |ids| ids(cb.ctx) else &.{},
             .mult = d.resolve("m") orelse d.resolve("mfactor") orelse .none,

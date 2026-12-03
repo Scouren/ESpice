@@ -72,4 +72,5 @@ test {
     _ = @import("elab/sources_test.zig");
     _ = @import("elab/refs_test.zig");
     _ = @import("elab/filters_test.zig");
+    _ = @import("elab/ports_test.zig");
 }

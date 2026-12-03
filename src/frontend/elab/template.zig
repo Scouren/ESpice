@@ -432,7 +432,7 @@ const Compiler = struct {
     /// `m`, the one other key a source takes (the old pass refused the
     /// rest: net_waves.zig `refuseUnknownKey`); any other is
     /// `unknown_parameter`. Last, the plan values, as `sources.aux_base +
-    /// k` keys.
+    /// k` keys, a port's last (`sources.port_width`).
     fn source(c: *Compiler, devices: anytype, dev: u32, stmt: u32, comptime p: Primitive, s: prims.SpecOf(p)) Allocator.Error!void {
         const deck = c.deck;
         assert(p == .vsource or p == .isource);
@@ -470,6 +470,10 @@ const Compiler = struct {
                 .a => |pair| for ([_]u32{ pair.a.v, pair.b.v }, 0..) |b, q| try c.aux(stmt, slot + @as(u32, @intCast(q)), b, 0),
                 .b => |mag| for ([_]u32{ mag.v, 0 }, 0..) |b, q| try c.aux(stmt, slot + @as(u32, @intCast(q)), b, 0),
             }
+        };
+        if (comptime p == .vsource) if (s.port) |port| {
+            const at = sources.shapeOf(deck, stmt).?.auxWidth() - sources.port_width;
+            for ([_]?u32{ port.v, bitsIn(s.z0), bitsIn(s.hblin_h), bitsIn(s.hblin_s) }, [_]f64{ 0, 50, 0, 1 }, 0..) |bits, absent, k| try c.aux(stmt, at + @as(u32, @intCast(k)), bits orelse 0, absent);
         };
         const w = s.wave orelse return;
         if (w != .pwl) return;

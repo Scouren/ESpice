@@ -75,7 +75,9 @@ pub const Batch = struct {
     pins_per: u16,
     /// Devices each instance names: the binder wires the descriptor's
     /// hidden pins from them (a current-controlled source's sensed voltage
-    /// source, a mutual inductance's two inductors). Range: 0 to 2.
+    /// source, a mutual inductance's two inductors), or a voltage source
+    /// its port's z0 resistor, `.none` for a source with no port, which
+    /// binding numbers with it. Range: 0 to 2.
     refs_per: u8 = 0,
     /// The flattened instance name: the instance path joined by dots.
     names: []const Name = &.{},

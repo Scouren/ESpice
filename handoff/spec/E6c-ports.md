@@ -76,9 +76,9 @@ section 14.
   | File | Before | After | What |
   |---|---|---|---|
   | expand.zig | 348 | 393 | count, place and name the resistor and its node; the source names it |
-  | numbers.zig | 145 | 188 | z0 into `r`; `ports`, the checks |
+  | numbers.zig | 145 | 189 | z0 into `r`; `ports`, the checks (+1: review fix 8, no allocation without a port) |
   | publish.zig | 182 | 220 | n+ outside z0, the port list, no card, no output node; cards in staging order (+10) |
-  | build.zig | 283 | 301 | n+ and n- before `#res`; the resistor's proto first; `stageRank` (+7) |
+  | build.zig | 283 | 306 | n+ and n- before `#res`; the resistor's proto first; `stageRank` (+7); +5: review fixes 6 (the tail's n-) and 7 (the source's proto once) |
   | template.zig | 487 | 491 | the four plan values |
   | sources.zig | 161 | 164 | `port_width`, `port_max`, `Shape.port` |
   | device/root.zig | 18 | 19 | exports `stageRank` |
@@ -157,6 +157,7 @@ section 14.
    | a balanced port's second leg whose `z0` or n- (past a pwl's tail) differs from the first's | `port` |
    | with none of the above: a number missing below the highest, reported at the source of the highest | `port` |
 
+   A design with no port source (`Res.n` 0) skips the checks and allocates nothing (review fix).
    These are the old pass's rules (net_cards.zig `sourcePort`, net_publish.zig `portList`: "a card error wins over a
    gap"), with one new rule: the number must be a whole number. The old pass accepted any number from 1 to 1024 and
    truncated it (net_cards.zig:152-156, `@intFromFloat`), so `port=1.5` ran as port 1; here it is refused
@@ -167,9 +168,14 @@ section 14.
 1. A voltage-source batch with `refs_per` 1 is a port batch. Assert: `refs_per == named` or port.
 2. Before a port source's own pins, its rows come in the legacy order: n+ (its resistor's first pin), then n-. Its
    own pin 0, the `#res` node, then gets the next row, then the sense tap (if any), then its branch. This is
-   net_card.zig:103-130's order: pos, neg, `#res`, tap, branch.
+   net_card.zig:103-130's order: pos, neg, `#res`, tap, branch. n- is the deck's n-: for a source with a pwl tail
+   (past 64 points) it is the second pin of the tail's last source, found by the scan publish uses (`end`), here
+   over the tail's shared name (expand.zig: a tail's sources take the statement's flattened name, which no other
+   instance has); the source's own pin 1 is the first joint, numbered after `#res` (legacy: pos, neg, `#res`,
+   joint, branch). Review fix: the staged file first numbered `pins[k * pins_per + 1]`, the joint.
 3. The resistor's proto is made before the source's own proto (Builder.zig `addDevice` order). The source's own
-   `protoOf` moves from before the instance loop to its `proto_add`: the same proto, found again.
+   `protoOf` moves from before the instance loop to after the first instance's port block: the same proto, found
+   once per batch (review fix: the staged file called it per instance, a linear scan each).
 4. The resistors themselves stage in bucket `r`, in design order. That is the legacy's instance order, because they
    are the batch's first rows.
 
@@ -383,7 +389,7 @@ Expected:
 - `esp/tests.zig`: All 99 tests passed (measured).
 - `utest device`: 45; `utest frontend-Jobs`: 133; `utest tests-espice`: 261 pass, 6 skip (267 total). Each is
   unchanged, and each existing pair must still bind as its legacy twin after the `protoOf` move (measured: 45, 133, 261 + 6 skip).
-- `loc`: production +154 (measured, with the `lists` fix; correction 1 lists +153 before it).
+- `loc`: production +160 (measured: +154 with the `lists` fix, correction 1 lists +153 before it; +6 the review's fixes 6-8).
 
 Light probes: section 6, one run each, every one RED (section 14; P1 and P5 as re-aimed there).
 
@@ -400,16 +406,18 @@ resistor batch, which the source names in Batch.refs (refs_per 1). The
 four values are the source's last plan values; numbers.ports refuses a
 number, z0 or band out of range, a third leg, an unbalanced leg and a
 gap as out_of_range with the key (net_cards.zig sourcePort,
-net_publish.zig portList). device.build numbers n+ and n- before #res
-and makes the resistor's proto first, as the legacy V card does; publish
-writes each source's pos outside z0, the port list by number with
-balanced legs, and leaves the resistors out of the cards and the device
-count and #res out of the output node. Cards publish in the order
-device.build staged their batches (device.stageRank through Jobs), the
-legacy's card order, which prepdump's report dump prints and golden.sh
-pairs hashes. The reader refuses z0 and hblin_* without port; the guide
-says so, and the ranges, the numbering and the node.
-Oracle: by hand (ports_test, publish_test). Production +154 (loc).
+net_publish.zig portList), and a number that is not whole, which the
+old pass truncated; a deck without ports skips it. device.build numbers
+n+ and n- (past a pwl's tail) before #res and makes the resistor's proto
+first, as the legacy V card does, and finds the source's own proto once
+per batch; publish writes each source's pos outside z0, the port list by
+number with balanced legs, and leaves the resistors out of the cards and
+the device count and #res out of the output node. Cards publish in the
+order device.build staged their batches (device.stageRank through Jobs),
+the legacy's card order, which prepdump's report dump prints and
+golden.sh pairs hashes. The reader refuses z0 and hblin_* without port;
+the guide says so, and the ranges, the numbering and the node.
+Oracle: by hand (ports_test, publish_test). Production +160 (loc).
 ```
 
 ### Step 3: the legacy path and a hand operating point as the oracles of ports
@@ -444,7 +452,7 @@ i(v1); VP has no reference run.
 
 ### Totals
 
-- Production (measured): step 1 +12, step 2 +154, step 3 0: **+166**.
+- Production (measured): step 1 +12, step 2 +160 (with the review's fixes 6-8), step 3 0: **+172**.
 - Tests (*staged*): ports_test +143, publish_test +61, elab_agree +58, lang_deck +21, root_test 0 (one case changed),
   elab_tests +1: **+284**.
 
