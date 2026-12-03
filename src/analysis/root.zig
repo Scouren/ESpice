@@ -7,6 +7,7 @@
 //! - `pub const session`, `ExecutionConfig`, `Knobs`, `validateBackend`, `batchWidth`
 //! - `pub const ThreadPool`, `Threads`, `WsPool`, `GpuDriver`, `gpu_available`
 //! - `pub const gpu_lanes`, `driver_test_hooks`, `machine`, `Machine`, `schemaOf`, `calibrate`
+//! - `pub const test_access` (tests only)
 
 /// The query graph and its scheduler (`Session`).
 pub const session = @import("session.zig");
@@ -46,6 +47,12 @@ pub const calibrate = @import("gpu/calibrate.zig");
 /// The result shape of a query, without running it.
 pub const schemaOf = session.schemaOf;
 
+/// Private access for the espice test suite (src/tests/), void outside
+/// tests: the envelope's forced outer-step rejections.
+pub const test_access = if (@import("builtin").is_test) .{
+    .envelope = @import("tran/envelope.zig").test_access,
+} else {};
+
 test {
     _ = @import("tests/ac.zig");
     _ = @import("tests/circuit.zig");
@@ -65,11 +72,13 @@ test {
     _ = @import("gpu/calibrate.zig");
     _ = @import("tests/periodic.zig");
     _ = @import("tests/shooting.zig");
+    _ = @import("tests/periodic_digital.zig");
     _ = @import("tests/pz.zig");
     _ = @import("tests/session.zig");
     _ = @import("tests/dc_segments.zig");
     _ = @import("tests/sweep.zig");
     _ = @import("tests/transient.zig");
+    _ = @import("tests/reuse_lu.zig");
     _ = @import("tests/integration.zig");
     _ = @import("tests/jacobian.zig");
     _ = @import("tests/certify.zig");

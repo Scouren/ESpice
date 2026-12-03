@@ -158,6 +158,8 @@ pub fn build(b: *Build) void {
     // Compile the coupled-line state kernels on CPU-only CI runners too.
     // LLVM's AMDGPU frame lowering has failed here even when host tests pass.
     const test_step = b.step("test", "Run every suite, the codegen probes and the SPICE corpus; `-- --backend cuda --jobs 1` runs the corpus on the GPU");
+    const parts: Parts = .{ .only = b.option([]const u8, "test-roots", "Build and run only these parts of `test`, comma-separated (default all): " ++ Parts.list) };
+    parts.validate();
     const hip_probe_target = b.resolveTargetQuery(std.Target.Query.parse(.{
         .arch_os_abi = "amdgcn-amdhsa",
         .cpu_features = "gfx1100+trap_handler",
@@ -192,7 +194,7 @@ pub fn build(b: *Build) void {
         } });
         if (previous_hip_probe) |previous| probe.step.dependOn(&previous.step);
         previous_hip_probe = probe;
-        test_step.dependOn(&symbols.step);
+        parts.add(test_step, "probes", &symbols.step);
     }
 
     const wasm = target.result.cpu.arch.isWasm();
@@ -219,7 +221,7 @@ pub fn build(b: *Build) void {
     c_example_mod.addIncludePath(b.path("include"));
     c_example_mod.linkLibrary(c_api_lib);
     const c_example = b.addExecutable(.{ .name = "c-example", .root_module = c_example_mod });
-    test_step.dependOn(&b.addRunArtifact(c_example).step); // the docs' C API example keeps working
+    parts.add(test_step, "c_example", &b.addRunArtifact(c_example).step); // the docs' C API example keeps working
     const t: HostTest = .{
         .b = b,
         .exe = exe,
@@ -288,49 +290,49 @@ pub fn build(b: *Build) void {
     const run_elab_tests = t.run(M.make(b.path("src/frontend/elab_tests.zig"), &.{.{ .name = "core", .module = g.core }}), &.{}, false);
     for (treeFiles(b, &.{"tests/lang/examples"})) |f| run_elab_tests.addFileInput(f);
 
-    for ([_]*Build.Step.Run{
-        run_espice_tests,
-        run_c_api_tests,
-        run_c_api_unit_tests,
-        run_exe_tests,
-        t.run(g.netlist, &.{}, false),
-        t.run(g.wfit, &.{}, false),
-        run_lang_tests,
-        run_esp_tests,
-        run_elab_tests,
-        t.run(g.tests.frontend, &.{.{ .name = "build_options", .module = bo }}, true),
+    for ([_]struct { []const u8, *Build.Step.Run }{
+        .{ "espice", run_espice_tests },
+        .{ "c_api", run_c_api_tests },
+        .{ "c_api", run_c_api_unit_tests },
+        .{ "exe", run_exe_tests },
+        .{ "netlist", t.run(g.netlist, &.{}, false) },
+        .{ "wfit", t.run(g.wfit, &.{}, false) },
+        .{ "lang", run_lang_tests },
+        .{ "esp", run_esp_tests },
+        .{ "elab", run_elab_tests },
+        .{ "frontend", t.run(g.tests.frontend, &.{.{ .name = "build_options", .module = bo }}, true) },
         // spice.zig and Circuit.zig's own tests live only in the builder module.
-        t.run(g.tests.builder, &.{}, true),
-        t.run(g.tests.analysis, &.{
+        .{ "builder", t.run(g.tests.builder, &.{}, true) },
+        .{ "analysis", t.run(g.tests.analysis, &.{
             .{ .name = "builder", .module = g.tests.builder },
             .{ .name = "limiter_device", .module = M.make(limiter_source, &.{contract}) },
             .{ .name = "crawl_device", .module = M.make(crawl_source, &.{contract}) },
             contract,
             .{ .name = "models", .module = g.models },
             .{ .name = "device_eval", .module = g.eval },
-        }, true),
-        t.run(g.core, &.{}, false),
-        t.run(g.solver, &.{}, false),
-        t.run(g.output, &.{}, false),
-        t.run(g.measure, &.{}, false),
-        run_device_tests,
-        t.run(g.abi, &.{}, false),
-        t.run(M.make(b.path("src/device/tests/eval.zig"), &.{
+        }, true) },
+        .{ "core", t.run(g.core, &.{}, false) },
+        .{ "solver", t.run(g.solver, &.{}, false) },
+        .{ "output", t.run(g.output, &.{}, false) },
+        .{ "measure", t.run(g.measure, &.{}, false) },
+        .{ "device", run_device_tests },
+        .{ "abi", t.run(g.abi, &.{}, false) },
+        .{ "eval", t.run(M.make(b.path("src/device/tests/eval.zig"), &.{
             .{ .name = "device_eval", .module = g.eval },
             contract,
             .{ .name = "models", .module = g.models },
-        }), &.{}, true),
-        t.run(M.make(b.path("src/device/tests/math_agree.zig"), &.{ contract, .{ .name = "gompute", .module = gompute.module("gompute") } }), &.{}, false),
-        t.run(error_tests_mod, &.{}, false),
+        }), &.{}, true) },
+        .{ "math_agree", t.run(M.make(b.path("src/device/tests/math_agree.zig"), &.{ contract, .{ .name = "gompute", .module = gompute.module("gompute") } }), &.{}, false) },
+        .{ "errors", t.run(error_tests_mod, &.{}, false) },
         // The device catalog: its leaf tests (std and core only), and its
         // selection table against the frontend's legacy one (spice.zig).
-        t.run(M.make(b.path("src/device/catalog/tests.zig"), &.{.{ .name = "core", .module = g.core }}), &.{}, false),
-        t.run(M.make(b.path("src/device/tests/select_agree.zig"), &.{
+        .{ "catalog", t.run(M.make(b.path("src/device/catalog/tests.zig"), &.{.{ .name = "core", .module = g.core }}), &.{}, false) },
+        .{ "select_agree", t.run(M.make(b.path("src/device/tests/select_agree.zig"), &.{
             .{ .name = "device", .module = g.tests.device },
             .{ .name = "spice", .module = M.make(b.path("src/frontend/Circuit/spice.zig"), &.{.{ .name = "device", .module = g.tests.device }}) },
-        }), &.{}, true),
-        t.run(M.make(b.path("models/ltra_ac.zig"), &.{}), &.{}, false),
-    }) |r| test_step.dependOn(&r.step);
+        }), &.{}, true) },
+        .{ "ltra_ac", t.run(M.make(b.path("models/ltra_ac.zig"), &.{}), &.{}, false) },
+    }) |r| parts.add(test_step, r[0], &r[1].step);
 
     const vpi_fixture = b.addLibrary(.{
         .name = "vpi_gain",
@@ -357,11 +359,11 @@ pub fn build(b: *Build) void {
     const runner_flags = if (perf_levers) |l| b.dupeStrings(&.{ "--zig", b.graph.zig_exe, "--perf", l }) else b.dupeStrings(&.{ "--zig", b.graph.zig_exe });
     const run_correctness = corpus(b, correctness, exe, vpi_fixture, runner_flags);
     run_correctness.step.dependOn(&run_harness_tests.step);
-    test_step.dependOn(&run_correctness.step);
+    parts.add(test_step, "corpus", &run_correctness.step);
 
     const run_metamorphic = corpus(b, correctness, exe, vpi_fixture, std.mem.concat(b.allocator, []const u8, &.{ runner_flags, &.{"--metamorphic"} }) catch @panic("OOM"));
     run_metamorphic.step.dependOn(&run_harness_tests.step);
-    test_step.dependOn(&run_metamorphic.step);
+    parts.add(test_step, "metamorphic", &run_metamorphic.step);
 
     // The edit loop's two halves of `install` and `test`: the exe alone skips
     // libespice.a (a second whole-engine LLVM module), and the corpus alone
@@ -389,11 +391,11 @@ pub fn build(b: *Build) void {
         residue.addFileArg(b.path("tools/asm_probe.py"));
         residue.addFileArg(probe.getEmittedAsm());
         residue.addArgs(&.{ "gen_dual_mul=hand_dual_mul", "gen_batch_of=hand_batch_of", "gen_engine_solve=hand_engine_solve", "gen_hook_trap_assemble=hand_hook_trap_assemble", "gen_hook_step_assemble=hand_hook_step_assemble", "gen_hook_diag_at=hand_hook_diag_at", "gen_num_dot=hand_num_dot", "gen_num_sum=hand_num_sum", "gen_num_norminf=hand_num_norminf", "gen_lanes_splat=hand_lanes_splat", "gen_lanes_any=hand_lanes_any", "gen_lanes_all=hand_lanes_all", "gen_lanes_select=hand_lanes_select", "gen_lanes_cmp=hand_lanes_cmp", "gen_lanes_either=hand_lanes_either", "gen_lanes_lane=hand_lanes_lane", "gen_lanes_each=hand_lanes_each", "gen_newton=hand_newton", "gen_update_and_norm=hand_update_and_norm", "gen_publish_sim=hand_publish_sim" });
-        test_step.dependOn(&residue.step);
+        parts.add(test_step, "probes", &residue.step);
     }
 
     const bench_runner = b.addExecutable(.{ .name = "bench-runner", .root_module = M.make(b.path("tests/benchmark/runner.zig"), &.{}) });
-    test_step.dependOn(&t.run(bench_runner.root_module, &.{}, false).step);
+    parts.add(test_step, "bench", &t.run(bench_runner.root_module, &.{}, false).step);
     // Every open-source simulator on PATH (a missing one drops out); --fixtures DIR for another deck set.
     const bench = corpus(b, bench_runner, exe, null, &.{ "tests/conformance/tests/netlist", "--ngspice", "auto", "--vacask", "auto", "--xyce", "auto" });
     bench.setEnvironmentVariable("ZIG", b.graph.zig_exe); // it always reruns (inherited stdio), so the cloned environment costs no hit
@@ -423,7 +425,7 @@ pub fn build(b: *Build) void {
         t.run(M.make(b.path("tools/flat_name.zig"), &.{}), &.{}, false),
         t.run(M.make(b.path("tools/prepdump_text.zig"), &.{}), &.{}, false),
         t.run(M.make(b.path("tools/prepdump_value.zig"), prepdump_imports[0..1]), &.{}, false),
-    }) |r| test_step.dependOn(&r.step);
+    }) |r| parts.add(test_step, "tools", &r.step);
     const prepdump_mod = M.make(b.path("tools/prepdump.zig"), &prepdump_imports);
     prepdump_mod.link_libc = true;
     for (g.objs) |o| prepdump_mod.addObject(o);
@@ -666,7 +668,7 @@ fn corpus(b: *Build, runner: *Compile, exe: *Compile, vpi: ?*Compile, args: []co
 /// What the espice, C API, exe-root and corpus-harness tests read at run
 /// time: decks with their includes and models, the docs' examples, and
 /// opvars' model.
-const test_data_dirs = [_][]const u8{ "tests/conformance/tests/netlist", "docs/examples", "src/tests/opvars.assets" };
+const test_data_dirs = [_][]const u8{ "tests/conformance/tests/netlist", "docs/examples", "src/tests/opvars.assets", "src/tests/periodic_digital.assets", "src/tests/stepmachine.assets" };
 
 /// What `nix develop` sets anew on every call (its temporary directory),
 /// and OLDPWD and ZIG_PROGRESS, which also vary per call; no test reads one.
@@ -763,6 +765,42 @@ fn checkModuleGraph(b: *Build, root: *Module) void {
         };
     }
 }
+
+/// The parts of the `test` step that `-Dtest-roots` selects: every part when
+/// the option is absent. One part is one test binary, the corpus run, the
+/// metamorphic corpus run, the codegen probes or the C example.
+const Parts = struct {
+    only: ?[]const u8,
+
+    const list = "espice, c_api, exe, netlist, wfit, lang, esp, elab, frontend, builder, analysis, core, solver, output, measure, device, abi, eval, math_agree, errors, catalog, select_agree, ltra_ac, tools, bench, corpus, metamorphic, probes, c_example";
+
+    /// Makes `test` depend on `part` when `name` is selected.
+    fn add(self: Parts, step: *Build.Step, name: []const u8, part: *Build.Step) void {
+        std.debug.assert(known(name));
+        if (self.has(name)) step.dependOn(part);
+    }
+
+    fn has(self: Parts, name: []const u8) bool {
+        var it = std.mem.tokenizeAny(u8, self.only orelse return true, ", ");
+        while (it.next()) |x| if (std.mem.eql(u8, x, name)) return true;
+        return false;
+    }
+
+    /// A name outside `list`, or none at all, stops the build: a typo must
+    /// not pass by running nothing.
+    fn validate(self: Parts) void {
+        var it = std.mem.tokenizeAny(u8, self.only orelse return, ", ");
+        var n: usize = 0;
+        while (it.next()) |x| : (n += 1) if (!known(x)) std.debug.panic("-Dtest-roots: no part named '{s}'; the parts are: {s}", .{ x, list });
+        if (n == 0) std.debug.panic("-Dtest-roots names no part; the parts are: {s}", .{list});
+    }
+
+    fn known(name: []const u8) bool {
+        var it = std.mem.tokenizeAny(u8, list, ", ");
+        while (it.next()) |x| if (std.mem.eql(u8, x, name)) return true;
+        return false;
+    }
+};
 
 /// One test binary from a fresh copy of `m`: `addObject` mutates its module.
 const HostTest = struct {

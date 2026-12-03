@@ -1,0 +1,7 @@
+* matex-nl X3: diode clipper, adapted from tests/conformance pss/diode_clipper.sp
+* (the shunt diode clamps the forward half-wave near 0.6 V).
+Vin in 0 SIN(0 1 1k)
+R1 in out 1k
+D1 out 0 dm
+.model dm D(is=1e-14)
+C1 out 0 10n

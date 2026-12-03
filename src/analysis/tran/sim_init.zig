@@ -231,6 +231,7 @@ pub fn init(
         .run_order = 1,
         .order_run = 0,
         .bp_next = null,
+        .bp_soft = false,
         .bp_clamped = false,
         .bp_save_dt = options.t_stop / 50.0,
         .attempted_dt = undefined,
@@ -349,7 +350,7 @@ pub fn init(
     // (dctran.c:578-586), then the firsttime /10. The operand order sets the
     // phase of the whole accepted grid.
     var dt: f64 = @min(@min(options.dt_init, options.t_stop / 100.0) / 10.0, s.effective_dt_max);
-    if (nextBp(ckt, s.echo_bps[0..s.n_echo], null, s.min_break)) |bp0| dt = @min(dt, 0.1 * bp0);
+    if (nextBp(ckt, s.echo_bps[0..s.n_echo], null, s.min_break, s.min_break)) |bp0| dt = @min(dt, 0.1 * bp0.t);
     dt /= 10.0;
     if (options.t_start > 0 and dt > options.t_start) dt = options.t_start;
     s.dt = dt;

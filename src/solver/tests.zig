@@ -3665,4 +3665,5 @@ test {
     _ = SparseTests;
     _ = TridiagTests;
     _ = @import("residual_tests.zig");
+    _ = @import("reuse_tests.zig");
 }

@@ -34,6 +34,10 @@ pub const Knobs = struct {
     /// lane (which never bypasses) equals its scalar run within tolerance,
     /// not bitwise. Off only in tests whose oracle is the plain scalar run.
     bypass: bool = true,
+    /// `ZP_TRAN_SOFT_BP`: the step cut after landing on a breakpoint only
+    /// digital batches set (`Sim.soft_bp_cut`), for the measurement sweep;
+    /// null runs the shipped constant. The facade keeps only (0, 1].
+    tran_soft_bp: ?f64 = null,
     /// `ZP_TRAN_LTE_TRACE`: diagnose the first 16 rejected LTE estimates
     /// from captured history, without evaluating devices or changing steps.
     tran_lte_trace: bool = false,

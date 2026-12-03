@@ -14,6 +14,7 @@
 //!   - `pub fn ensureAVals(self: *Workspace, nnz: u32) std.mem.Allocator.Error![]f64`
 //!   - `pub fn deinit(self: *Workspace, gpa: std.mem.Allocator) void`
 //!   - `pub fn ensureKrylov(self: *Workspace) std.mem.Allocator.Error!*Gmres`
+//!   - `pub fn ensureReuse(self: *Workspace) std.mem.Allocator.Error!*Reuse`
 //! - `pub fn LaneWorkspace(comptime W: usize) type`
 //!     - `pub fn init(gpa: std.mem.Allocator, ws: [W]*Workspace) !Self`
 //!     - `pub fn deinit(self: *Self, gpa: std.mem.Allocator) void`
@@ -24,6 +25,7 @@ const num = @import("core").numerics;
 const BbdInfo = num.BbdInfo;
 const direct = @import("direct.zig");
 const Gmres = @import("gmres.zig").Gmres;
+const Reuse = @import("reuse.zig").Reuse;
 const converger = @import("converger.zig");
 const confirm_mod = @import("confirm.zig");
 const Knobs = converger.Knobs;
@@ -77,6 +79,9 @@ pub const Workspace = struct {
     jf: []f64 = &.{},
     /// tran's G + alpha*C values, grown by `ensureAVals`.
     a_vals: []f64 = &.{},
+    /// The `ESPICE_SOLVER=reuse` stale-factor solver, made on its first
+    /// solve (`ensureReuse`).
+    stale: ?Reuse = null,
     prof: Prof = .{},
     knobs: Knobs,
     /// Every stamp is independent of x; set by the circuit owner. Read by
@@ -116,6 +121,12 @@ pub const Workspace = struct {
     pub fn reset(self: *Workspace, bbd: ?BbdInfo) std.mem.Allocator.Error!void {
         try self.slv.reset(bbd);
         self.prof = .{};
+        // The counters cover one use; the scratch stays.
+        if (self.stale) |*r| {
+            self.printReuse();
+            r.stats = .{};
+            r.owned = false;
+        }
     }
 
     /// Scratch of length `nnz` for tran's combined G + alpha*C values, reused
@@ -137,6 +148,10 @@ pub const Workspace = struct {
         gpa.free(self.dx);
         gpa.free(self.x_old);
         if (self.krylov) |*k| k.deinit(gpa);
+        if (self.stale) |*r| {
+            self.printReuse();
+            r.deinit(gpa);
+        }
         gpa.free(self.jf);
         gpa.free(self.a_vals);
         self.* = undefined;
@@ -154,6 +169,21 @@ pub const Workspace = struct {
             self.jf = jf;
         }
         return &self.krylov.?;
+    }
+
+    /// Returns the stale-factor solver, built on the first call (its
+    /// GMRES basis, scratch and, under `ZP_REUSE_STATS`, its alpha set).
+    pub fn ensureReuse(self: *Workspace) std.mem.Allocator.Error!*Reuse {
+        if (self.stale == null) self.stale = try Reuse.init(self.slv.gpa, self.slv.n, self.knobs.reuse_stats);
+        return &self.stale.?;
+    }
+
+    // ---- private ----
+
+    /// The `ZP_REUSE_STATS` line of the counters since the last reset.
+    fn printReuse(self: *const Workspace) void {
+        const r = if (self.stale) |*s| s else return;
+        if (self.knobs.reuse_stats and (r.stats.direct_solves > 0 or r.stats.krylov_solves > 0)) r.stats.print();
     }
 };
 

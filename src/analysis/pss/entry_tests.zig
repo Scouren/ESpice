@@ -1,6 +1,6 @@
 //! Regression tests of the periodic kinds' `run` entries on built circuits.
 //! In: small RC and resistor circuits from `Builder`, a `RunCtx` over each.
-//! Out: pass or fail against the sibling kind (`.pss` refuses a digital
+//! Out: pass or fail against the sibling kind (`.hb` refuses a digital
 //! device type; `.pnoise` flags an unconverged orbit), the one-tone path
 //! (a ground output has no transfer), and a metamorphic relation (harmonic
 //! balance capped at one Newton iteration converges only from a seed that
@@ -9,18 +9,18 @@
 //!
 //! Contents: tests only.
 
-test "every kind that shoots or balances refuses a digital device type" {
-    // Oracle: the sibling kind. `.pss` refuses this circuit (the control
+test "every kind that balances harmonics refuses a digital device type" {
+    // Oracle: the sibling kind. `.hb` refuses this circuit (the control
     // line below), and `Circuit.refuseDigital` states the reason for every
-    // analysis that rewinds time. Confirmed red in the build lane on
-    // 2026-11-15 (request pss-analysis): six kinds published rows.
+    // analysis that evaluates the period out of time order. Confirmed red
+    // in the build lane on 2026-11-15 (request pss-analysis): six kinds
+    // published rows. A driven `.pss` and the shooting `.pac`, `.pxf` and
+    // `.pnoise` accept a digital device (`tests/periodic_digital.zig`).
     const std = @import("std");
     const analysis = @import("../types.zig");
     const Builder = @import("builder").Builder;
     const Library = @import("device").Library;
     const models = @import("models");
-    const pac = @import("../pss/pac.zig");
-    const pnoise = @import("../pss/pnoise.zig");
     const hb_lptv = @import("../pss/hb_lptv.zig");
     const T = struct {
         fn refused(r: anytype, name: []const u8) bool {
@@ -55,23 +55,18 @@ test "every kind that shoots or balances refuses a digital device type" {
     @memset(x_op, 0);
     ckt.batches[0].digital = true;
     const ctx: analysis.RunCtx = .{ .circuit = &ckt, .x_op = x_op, .probes = &.{out}, .source_node = vin, .source_branch = 0, .allocator = arena.allocator(), .scratch_allocator = a };
-    // Control: .pss refuses.
-    try std.testing.expect(T.refused(@import("../pss/pss.zig").run(&ctx, .{ .period = 1e-3 }), "pss (control)"));
-    const pac_opts: pac.Options = .{ .f_lo = 1e3, .out_node = out, .sweep = .{ .f_start = 10, .f_stop = 100, .points = 1 } };
-    const pn_opts: pnoise.Options = .{ .out_node = out, .sweep = .{ .f_start = 10, .f_stop = 100, .points = 1 }, .f_fundamental = 1e3 };
+    // Control: .hb refuses.
+    try std.testing.expect(T.refused(@import("../pss/hb.zig").run(&ctx, .{ .f0 = 1e3 }), "hb (control)"));
     const hb_opts: hb_lptv.Ac.Options = .{ .f0 = 1e3, .n_harmonics = 3, .n_sidebands = 3, .out_node = out, .sweep = .{ .f_start = 10, .f_stop = 100, .points = 1 } };
     var n_refused: usize = 0;
-    n_refused += @intFromBool(T.refused(pac.run(&ctx, pac_opts), "pac"));
-    n_refused += @intFromBool(T.refused(@import("../pss/pxf.zig").run(&ctx, pac_opts), "pxf"));
-    n_refused += @intFromBool(T.refused(pnoise.run(&ctx, pn_opts), "pnoise"));
     n_refused += @intFromBool(T.refused(hb_lptv.Ac.run(&ctx, hb_opts), "hbac"));
     n_refused += @intFromBool(T.refused(hb_lptv.Xf.run(&ctx, hb_opts), "hbxf"));
     n_refused += @intFromBool(T.refused(hb_lptv.Noise.run(&ctx, hb_opts), "hbnoise"));
-    try std.testing.expectEqual(@as(usize, 6), n_refused);
+    try std.testing.expectEqual(@as(usize, 3), n_refused);
 }
 
 test ".hblin and .phasenoise refuse a digital device type" {
-    // Oracle: as the test above (`.pss` is the control).
+    // Oracle: as the test above (`.hb` is the control).
     const std = @import("std");
     const analysis = @import("../types.zig");
     const Builder = @import("builder").Builder;
@@ -100,7 +95,7 @@ test ".hblin and .phasenoise refuse a digital device type" {
     @memset(x_op, 0);
     ckt.batches[0].digital = true;
     const ctx: analysis.RunCtx = .{ .circuit = &ckt, .x_op = x_op, .probes = &.{out}, .source_node = vin, .source_branch = 0, .allocator = arena.allocator(), .scratch_allocator = a };
-    try std.testing.expectError(error.DigitalDeviceUnsupported, @import("../pss/pss.zig").run(&ctx, .{ .period = 1e-3 }));
+    try std.testing.expectError(error.DigitalDeviceUnsupported, @import("../pss/hb.zig").run(&ctx, .{ .f0 = 1e3 }));
     const lin_opts: hb_lptv.Lin.Options = .{ .f0 = 1e3, .n_harmonics = 3, .n_sidebands = 3, .sweep = .{ .f_start = 10, .f_stop = 100, .points = 1 }, .ports = &.{} };
     const pn_opts: phasenoise.Options = .{ .f0 = 1e3, .osc_node = out, .sweep = .{ .f_start = 10, .f_stop = 100, .points = 1 } };
     var n_refused: usize = 0;

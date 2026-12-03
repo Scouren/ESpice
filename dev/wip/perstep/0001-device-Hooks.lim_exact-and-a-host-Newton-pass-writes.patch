@@ -1,0 +1,115 @@
+From 699f70450108236be4b8bcfe26397a2c6479e7b1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 23:54:52 +0000
+Subject: [PATCH 1/5] device: Hooks.lim_exact, and a host Newton pass writes
+ the LTE tape
+
+Groundwork for taking an accepted point's charges from its last Newton
+stamp: `lim_exact` says whether an eval at x reads x itself (no lim cell
+differs bit for bit), and the tape is written by Newton passes too, so q_vec
+and the tape both hold that stamp's charges. ABI 40.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ src/device/abi.zig         |  8 +++++++-
+ src/device/batch.zig       |  1 +
+ src/device/batch_state.zig | 18 +++++++++++++++++-
+ src/device/sink.zig        |  7 ++++---
+ 4 files changed, 29 insertions(+), 5 deletions(-)
+
+diff --git a/src/device/abi.zig b/src/device/abi.zig
+index c697fb4..d1a7072 100644
+--- a/src/device/abi.zig
++++ b/src/device/abi.zig
+@@ -336,6 +336,11 @@ pub const Hooks = struct {
+     /// cells, so the split changes no value.
+     limit_range: ?*const fn (*anyopaque, []f64, []const f64, u32, u32) bool = null,
+     arm_limits: ?*const fn (*anyopaque) void = null,
++    /// Whether an eval at x reads x itself: limiting is off, or every lim
++    /// cell holds its unknown's value in x bit for bit. Reads the lim plane
++    /// only. The transient then takes an accepted point's charges from its
++    /// last Newton eval (`Circuit.acceptStates`).
++    lim_exact: ?*const fn (*anyopaque, []const f64) bool = null,
+     /// `update_state` over instances `[first, last)`, then `update_done`
+     /// once every range is done.
+     update_range: ?*const fn (*anyopaque, []const f64, u32, u32) ?f64 = null,
+@@ -765,7 +770,8 @@ pub const GpuPayload = struct {
+ //     names its frozen instance (#237).
+ // 39: `GpuPayload.held_initial`/`committed_initial`, the host batch's
+ //     `analog initial` latch, which resident GPU batches advance.
+-pub const abi_version: u32 = 39;
++// 40: `Hooks.lim_exact`; a host Newton pass writes the LTE tape too.
++pub const abi_version: u32 = 40;
+ 
+ /// A device type's construction entry points, exported by each device object
+ /// and by runtime-loaded `.so` devices. Every blob pointer it takes must be
+diff --git a/src/device/batch.zig b/src/device/batch.zig
+index 49d5b67..ed7b83b 100644
+--- a/src/device/batch.zig
++++ b/src/device/batch.zig
+@@ -144,6 +144,7 @@ pub fn DeviceBatch(comptime D: type) type {
+             .clear_limits = if (has_limit) St.clearLimits else null,
+             .limit_range = if (has_limit) St.limitRangeHook else null,
+             .arm_limits = if (has_limit) St.armLimits else null,
++            .lim_exact = if (has_limit) St.limExact else null,
+             .advance_iteration = if (@hasDecl(D, "advanceIteration")) St.advanceIteration else null,
+             .check_convergence = if (@hasDecl(D, "checkConvergence")) St.checkConvergence else null,
+             .predict_first_iterate = if (traits.predictsOverDeltaOld2(D)) St.predictFirstIterate else null,
+diff --git a/src/device/batch_state.zig b/src/device/batch_state.zig
+index 32798e9..69f4954 100644
+--- a/src/device/batch_state.zig
++++ b/src/device/batch_state.zig
+@@ -12,7 +12,7 @@
+ //! - `pub fn State(comptime D: type) type`, with `advanceIteration`,
+ //!   `checkConvergence`, `markInternalRows`, `predictFirstIterate`, `seedFn`,
+ //!   `seedNodeset`, `seedIc`, `markCurrentRows`, `applyLimits`,
+-//!   `limitRangeHook`, `armLimits`, `updateRange`, `updateDone`,
++//!   `limitRangeHook`, `armLimits`, `limExact`, `updateRange`, `updateDone`,
+ //!   `clearLimits`, `updateState`, `sayFn`, `statusFn`, `boundStep`,
+ //!   `stateCtl`, `setTemp`, `setHomotopy`, `setSimState`,
+ //!   `recomputePrecomputed`, `minDelay`, `nextBreakpointFn`
+@@ -164,6 +164,22 @@ pub fn State(comptime D: type) type {
+             self.lim_active = true;
+         }
+ 
++        /// `Hooks.lim_exact`: the cells `limitRange` writes, each against
++        /// its unknown in x, bit for bit; true while limiting is off.
++        pub fn limExact(ctx: *anyopaque, x: []const f64) bool {
++            const self = Batch.of(ctx);
++            if (!self.lim_active) return true;
++            const writes = comptime layout.limitWritesOf(D);
++            for (0..self.count) |id| {
++                inline for (0..n_u) |u| if (comptime layout.has(writes, u)) {
++                    const l: u64 = @bitCast(self.lim_x[id * LimMap(D).k + comptime LimMap(D).at(u)]);
++                    const xg: u64 = @bitCast(x[self.gath[id * n_u + u]]);
++                    if (l != xg) return false;
++                };
++            }
++            return true;
++        }
++
+         pub fn updateRange(ctx: *anyopaque, x: []const f64, first: u32, last: u32) ?f64 {
+             const self = Batch.of(ctx);
+             var min_reject: ?f64 = null;
+diff --git a/src/device/sink.zig b/src/device/sink.zig
+index 899951d..ba80ede 100644
+--- a/src/device/sink.zig
++++ b/src/device/sink.zig
+@@ -166,9 +166,10 @@ pub fn Sink(comptime D: type, comptime device: bool, comptime skip_const: bool,
+         pub const skip_g = skip_const and in_baseline;
+         pub const skip_c = skip_const and in_baseline;
+         pub const on_device = device;
+-        /// Newton passes leave the LTE tape alone: the transient reads it
+-        /// only after a full, charge-only or accepted-point pass.
+-        pub const skip_tape = skip_const;
++        /// Newton passes write the LTE tape too: the transient takes an
++        /// accepted point's charges from its last Newton pass when that pass
++        /// read the point itself (`Circuit.acceptStates`).
++        pub const skip_tape = false;
+ 
+         const Sk = @This();
+ 
+-- 
+2.43.0
+

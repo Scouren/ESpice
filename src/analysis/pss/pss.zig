@@ -63,6 +63,7 @@ pub const LaneOutcome = LaneError!root.Result;
 /// Private implementation access for the analysis test suite; void outside tests.
 pub const test_access = if (@import("builtin").is_test) .{
     .krylov_threshold = Shoot.krylov_threshold,
+    .gpuRefusal = gpuRefusal,
 } else {};
 
 /// Contract entry: shoot from ctx.x_op and return one period as point-major
@@ -71,7 +72,9 @@ pub const test_access = if (@import("builtin").is_test) .{
 /// `ctx.source` when that holds the card's period (`Session.linkReaders`)
 /// with no shooting of its own. A driven solve's non-convergence prints a
 /// warning and still returns the last period; an oscillator's is
-/// error.NoPeriodicSteadyState (`solve`).
+/// error.NoPeriodicSteadyState (`solve`). A circuit with a digital device
+/// fails with error.DigitalStateNotPeriodic when its digital state does not
+/// repeat at the period (`Shoot.zig`).
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     if (opts.harms != 0) if (ctx.source) |src| {
         const names = try root.probeNames(ctx, "frequency");
@@ -93,13 +96,17 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
 /// period integrations of a round run together, one lane Newton per time
 /// step (`integrateLanes`). A Krylov lane's matvecs run scalar inside its
 /// own `done`. Lane l's result lands in `out[l]`, bitwise `run` on
-/// `ctxs[l]`. Under a JFNK pin or `-Dcertify` every lane runs `run`.
-/// Asserts 1 <= `ctxs.len` <= W.
+/// `ctxs[l]`. Under a JFNK pin, `-Dcertify` or a digital device (whose
+/// periods start at `Companion.t0`, which the lane step times do not
+/// carry) every lane runs `run`. Asserts 1 <= `ctxs.len` <= W.
 pub fn runLanes(comptime W: usize, ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void {
     const g = ctxs.len;
     std.debug.assert(g >= 1 and g <= W and out.len == g);
     const pin = ctxs[0].circuit.knobs.newton.pin;
-    if (W == 1 or g == 1 or !(pin == .auto or pin == .direct) or root.Circuit.certify) {
+    const digital = for (ctxs) |c| {
+        if (hasDigital(c.circuit)) break true;
+    } else false;
+    if (W == 1 or g == 1 or !(pin == .auto or pin == .direct) or root.Circuit.certify or digital) {
         for (ctxs, out) |*c, *o| o.* = run(c, opts);
         return;
     }
@@ -236,11 +243,10 @@ fn LaneSys(comptime W: usize) type {
     return solver.lane_system.LaneSystem(W, root.Circuit, PeriodHook);
 }
 
-/// `run`'s setup, shared with the lane drivers: the refusals, names and row
-/// buffer (a spectrum's rows after the period's), then the shooting state
-/// in `shot`.
+/// `run`'s setup, shared with the lane drivers: the names and row buffer
+/// (a spectrum's rows after the period's), then the shooting state in
+/// `shot` (which refuses an autonomous digital circuit).
 fn start(ctx: *const root.RunCtx, opts: Options, shot: *Shoot, names: *[]const []const u8, data: *[]f64) !void {
-    try ctx.circuit.refuseDigital("pss");
     names.* = try root.probeNames(ctx, if (opts.harms == 0) "time" else "frequency");
     const period_len = (@as(usize, opts.n_samples) + 1) * names.len;
     data.* = try ctx.allocator.alloc(f64, period_len + @as(usize, opts.harms) * names.len);
@@ -356,6 +362,8 @@ fn integrateLanes(
     var it = L.each(m);
     while (it.next()) |l| {
         std.debug.assert(reqs[l].opts.n_samples == steps);
+        // `runLanes` keeps digital circuits, whose periods move t0, scalar.
+        std.debug.assert(shots[l].sc.start == null and shots[l].sc.t0 == 0);
         periodStart(shots[l].ckt, &shots[l].sc, reqs[l].x, reqs[l].probes, reqs[l].wave, reqs[l].opts);
     }
     var live = m;
@@ -395,8 +403,11 @@ fn integrateLanes(
 
 /// The fixed-period GPU driver has no host callbacks or stateful-charge
 /// rebase. State flips discovered during a period rerun it on the host
-/// from its unchanged start.
+/// from its unchanged start. A digital engine runs only on the host, and
+/// its periods restore their start state (`Companion.start`), which the
+/// resident state never does; it is refused first, GPU or not.
 fn gpuRefusal(ckt: *const root.Circuit) ?[]const u8 {
+    if (hasDigital(ckt)) return "digital engine";
     if (!gpu_lanes.available) return "no GPU images";
     if (ckt.vpi != null or ckt.display != null or ckt.load_check != null) return "host callbacks";
     if (ckt.minDelay() != null or ckt.has_state_q) return "stateful charge or delay";
@@ -414,6 +425,12 @@ fn gpuRefusal(ckt: *const root.Circuit) ?[]const u8 {
             return "device shooting state";
     }
     return null;
+}
+
+/// Whether a device type of `ckt` runs a digital engine (`Batch.digital`).
+fn hasDigital(ckt: *const root.Circuit) bool {
+    for (ckt.batches) |b| if (b.digital) return true;
+    return false;
 }
 
 fn gpuShots(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) LaneError!void {

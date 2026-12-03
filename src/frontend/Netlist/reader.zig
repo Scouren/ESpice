@@ -150,6 +150,8 @@ pub const Cards = struct {
     ic_cards: std.ArrayList([]const Value) = .empty,
     nodeset_cards: std.ArrayList([]const Value) = .empty,
     meas_lines: std.ArrayList([]const u8) = .empty,
+    /// `Deck.request_lines`.
+    request_lines: std.ArrayList([]const u8) = .empty,
     /// The `.wcd` card, read once the `.meas` cards it names are.
     wcd_line: ?[]const u8 = null,
     saves: std.ArrayList([]const u8) = .empty,

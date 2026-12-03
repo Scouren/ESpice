@@ -278,7 +278,9 @@ const min_samples: usize = 64;
 /// Solves HB and samples its orbit on a power-of-two grid wide enough for
 /// HB's own 2(2K+1) points and for sideband offsets up to 2M.
 /// The solve starts from the operating point `x_dc` (`mhb.dcSeed`).
-/// error.HbDidNotConverge when Newton stops short. The caller frees `wave`.
+/// error.HbDidNotConverge when Newton stops short. Every entry refuses a
+/// digital device before it gets here, as `hb.run` does. The caller frees
+/// `wave`.
 fn orbit(ckt: *root.Circuit, x_dc: []const f64, opts: HbLptv, allocator: std.mem.Allocator) !pac.Orbit {
     const n: usize = ckt.n;
     const nf = 2 * @as(usize, opts.n_harmonics) + 1;

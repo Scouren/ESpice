@@ -49,6 +49,7 @@ const net_publish = @import("net_publish.zig");
 const net_dyn = @import("net_dyn.zig");
 const net_topology = @import("net_topology.zig");
 const net_cards = @import("net_cards.zig");
+const rc_reduce = @import("rc_reduce.zig");
 const builder = @import("../Circuit.zig");
 const Builder = builder.Builder;
 
@@ -145,6 +146,10 @@ pub const NetBuilder = struct {
     /// First stamped V card's positive node and branch row, the `.op` ladder's anchor.
     source_node: u32 = GROUND,
     source_branch: u32 = GROUND,
+
+    /// `.option rcreduce`'s plan: `build` skips the cards it absorbs and
+    /// stamps its elements instead. Null stamps every card as written.
+    reduce: ?*const rc_reduce.Plan = null,
 
     /// Topology check (ngspice CKTsetup-class), indexed by row; only rows of
     /// netlist nets are `seen`. `comp` is a union-find over the DC paths
@@ -376,10 +381,17 @@ pub const NetBuilder = struct {
     /// card it cannot bind, a loop of V sources alone (VoltageSourceLoop,
     /// NonuniqueOperatingPoint) and a net no element touches
     /// (FloatingNode); records in `topology` what only an operating point
-    /// refuses, and a node with no DC path sets `needs_tran_op`.
+    /// refuses, and a node with no DC path sets `needs_tran_op`. Under a
+    /// `reduce` plan its absorbed cards are skipped and its elements stamped
+    /// after the cards.
     pub fn build(self: *NetBuilder) !void {
         for ("vlifhwkabcdegjmnopqrstuxyz") |c| for (self.nl.bucket(c)) |e| {
+            if (self.reduce) |plan| if (plan.absorbed[e.index()]) continue;
             const dev = self.nl.device(e);
+            net_card.addDevice(self, dev) catch |err| return self.failed(dev, err);
+        };
+        if (self.reduce) |plan| for (0..plan.count()) |k| {
+            const dev = plan.view(@intCast(k));
             net_card.addDevice(self, dev) catch |err| return self.failed(dev, err);
         };
         try net_branches.resolveDeferred(self);

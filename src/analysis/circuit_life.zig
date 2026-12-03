@@ -18,6 +18,9 @@
 //! - `pub fn storeState(self: *const Circuit, saved: SavedState) void`
 //! - `pub fn restoreState(self: *Circuit, saved: SavedState) void`
 //! - `pub fn refuseDigital(self: *const Circuit, analysis: []const u8) error{DigitalDeviceUnsupported}!void`
+//! - `pub fn digitalReason(analysis: []const u8) []const u8`
+//! - `pub const digital_linearized`
+//! - `pub fn warnDigitalLinearized(self: *const Circuit, analysis: []const u8) bool`
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -165,14 +168,56 @@ pub fn restoreState(self: *Circuit, saved: SavedState) void {
 }
 
 /// Fails with `error.DigitalDeviceUnsupported` when a device type runs a
-/// digital engine (`Batch.digital`), for an analysis that rewinds time (pss,
-/// qpss, hb, envelope): a committed digital time cannot move back. A warning
-/// names the analysis and the type.
+/// digital engine (`Batch.digital`), for an analysis that cannot advance
+/// one in time order. A warning names the analysis, the type and
+/// `digitalReason(analysis)`. Shooting `.pss` (driven) and `.envelope`
+/// accept digital devices: they rewind by restoring saved device state.
 pub fn refuseDigital(self: *const Circuit, analysis: []const u8) error{DigitalDeviceUnsupported}!void {
     for (self.batches) |b| if (b.digital) {
-        std.log.warn("{s}: device type '{s}' holds digital state, whose time cannot rewind", .{ analysis, b.type_name });
+        std.log.warn("{s}: device type '{s}' runs a digital engine, refused: {s}", .{ analysis, b.type_name, digitalReason(analysis) });
         return error.DigitalDeviceUnsupported;
     };
+}
+
+/// Why `analysis` refuses a digital engine, one sentence: harmonic balance
+/// ("hb") and its small-signal analyses ("hbac", "hbxf", "hbnoise",
+/// "hblin", "phasenoise") evaluate unordered time samples,
+/// multi-tone HB and `.qpss` have two time axes, and an autonomous `.pss`
+/// starts up over periods that each restart at t = 0. Any other name gets
+/// the general reason.
+pub fn digitalReason(analysis: []const u8) []const u8 {
+    const hb = "harmonic balance evaluates every time sample of the period from one device state, and a digital engine advances only in time order";
+    const reasons = std.StaticStringMap([]const u8).initComptime(.{
+        .{ "hb", hb },
+        .{ "hbac", hb },
+        .{ "hbxf", hb },
+        .{ "hbnoise", hb },
+        .{ "hblin", hb },
+        .{ "phasenoise", hb },
+        .{ "multi-tone hb", "a quasi-periodic solution has two time axes, so there is no single time order to advance a digital engine along" },
+        .{ "qpss", "a quasi-periodic solution has two time axes, so there is no single time order to advance a digital engine along" },
+        .{ "pss oscillator", "an oscillator's start-up integrates its guess periods each from t = 0, which a committed digital time cannot follow" },
+    });
+    return reasons.get(analysis) orelse "the analysis rewinds time, and a committed digital time cannot move back";
+}
+
+/// What `.pac`, `.pxf` and `.pnoise` do with a digital engine, one
+/// sentence. In any analysis but a transient a D2A bridge stamps
+/// g·(V - level) with g = 1/rout at every driven level (gz only when
+/// released), so its linearization is that conductance, and a small signal
+/// that would move an edge in time reaches nothing.
+pub const digital_linearized = "its outputs are linearized as their output conductance, so no small signal passes through its logic";
+
+/// Logs one warning per device type that runs a digital engine, naming
+/// `analysis`, the type and `digital_linearized`; returns whether it
+/// logged. The periodic small-signal analyses call it: they accept one.
+pub fn warnDigitalLinearized(self: *const Circuit, analysis: []const u8) bool {
+    var warned = false;
+    for (self.batches) |b| if (b.digital) {
+        std.log.warn("{s}: device type '{s}' runs a digital engine: {s}", .{ analysis, b.type_name, digital_linearized });
+        warned = true;
+    };
+    return warned;
 }
 
 // ---- private ----

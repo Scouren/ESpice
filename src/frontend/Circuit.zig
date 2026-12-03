@@ -14,6 +14,7 @@
 //! Contents:
 //! - `pub const spice`
 //! - `pub const NetBuilder`
+//! - `pub const rc_reduce`
 //! - `pub const test_access`
 //! - `pub const Options = struct`
 //! - `pub const Bound = struct`
@@ -58,11 +59,14 @@ const net_dyn = @import("Circuit/net_dyn.zig");
 const net_publish = @import("Circuit/net_publish.zig");
 const net_card = @import("Circuit/net_card.zig");
 const net_branches = @import("Circuit/net_branches.zig");
+const reduction = @import("Circuit/rc_reduce.zig");
 
 /// SPICE letter/LEVEL dispatch, re-exported for the frontend tests.
 pub const spice = devices;
 /// The card pass (net_builder.zig).
 pub const NetBuilder = net_builder.NetBuilder;
+/// `.option rcreduce`: TICER reduction of the RC networks (rc_reduce.zig).
+pub const rc_reduce = reduction;
 /// The circuit under construction, which this card pass fills: the device
 /// module's (device/Builder.zig).
 pub const Builder = device.Builder;
@@ -95,10 +99,13 @@ pub const test_access = if (@import("builtin").is_test) .{
 } else {};
 
 /// The deck's `.options` a model card reads as it is derived, before the
-/// pattern freezes (`Builder.nom_temp_c`, `Builder.tol`).
+/// pattern freezes (`Builder.nom_temp_c`, `Builder.tol`), and
+/// `.option rcreduce`'s plan (`NetBuilder.reduce`), which must outlive
+/// `bind`'s call.
 pub const Options = struct {
     nom_temp_c: f64 = 27.0,
     tol: numerics.Tolerances = .{},
+    reduce: ?*const rc_reduce.Plan = null,
 };
 
 /// What `bind` returns: the frozen circuit and the card pass that built it.
@@ -127,6 +134,7 @@ pub fn bind(lib: *const Library, sim_arena: Allocator, parse_arena: Allocator, n
     b.tol = options.tol;
     const nets = try parse_arena.create(NetBuilder);
     nets.* = try .init(parse_arena, b, nl.*);
+    nets.reduce = options.reduce;
     try nets.build();
 
     // The card table outlives the Builder; its names live on the parse arena.
@@ -158,4 +166,5 @@ test {
     _ = net_filters;
     _ = net_waves;
     _ = net_cards;
+    _ = reduction;
 }

@@ -22,6 +22,7 @@
 //! - `pub fn commitStates(self: *const Circuit, x: []const f64) ?f64`
 //! - `pub fn stateCtl(self: *Circuit, sop: StateCtlOp) bool`
 //! - `pub fn minDelay`, `pub fn boundStep`, `pub fn nextBreakpoint`
+//! - `pub const BreakSplit = struct`, `pub fn nextBreakpointSplit(self: *const Circuit, t: f64) BreakSplit`
 //! - `pub fn setCircuitTemp(self: *Circuit, temp_c: f32) !void`
 //! - `pub fn setHomotopy(self: *Circuit, gmin: f64, source_scale: f64) void`
 //! - `pub fn paramsMoved(self: *Circuit) void`
@@ -42,6 +43,16 @@ const Display = @import("Circuit.zig").Display;
 const host_walks = @import("host_walks.zig");
 const direct = @import("solver").direct;
 const Temper = @import("core").Temper;
+
+/// `nextBreakpointSplit`'s two answers, in seconds, inf for none.
+pub const BreakSplit = struct {
+    /// The earliest analog batch breakpoint or VPI forced time.
+    hard: f64,
+    /// The earliest breakpoint of a digital batch (`Batch.digital`): an
+    /// event tick or an output ramp's end, where the bridge's output is
+    /// continuous and only its slope changes.
+    digital: f64,
+};
 
 /// Tells the circuit that the next `applyLimits` or `stateCtl(.query)` is
 /// followed by `eval` (or, with `charge`, `evalQ`) at `x` and `t`, with
@@ -201,16 +212,30 @@ pub fn boundStep(self: *const Circuit) ?f64 {
 }
 
 /// Returns the earliest device breakpoint or VPI forced time (LRM 12.31.3
-/// acbAbsTime/acbElapsedTime) after `t`, or null.
+/// acbAbsTime/acbElapsedTime) after `t`, or null: the earlier half of
+/// `nextBreakpointSplit`.
 pub fn nextBreakpoint(self: *const Circuit, t: f64) ?f64 {
-    var best = std.math.inf(f64);
+    const sp = nextBreakpointSplit(self, t);
+    const best = @min(sp.hard, sp.digital);
+    return if (best == std.math.inf(f64)) null else best;
+}
+
+/// The earliest breakpoint after `t` of the analog batches and VPI, and
+/// that of the digital batches, apart, so the transient can tell a time
+/// only digital batches set (`Sim.nextBp`). Each hook is asked once, in
+/// batch order, as `nextBreakpoint` always did.
+pub fn nextBreakpointSplit(self: *const Circuit, t: f64) BreakSplit {
+    var sp: BreakSplit = .{ .hard = std.math.inf(f64), .digital = std.math.inf(f64) };
     for (self.batches) |b| if (b.hooks.next_breakpoint) |f| {
-        if (f(b.ctx, t)) |bp| best = @min(best, bp);
+        if (f(b.ctx, t)) |bp| {
+            if (b.digital) sp.digital = @min(sp.digital, bp) else sp.hard = @min(sp.hard, bp);
+        }
     };
     if (self.vpi) |v| if (v.next_forced(v.ctx, t)) |f| {
-        best = @min(best, f);
+        sp.hard = @min(sp.hard, f);
     };
-    return if (best == std.math.inf(f64)) null else best;
+    assert(!std.math.isNan(sp.hard) and !std.math.isNan(sp.digital));
+    return sp;
 }
 
 /// Installs a circuit temperature in degrees Celsius, and the parameters

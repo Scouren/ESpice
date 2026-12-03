@@ -113,9 +113,9 @@ const krylov_max_restarts: u32 = 20;
 /// `.ac` applies it) on sideband 0, read at `opts.out_node`. Point-major
 /// complex rows (frequency, tf_h{-M}..tf_h{+M}), (re, im) per variable. An
 /// unconverged PSS says so in the plot name and in a warning rather than
-/// failing.
+/// failing. A digital device type logs `circuit_life.digital_linearized`.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    try ctx.circuit.refuseDigital("pac");
+    _ = ctx.circuit.warnDigitalLinearized("pac");
     const scratch = ctx.scratch_allocator;
     const lin = try settle(ctx.circuit, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);

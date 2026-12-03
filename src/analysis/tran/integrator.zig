@@ -138,15 +138,16 @@ pub fn coeffs(method: Method, dt: f64, dt_prev: f64, xmu: f64) Coeffs {
                 .ag2 = r * r / ((1.0 + r) * dt),
             };
         },
-        .gear_3, .gear_4, .gear_5, .gear_6 => unreachable,
+        .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => unreachable,
     };
 }
 
-/// Returns the integration order of `method`: BE 1, trap 2, gear_k k.
+/// Returns the integration order of `method`: BE 1, trap and trbdf2 2,
+/// gear_k k.
 pub fn order(method: Method) u8 {
     const k: u8 = switch (method) {
         .backward_euler => 1,
-        .trapezoidal, .gear_2 => 2,
+        .trapezoidal, .gear_2, .trbdf2 => 2,
         .gear_3 => 3,
         .gear_4 => 4,
         .gear_5 => 5,
@@ -167,7 +168,7 @@ pub fn gear(k: u8) Method {
 }
 
 /// Returns the most an accepted step at `method` may grow the next one, as
-/// a ratio. Orders 1 and 2 keep ngspice's 2 (dctran.c). Variable-step BDF-k
+/// a ratio. Orders 1 and 2 keep ngspice's 2 (dctran.c), trbdf2 too. Variable-step BDF-k
 /// is zero-stable under a constant step ratio only below 2.414, 1.618,
 /// 1.280, 1.127 and 1.044 for k = 2..6 (Grigorieff; the thresholds
 /// re-measured with a y' = 0 march), and a run of capped growth is such a
@@ -176,7 +177,7 @@ pub fn gear(k: u8) Method {
 /// factor, and promotion waits k + 1 steps at one order.
 pub fn maxGrowth(method: Method) f64 {
     return switch (method) {
-        .backward_euler, .trapezoidal, .gear_2 => 2,
+        .backward_euler, .trapezoidal, .gear_2, .trbdf2 => 2,
         .gear_3 => 1.5,
         .gear_4 => 1.2,
         .gear_5 => 1.1,
@@ -273,6 +274,7 @@ pub fn lteCoeff(method: Method) f64 {
         .gear_4 => 0.096,
         .gear_5 => 0.07299270073,
         .gear_6 => 0.05830903790,
+        .trbdf2 => unreachable, // `trbdf2.stepBound` reads its own estimate
     };
 }
 
@@ -311,7 +313,7 @@ pub fn companionAt(
     switch (method) {
         .backward_euler => {},
         .trapezoidal => assert(i_prev.len >= out.len),
-        .gear_2, .gear_3, .gear_4, .gear_5, .gear_6 => assert(q2.len >= out.len),
+        .gear_2, .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => assert(q2.len >= out.len),
     }
     var j: usize = 0;
     while (j + W <= out.len) : (j += W) companionLane(W, method, accumulate, j, out, q0, q1, q2, i_prev, c);
@@ -448,7 +450,7 @@ pub fn diagnoseBound(method: Method, cur_method: Method, q: []const []const f64,
         .backward_euler => d,
         .trapezoidal => d - c.ag1 * hit.i_prev,
         .gear_2 => d - c.ag2 * (hit.q[1] - hit.q[2]),
-        .gear_3, .gear_4, .gear_5, .gear_6 => d - g[j],
+        .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => d - g[j],
     };
     hit.current_tol = lte.abstol + lte.reltol * @max(@abs(hit.i_new), @abs(hit.i_prev));
     hit.charge_tol = lte.reltol * @max(@max(@abs(hit.q[0]), @abs(hit.q[1])), lte.chgtol) / (if (high) dts[0] else lte.dt);
@@ -491,9 +493,9 @@ pub fn stepBound(comptime w: usize, method: Method, cur_method: Method, q: [4][]
     const min_del = switch (method) {
         inline .backward_euler, .trapezoidal, .gear_2 => |m| switch (cur_method) {
             inline .backward_euler, .trapezoidal, .gear_2 => |cm| minDel(w, m, cm, q, i_prev, c, lte),
-            .gear_3, .gear_4, .gear_5, .gear_6 => unreachable,
+            .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => unreachable,
         },
-        .gear_3, .gear_4, .gear_5, .gear_6 => unreachable,
+        .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => unreachable,
     };
     // sqrt is monotone, so one sqrt of the min equals the min of the sqrts.
     return if (method == .backward_euler) min_del else @sqrt(min_del);
@@ -532,9 +534,10 @@ pub fn stepBoundMin(comptime w: usize, method: Method, cur_method: Method, q: [4
     return switch (method) {
         inline .backward_euler, .trapezoidal, .gear_2 => |m| switch (cur_method) {
             inline .backward_euler, .trapezoidal, .gear_2 => |cm| minDel(w, m, cm, q, i_prev, c, lte),
-            .gear_3, .gear_4, .gear_5, .gear_6 => unreachable,
+            .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => unreachable,
         },
-        .gear_3, .gear_4, .gear_5, .gear_6 => unreachable,
+        // `trbdf2.stepBound` reads its own estimate.
+        .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => unreachable,
     };
 }
 
@@ -568,7 +571,7 @@ fn stepBoundGearMin(comptime lanes: bool, method: Method, cur_method: Method, q:
             .backward_euler => d,
             .trapezoidal => d - c.ag1 * ip,
             .gear_2 => d - c.ag2 * (qp - q[2][j]),
-            .gear_3, .gear_4, .gear_5, .gear_6 => d - g[j],
+            .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => d - g[j],
         };
         const volttol = lte.abstol + lte.reltol * @max(@abs(i_new), @abs(ip));
         const chargetol = lte.reltol * @max(@max(@abs(qc), @abs(qp)), lte.chgtol) / dts[0];
@@ -616,7 +619,7 @@ inline fn companionLane(
         .trapezoidal => base - @as(V, @splat(c.ag1)) * @as(V, i_prev[j..][0..w].*),
         .gear_2 => base - @as(V, @splat(c.ag2)) * (b - @as(V, q2[j..][0..w].*)),
         .backward_euler => base,
-        .gear_3, .gear_4, .gear_5, .gear_6 => base - @as(V, q2[j..][0..w].*),
+        .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => base - @as(V, q2[j..][0..w].*),
     };
 }
 
@@ -682,7 +685,7 @@ fn minDel(comptime w: usize, comptime method: Method, comptime cur_method: Metho
             .trapezoidal => av * (qc - qp) - a1 * ip,
             .gear_2 => av * (qc - qp) - a2 * (qp - qp2),
             .backward_euler => av * (qc - qp),
-            .gear_3, .gear_4, .gear_5, .gear_6 => comptime unreachable,
+            .gear_3, .gear_4, .gear_5, .gear_6, .trbdf2 => comptime unreachable,
         };
         const volttol = abstol + reltol * maxNoNan(w, @abs(i_new), @abs(ip));
         const chargetol = reltol * maxNoNan(w, maxNoNan(w, @abs(qc), @abs(qp)), chgtol) / dt;

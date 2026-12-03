@@ -35,9 +35,10 @@ pub const NoiseSource = root.NoiseSource;
 
 /// Contract entry: device noise sources at ctx.x_op, LPTV sweep. Point-major
 /// rows (frequency, pnoise_density); an unconverged PSS says so in the plot
-/// name rather than failing.
+/// name rather than failing. A digital device type logs
+/// `circuit_life.digital_linearized`.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    try ctx.circuit.refuseDigital("pnoise");
+    _ = ctx.circuit.warnDigitalLinearized("pnoise");
     const scratch = ctx.scratch_allocator;
     const srcs = try ctx.circuit.collectNoiseSources(ctx.x_op, scratch);
     defer scratch.free(srcs);

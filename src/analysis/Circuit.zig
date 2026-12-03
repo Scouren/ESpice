@@ -22,6 +22,7 @@
 //!   methods and members: `certify`, `SavedState`, `instantiate`,
 //!   `instantiateMove`, `fromSnapshot`, `fromSnapshotMove`, `deinit`,
 //!   `release`, `saveState`, `storeState`, `restoreState`, `refuseDigital`,
+//!   `warnDigitalLinearized`,
 //!   `evalFollows`, `evalFollowsFirst`, `applyLimits`, `seedIc`,
 //!   `seedNodesets`, `seedJunctions`, `clearLimits`, `beginSolve`,
 //!   `advanceIteration`, `predictFirstIterate`, `checkConvergence`,
@@ -296,6 +297,7 @@ pub const Circuit = struct {
     pub const storeState = circuit_life.storeState;
     pub const restoreState = circuit_life.restoreState;
     pub const refuseDigital = circuit_life.refuseDigital;
+    pub const warnDigitalLinearized = circuit_life.warnDigitalLinearized;
     /// Device-state walks (`circuit_devices.zig`).
     pub const evalFollows = circuit_devices.evalFollows;
     pub const evalFollowsFirst = circuit_devices.evalFollowsFirst;

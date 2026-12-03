@@ -27,6 +27,10 @@ pub const Ws = struct {
     buf: []u32,
     /// Words handed out, from the front of `buf`.
     used: usize = 0,
+    /// Adjacency words the orderings read so far (`amd.zig`, `nd.zig`): a
+    /// deterministic work count for comparing their cost. No result
+    /// depends on it.
+    ops: u64 = 0,
 
     /// Borrows `buf`, which must outlive every slice handed out.
     pub fn init(buf: []u32) Ws {

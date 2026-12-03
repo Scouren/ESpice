@@ -422,6 +422,11 @@ pub const Deck = struct {
     /// HSPICE's `.probe lx7(m1)` and Spectre's `save m1:gm` ones (`isOpVar`),
     /// lowercased, `.save all` or not.
     opvar_saves: []const []const u8 = &.{},
+    /// The lowered lines of the output cards ESPice does not act on
+    /// (`.print`, `.plot`, `.probe`, `.graph` and the rest of `Card.ignored`)
+    /// and of the `.meas`-class cards, for the nets and cards they name:
+    /// `.option rcreduce` keeps those (Circuit/rc_reduce.zig).
+    request_lines: []const []const u8 = &.{},
     foreign: []const Foreign,
     /// `.options vpi="app.so"` paths as written (relative to the deck): VPI
     /// applications to load (LRM 12.33, #197).

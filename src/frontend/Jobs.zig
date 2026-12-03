@@ -395,7 +395,17 @@ fn buildOne(lib: *const device.Library, sim_arena: Allocator, parse_arena: Alloc
     try netlist.temper_slots.setTemp(nl, parse_arena, &stack, temp_c);
     // `.options tnom` is a model-card default (b4set.c:1950): models read it
     // as they are derived, before the pattern freezes.
-    const bound = try builder.bind(lib, sim_arena, parse_arena, nl, .{ .nom_temp_c = deck_opts.tnom_c, .tol = deck_opts.tol });
+    // `.option rcreduce`: the plan lives on `parse_arena`, as the card pass does.
+    var reduce: ?*const builder.rc_reduce.Plan = null;
+    if (deck_opts.rcreduce > 0) {
+        const decision = try builder.rc_reduce.decide(parse_arena, nl, deck_opts.rcreduce);
+        var line: [512]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&line);
+        builder.rc_reduce.writeNote(&w, decision, deck_opts.rcreduce) catch {};
+        if (!@import("builtin").is_test) std.debug.print("{s}", .{w.buffered()});
+        if (decision == .on) reduce = &(try parse_arena.dupe(builder.rc_reduce.Plan, &.{decision.on}))[0];
+    }
+    const bound = try builder.bind(lib, sim_arena, parse_arena, nl, .{ .nom_temp_c = deck_opts.tnom_c, .tol = deck_opts.tol, .reduce = reduce });
     return plan(lib, sim_arena, parse_arena, nl, &bound, deck_opts, run);
 }
 
@@ -549,6 +559,7 @@ test {
     _ = @import("tests/prepared.zig");
     _ = @import("tests/models.zig");
     _ = @import("tests/variants.zig");
+    _ = @import("tests/rcreduce.zig");
     _ = variants;
     _ = analyses;
     _ = mosra;

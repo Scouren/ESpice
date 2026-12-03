@@ -3,14 +3,17 @@
 //! point out. Each outer step skips `periods_per_step` carrier periods with
 //! coarse trapezoid steps, then resolves the last period finely to extract
 //! each probe's peak and RMS. The outer step halves when the envelope moves
-//! more than envelope_reltol and doubles below a quarter of it.
+//! more than envelope_reltol and doubles below a quarter of it. Time only
+//! moves forward except at a rejected outer step, which restores the device
+//! state saved at its start, so a digital engine (`Batch.digital`) rewinds
+//! with it.
 //! Cites: Verilog-AMS LRM §9.10 (`$abstime`).
 //!
 //! Contents:
 //! - `pub const Options = core.query.Envelope`
 //! - `pub const plotname: []const u8`, `pub const scale: []const u8`
 //! - `pub const maxPoints = core.validate.envelopeMaxPoints`
-//! - `pub const test_access`
+//! - `pub const test_access` (tests only: `stepCount`, `forced_rejections`)
 //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
 
 const std = @import("std");
@@ -31,10 +34,17 @@ pub const plotname = "Envelope Analysis";
 /// The scale column's name, column 0 of every row `run` publishes.
 pub const scale = "time";
 
-/// Private implementation access for the analysis test suite.
-pub const test_access = if (@import("builtin").is_test) .{
-    .stepCount = stepCount,
-} else {};
+/// Private implementation access for the test suites, and the outer-step
+/// rejection a test forces; empty outside tests.
+pub const test_access = if (@import("builtin").is_test) struct {
+    pub const stepCount = envelope.stepCount;
+    /// Outer steps still to reject after they completed, as if a Newton
+    /// had failed: only a step longer than `min_periods_per_step`, so the
+    /// retry is shorter and the run still ends. One query at a time.
+    pub var forced_rejections: u32 = 0;
+} else struct {};
+
+const envelope = @This();
 
 /// Trapezoidal charge history carried across every envelope step, coarse and
 /// fine alike (trapezoid is one-step, so dt may change between them).
@@ -48,12 +58,9 @@ const peak_floor = 1e-15;
 
 /// Returns the envelope-follow from ctx.x_op as point-major rows (time, peak
 /// and rms per probe) in `ctx.allocator`. Fails with
-/// error.DigitalDeviceUnsupported for a deck with a digital device, since a
-/// rejected outer step rewinds time, and error.EnvelopeDidNotConverge when
-/// a step fails at `min_periods_per_step` or `max_outer_steps` runs out
-/// before t_stop.
+/// error.EnvelopeDidNotConverge when a step fails at `min_periods_per_step`
+/// or `max_outer_steps` runs out before t_stop.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    try ctx.circuit.refuseDigital("envelope");
     const a = ctx.allocator;
     const scratch = ctx.scratch_allocator;
     const x = try scratch.dupe(f64, ctx.x_op);
@@ -195,9 +202,16 @@ fn simulate(
                 sq.* += v * v;
             }
         }
+        if (comptime @import("builtin").is_test) {
+            if (ok and test_access.forced_rejections != 0 and periods_per_step > options.min_periods_per_step) {
+                test_access.forced_rejections -= 1;
+                ok = false;
+            }
+        }
 
         if (!ok) {
             // The outer step was too aggressive: restore and retry shorter.
+            // The devices rewind with x, a digital engine's time included.
             num.copySimd(x, x_outer_save);
             ckt.restoreState(outer_state);
             if (trap) |tr| {

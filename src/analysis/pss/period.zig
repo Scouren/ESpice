@@ -1,8 +1,10 @@
 //! One shooting period: a start state x0 and a fixed step count in, x(T)
 //! out by fixed-step trapezoid, with each step's Newton on the trapezoid
 //! companion, the device commits, and (when asked) one wave row per step.
-//! The lane drivers in pss.zig run the same start, hook and accept per lane
-//! around a lane Newton.
+//! A circuit with a digital engine (`Batch.digital`) restores the device
+//! state every period starts from (`Companion.start`) first, since a
+//! committed digital time only moves forward. The lane drivers in pss.zig
+//! run the same start, hook and accept per lane around a lane Newton.
 //! Cites: Verilog-A LRM §4.6.1 (sources follow their waveform only in the
 //! transient phase).
 //!
@@ -28,7 +30,8 @@ const root = @import("../types.zig");
 const integrator = @import("../tran/integrator.zig");
 const Options = @import("core").query.Pss;
 
-/// Trapezoidal companion state, reused across every period integration.
+/// Trapezoidal companion state, reused across every period integration,
+/// and where each period starts.
 pub const Companion = struct {
     /// q at the previous accepted step.
     q_prev: []f64,
@@ -41,6 +44,14 @@ pub const Companion = struct {
     /// Each unknown's zero-charge island at the period's start
     /// (`markIslands`), n long; `periodStart`'s scratch.
     island: []u32,
+    /// The device state every period starts from, restored by
+    /// `periodStart`; null leaves the state the last period committed.
+    /// Set for a circuit with a digital engine, whose time must restart
+    /// with each period's.
+    start: ?root.Circuit.SavedState = null,
+    /// The time of a period's first sample: 0, or the period itself for the
+    /// period that continues a converged one (`Shoot`'s digital check).
+    t0: f64 = 0,
 };
 
 /// Newton hook for one fixed step: residual adds
@@ -50,10 +61,11 @@ pub const PeriodHook = integrator.Hook(.trapezoidal);
 /// `markIslands`' mark for an unknown in no zero-charge island.
 pub const no_island: u32 = std.math.maxInt(u32);
 
-/// Integrates x in place over [0, T] in n_samples trapezoid steps, the
-/// sources at `t_origin` plus t. A non-empty `wave` receives n_samples+1
-/// point-major rows [t, v(probes)...] of stride 1 + probes.len, t from the
-/// period's start. Returns false on the first step whose Newton fails.
+/// Integrates x in place over [t0, t0 + T] (`sc.t0`) in n_samples
+/// trapezoid steps, the sources at `t_origin` plus t. A non-empty `wave`
+/// receives n_samples+1 point-major rows [t, v(probes)...] of stride
+/// 1 + probes.len, t from the period's start plus `sc.t0`. Returns false
+/// on the first step whose Newton fails.
 pub fn integrateOnePeriod(
     ckt: *root.Circuit,
     ws: *converger.Workspace,
@@ -67,7 +79,8 @@ pub fn integrateOnePeriod(
     const dt = options.period / @as(f64, @floatFromInt(steps));
     periodStart(ckt, sc, x, probes, wave, options);
     for (0..steps) |k| {
-        const t = stepTime(options, k);
+        // 0 + t is t: a period at t0 = 0 steps at exactly `stepTime`.
+        const t = sc.t0 + stepTime(options, k);
         const t_sim = options.t_origin + t;
         const hook = periodHook(sc, 2.0 / dt, ckt.has_charge);
         ckt.setSimState(.{ .t = t_sim, .dt = dt, .kind = .tran });
@@ -80,16 +93,20 @@ pub fn integrateOnePeriod(
     return true;
 }
 
-/// `integrateOnePeriod`'s start: the transient-phase sim state at
-/// `t_origin`, the trapezoid seam state at x, and the t = 0 wave row.
+/// `integrateOnePeriod`'s start: the device state `sc.start`, the
+/// transient-phase sim state at `t_origin` + `sc.t0`, the trapezoid seam
+/// state at x, and the first wave row.
 pub fn periodStart(ckt: *root.Circuit, sc: *Companion, x: []const f64, probes: []const u32, wave: []f64, options: Options) void {
     const n: usize = ckt.n;
     const dt = options.period / @as(f64, @floatFromInt(options.n_samples));
+    std.debug.assert(sc.t0 >= 0);
+    std.debug.assert(sc.t0 == 0 or sc.start != null); // Only a digital check moves t0.
+    if (sc.start) |saved| ckt.restoreState(saved);
     // Sources follow their waveform only under `analysis("tran")` (§4.6.1),
     // so every evaluated point declares the transient phase.
-    ckt.setSimState(.{ .t = options.t_origin, .dt = dt, .kind = .tran });
+    ckt.setSimState(.{ .t = options.t_origin + sc.t0, .dt = dt, .kind = .tran });
     if (ckt.has_charge) {
-        ckt.eval(x, options.t_origin);
+        ckt.eval(x, options.t_origin + sc.t0);
         num.copySimd(sc.q_prev[0..n], ckt.q_vec[0..n]);
         // Carry the trapezoid state across the period seam: a converged step
         // leaves i_prev = -f(x), so at x0 it is -rhs. A zero seed loses
@@ -102,7 +119,7 @@ pub fn periodStart(ckt: *root.Circuit, sc: *Companion, x: []const f64, probes: [
     }
     if (wave.len != 0) {
         const row = wave[0 .. 1 + probes.len];
-        row[0] = 0;
+        row[0] = sc.t0;
         for (probes, 0..) |node, p| row[1 + p] = x[node];
     }
 }

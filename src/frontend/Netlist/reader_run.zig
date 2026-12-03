@@ -210,6 +210,7 @@ pub fn run(arena: Allocator, deck: *const Ast, live_params: []const []const u8) 
             .nodeset = try nodeValues(arena, r.deck.nodeset_cards.items, nets),
             .saves = if (r.deck.save_all) &.{} else r.deck.saves.items,
             .opvar_saves = r.deck.opvar_saves.items,
+            .request_lines = r.deck.request_lines.items,
             .foreign = r.decl.foreign.items,
             .vpi_apps = r.deck.vpi_apps.items,
             .soa_file = r.deck.soa_file,

@@ -1,0 +1,2558 @@
+From d71939ceff5f231527623dd814b7815692eeeef8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 23:54:52 +0000
+Subject: [PATCH 3/5] tran: one-solve linear steps, accepted charges from the
+ last Newton stamp, staged A, .options iter1tol
+
+- converger.OneSolve: a transient whose every batch is constant-Jacobian or
+  an affine source, with no limiting, state, convergence or load test,
+  bypass, digital type, VPI, GPU or device LU, accepts x1 after one solve:
+  the bits the two-iteration solve publishes. Debug builds run the skipped
+  iteration and panic unless it would accept with the factor skipped.
+- Circuit.acceptStates takes q_vec and the tapes of the last host Newton
+  stamp when it was at the staged x bit for bit and read no limited copy
+  (newton_q); Debug builds check them against a fresh charge pass.
+- tran's Newton matrix goes through direct.Solver.stageCombined (one pass).
+- .options iter1tol (off by default): accept the first iterate when its
+  delta score is at most the value; within Newton tolerance, opt-in.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ docs/using/reference.md                       |   5 +-
+ src/analysis/Circuit.zig                      |  58 +-
+ src/analysis/certify.zig                      |  13 +-
+ src/analysis/circuit_devices.zig              |  67 +-
+ src/analysis/circuit_life.zig                 |   2 +-
+ src/analysis/root.zig                         |   1 +
+ .../perstep.assets/bench_ngspice_mosamp.sp    |  56 ++
+ .../scaling_inverter_chain_256.sp             | 783 ++++++++++++++++++
+ .../tests/perstep.assets/vacask_ring.sp       | 581 +++++++++++++
+ src/analysis/tests/perstep.zig                | 392 +++++++++
+ src/analysis/tran/Sim.zig                     |   4 +-
+ src/analysis/tran/integrator.zig              |  12 +-
+ src/analysis/tran/sim_init.zig                |  43 +-
+ src/core/numerics.zig                         |   7 +
+ src/core/validate.zig                         |   4 +-
+ src/frontend/analysis_options.zig             |   8 +-
+ src/frontend/tests/prepared.zig               |  17 +
+ src/solver/converger.zig                      |  84 +-
+ 18 files changed, 2120 insertions(+), 17 deletions(-)
+ create mode 100644 src/analysis/tests/perstep.assets/bench_ngspice_mosamp.sp
+ create mode 100644 src/analysis/tests/perstep.assets/scaling_inverter_chain_256.sp
+ create mode 100644 src/analysis/tests/perstep.assets/vacask_ring.sp
+ create mode 100644 src/analysis/tests/perstep.zig
+
+diff --git a/docs/using/reference.md b/docs/using/reference.md
+index a10d135..e9c7391 100644
+--- a/docs/using/reference.md
++++ b/docs/using/reference.md
+@@ -187,6 +187,7 @@ against each `.option search='dir'`. Includes nest up to 32 levels.
+ | `gmin` (`gmindc`) | 1e-12 | conductance added across junctions, S |
+ | `itl1`, `itl2`, `itl4` | 100, 50, 10 | Newton iteration limits: operating point, DC sweep point, transient step |
+ | `trtol` | 7 | transient truncation-error factor |
++| `iter1tol` | 0 (off) | ESPice only: a transient Newton solve accepts its first iterate, without the second solve, when that iterate's update is at most this fraction of the convergence tolerance (the largest \|dx\| / (`reltol`·\|x\| + `vntol`, or `abstol` on a current)), no device limited it and no device runs its own convergence test; 0 to below 1. Moves results within the Newton tolerance; ngspice always solves a second iterate |
+ | `method` | `trap` | `trap` (`trapezoidal`) or `gear` (`bdf`) |
+ | `maxord` | 2 | integration order cap; `maxord=1` is backward Euler under `trap` or `gear`, and nothing runs above order 2 (as ngspice) |
+ | `xmu` | 0.5 | trapezoidal damping, 0 to 0.5 (0 is backward Euler) |
+@@ -206,7 +207,9 @@ against each `.option search='dir'`. Includes nest up to 32 levels.
+ | `soalimits` | | `"file.json"`: SOA limits for the models whose cards state none ([analyses](analyses.md#soa)) |
+ 
+ `reltol` and `trtol` must be positive; a zero or negative value fails at its
+-card. `abstol`, `vntol` and `chgtol` may be 0, as in ngspice.
++card. `abstol`, `vntol` and `chgtol` may be 0, as in ngspice. `iter1tol`
++outside [0, 1) fails at its card; it acts on the scalar CPU transient only
++(not on lane batches, a GPU context, a device LU or a VPI application).
+ 
+ Other names are ignored, with one warning each.
+ 
+diff --git a/src/analysis/Circuit.zig b/src/analysis/Circuit.zig
+index 525dbc1..34f8d58 100644
+--- a/src/analysis/Circuit.zig
++++ b/src/analysis/Circuit.zig
+@@ -35,7 +35,7 @@
+ //!   `detachGpu`, `checkpoint`, `bindPlanes`, `ownPlanes`, `qTapeLen`,
+ //!   `markCurrentRowsOf`, `snapshotQTape`, `eval`, `clearPlanes`, `evalQ`,
+ //!   `linearize`, `linearizeAc`, `acDyn`, `addAcDynDense`, `evalNewton`,
+-//!   `evalNewtonGC`, `newtonGC`, `computeBaseline`, `rebuildBaseline`,
++//!   `evalNewtonGC`, `newtonGC`, `newtonGCStaged`, `computeBaseline`, `rebuildBaseline`,
+ //!   `gcAt`, `combineGC`, `denseG`, `denseC`, `findSlot`, `nodeName`
+ //! - `pub const init = circuit_life.freeze`
+ //! - `pub fn combinePlanes(out: []f64, g: []const f64, c: []const f64, alpha: f64) void`
+@@ -64,6 +64,9 @@ const circuit_params = @import("circuit_params.zig");
+ const Planes = abi.Planes;
+ const ParEval = par_eval.ParEval;
+ 
++/// Debug builds check every charge `acceptStates` reuses (`check_reuse`).
++const reuse_checked = @import("builtin").mode == .debug;
++
+ /// The facade's developer switches (`knobs.zig`).
+ pub const Knobs = knobs.Knobs;
+ 
+@@ -227,6 +230,22 @@ pub const Circuit = struct {
+     /// `updateStates` staged, which computed them on the way. Cleared by
+     /// every plane reset.
+     q_fresh: bool = false,
++    /// The x of the last host Newton stamp under `land_rejects`, n entries;
++    /// `workspace` allocates it.
++    newton_x: []f64 = &.{},
++    /// `q_vec` and the q tapes hold that stamp's charges, and no instance
++    /// read a limited copy that differs from `newton_x` (`Hooks.lim_exact`):
++    /// a charge pass at `newton_x` would write the same bits, so
++    /// `acceptStates` there takes them instead. Cleared by every plane reset.
++    newton_q: bool = false,
++    /// `acceptStates` compares the charges it takes from `newton_q` with a
++    /// fresh charge pass, bit for bit (Debug builds). `reuse_check` holds the
++    /// copies, n plus `qTapeLen()` entries, empty outside Debug builds.
++    check_reuse: bool = reuse_checked,
++    reuse_check: []f64 = &.{},
++    /// One-solve acceptance of the transient's Newton solves
++    /// (`converger.OneSolve`); `Sim.init` sets it and `Sim.deinit` clears it.
++    one_solve: converger.OneSolve = .{},
+     /// Symbolic LU and Newton scratch, built on first use and shared by every
+     /// analysis. The pattern is frozen, so it stays valid for the lifetime.
+     ws: ?converger.Workspace = null,
+@@ -323,6 +342,9 @@ pub const Circuit = struct {
+     /// `release`; the circuit owns the workspace.
+     pub fn workspace(self: *Circuit) !*converger.Workspace {
+         if (self.ws != null) return &self.ws.?;
++        // `release` frees both, so a failure below leaks neither.
++        if (self.newton_x.len == 0) self.newton_x = try self.gpa.alloc(f64, self.n);
++        if (reuse_checked and self.reuse_check.len == 0) self.reuse_check = try self.gpa.alloc(f64, self.n + self.qTapeLen());
+         self.load_check = try LoadCheck.init(self.gpa, self.batches, self.col_ptr, self.row_idx[0..self.nnz]);
+         errdefer if (self.load_check) |*lc| {
+             lc.deinit(self.gpa);
+@@ -408,6 +430,7 @@ pub const Circuit = struct {
+         assert(planes.c_vals.len == self.c_vals.len);
+         assert(planes.rhs.len == self.rhs.len);
+         assert(planes.q_vec.len == self.q_vec.len);
++        self.newton_q = false;
+         self.g_vals = planes.g_vals;
+         self.c_vals = planes.c_vals;
+         self.rhs = planes.rhs;
+@@ -477,6 +500,7 @@ pub const Circuit = struct {
+     /// `.newton`. The one plane reset; every eval path runs it.
+     pub fn clearPlanes(self: *Circuit, comptime mode: par_eval.Mode) void {
+         self.q_fresh = false;
++        self.newton_q = false;
+         switch (mode) {
+             .charge => numerics.zeroSimd(self.q_vec),
+             .newton => {
+@@ -622,6 +646,19 @@ pub const Circuit = struct {
+         return out;
+     }
+ 
++    /// `newtonGC` for `newton`'s direct factor through `slv`: where the host
++    /// formed the planes and factors them itself, G + alpha C goes into the
++    /// solver's own buffer in the pass that also runs its unchanged-matrix
++    /// test (`direct.Solver.stageCombined`), and that buffer is returned for
++    /// the very next `slv.factor`. Otherwise `newtonGC` into `out`. Fails
++    /// only on the buffer's first allocation.
++    pub fn newtonGCStaged(self: *Circuit, alpha: f64, out: []f64, slv: *direct.Solver) ![]f64 {
++        if (self.gc == .full and self.lu == null) {
++            if (try slv.stageCombined(self.g_vals[0..self.nnz], self.c_vals[0..self.nnz], alpha)) |v| return v;
++        }
++        return self.newtonGC(alpha, out);
++    }
++
+     /// Precomputes the constant-Jacobian contribution into `g_base`/`c_base`.
+     /// A no-op when no batch has a constant Jacobian or the baseline is
+     /// already current. Clobbers `rhs` and `q_vec`. Fails only on
+@@ -649,6 +686,7 @@ pub const Circuit = struct {
+         @memset(x_zero, 0);
+         self.lin.valid = false;
+         self.q_fresh = false;
++        self.newton_q = false;
+         numerics.zeroSimd(self.rhs);
+         if (self.has_charge) numerics.zeroSimd(self.q_vec);
+         const pl: Planes = .{ .g_vals = self.g_base, .c_vals = self.c_base, .rhs = self.rhs, .q_vec = self.q_vec };
+@@ -737,6 +775,7 @@ pub const Circuit = struct {
+         const pl = self.ownPlanes();
+         if (self.par_eval) |p| {
+             self.q_fresh = false;
++            self.newton_q = false;
+             const base: ParEval.Base = if (mode == .newton) .{ .g = self.g_base, .c = if (self.has_charge) self.c_base else &.{} } else .{};
+             p.run(self.batches, pl, base, x, t, mode);
+         } else {
+@@ -764,6 +803,22 @@ pub const Circuit = struct {
+     /// Host half of `evalNewton`, also the GPU context's fault fallback.
+     fn evalNewtonCpu(self: *Circuit, x: []const f64, t: f64) void {
+         if (self.has_baseline) self.stamp(x, t, .newton) else self.stamp(x, t, .full);
++        self.newton_q = self.recordNewton(x);
++    }
++
++    /// Keeps `x` in `newton_x` and returns whether the stamp just made read
++    /// it unlimited (`newton_q`). Transient host stamps only: no other
++    /// caller takes the charges. Reads the lim planes, which the stamp
++    /// left alone.
++    fn recordNewton(self: *Circuit, x: []const f64) bool {
++        const n: usize = self.n;
++        if (!(self.land_rejects and self.has_charge) or self.gpuContext() != null or self.newton_x.len != n) return false;
++        assert(x.len >= n);
++        @memcpy(self.newton_x, x[0..n]);
++        for (self.batches) |b| if (b.hooks.lim_exact) |f| {
++            if (!f(b.ctx, x)) return false;
++        };
++        return true;
+     }
+ 
+     fn denseFrom(self: *const Circuit, vals: []const f64, out: []f64) void {
+@@ -788,6 +843,7 @@ pub const init = circuit_life.freeze;
+ pub fn combinePlanes(out: []f64, g: []const f64, c: []const f64, alpha: f64) void {
+     assert(out.len == g.len);
+     assert(out.len == c.len);
++    if (@import("builtin").is_test) direct.test_passes.nnz += 1;
+     for (out, g, c) |*o, gv, cv| o.* = gv + alpha * cv;
+ }
+ 
+diff --git a/src/analysis/certify.zig b/src/analysis/certify.zig
+index 9dc36f3..6bd60d3 100644
+--- a/src/analysis/certify.zig
++++ b/src/analysis/certify.zig
+@@ -82,10 +82,10 @@ pub fn scratchLen(ckt: anytype) usize {
+ 
+ /// Re-evaluates `ckt` at the converged `x` through `hook`, with the
+ /// limiters cleared and `opts`' gmin and force loads, and measures it
+-/// against the gate and the current bound. Leaves the planes and `q_fresh`
+-/// as it found them, but the limiters cleared: a transient carries limiter
+-/// history from point to point, so a certified run can take other steps
+-/// than an uncertified one. Asserts that `x` holds `n` values and
++/// against the gate and the current bound. Leaves the planes, `q_fresh` and
++/// `newton_q` (at x) as it found them, but the limiters cleared: a
++/// transient carries limiter history from point to point, so a certified
++/// run can take other steps than an uncertified one. Asserts that `x` holds `n` values and
+ /// `scratch.len` is `scratchLen(ckt)`.
+ pub fn measure(ckt: anytype, hook: anytype, x: []const f64, t: f64, opts: converger.Options, scratch: []f64) Point {
+     const n: usize = ckt.n;
+@@ -98,6 +98,10 @@ pub fn measure(ckt: anytype, hook: anytype, x: []const f64, t: f64, opts: conver
+         off += src.len;
+     }
+     const q_fresh = ckt.q_fresh;
++    // The stamp below moves `newton_x` to x. The restored planes are the
++    // earlier stamp's, whose charges stay reusable only when it was at x.
++    const tracks = @hasField(@typeInfo(@TypeOf(ckt)).pointer.child, "newton_q");
++    const newton_q = if (tracks) ckt.newton_q and std.mem.eql(u8, std.mem.sliceAsBytes(ckt.newton_x), std.mem.sliceAsBytes(x)) else {};
+     ckt.clearLimits();
+     hook.assemble(ckt, x, t);
+     const v = hook.vals(ckt);
+@@ -130,6 +134,7 @@ pub fn measure(ckt: anytype, hook: anytype, x: []const f64, t: f64, opts: conver
+         off += dst.len;
+     }
+     ckt.q_fresh = q_fresh;
++    if (tracks) ckt.newton_q = newton_q;
+     assert(off == scratch.len);
+     return pt;
+ }
+diff --git a/src/analysis/circuit_devices.zig b/src/analysis/circuit_devices.zig
+index 39087e0..1ca80f6 100644
+--- a/src/analysis/circuit_devices.zig
++++ b/src/analysis/circuit_devices.zig
+@@ -318,7 +318,8 @@ fn say(self: *const Circuit, d: *Display, x: []const f64) void {
+ 
+ /// `evalQ` at x and the published time, then `updateBatches`. Serially
+ /// through `accept_q` where the batch has it, so its model core runs once
+-/// for both.
++/// for both. On the host, the charges of the last Newton stamp instead when
++/// it read x itself (`reusable`): the same bits without a charge pass.
+ // ponytail: the GPU and ParEval paths run two passes; a ParEval `.accept`
+ // mode would fuse them when lanes are on.
+ fn acceptStates(self: *Circuit, x: []const f64) ?f64 {
+@@ -330,6 +331,7 @@ fn acceptStates(self: *Circuit, x: []const f64) ?f64 {
+         self.q_fresh = true;
+         return tr;
+     };
++    if (reusable(self, x)) return reuseCharges(self, x);
+     if (self.gpuContext() != null or self.par_eval != null) {
+         self.evalQ(x, self.sim.t);
+         const tr = if (self.gpuContext()) |g| g.updateStates(x, self.sim) else hostUpdate(self, x);
+@@ -354,6 +356,69 @@ fn acceptStates(self: *Circuit, x: []const f64) ?f64 {
+     return min_reject;
+ }
+ 
++/// Whether the planes and tapes hold the charges a charge pass at x would
++/// write: the last host Newton stamp was at x bit for bit and read no
++/// limited copy (`Circuit.newton_q`), and every serial `accept_q` batch can
++/// stage without its charges.
++fn reusable(self: *const Circuit, x: []const f64) bool {
++    if (!self.newton_q or self.gpuContext() != null) return false;
++    const n: usize = self.n;
++    assert(self.newton_x.len == n);
++    assert(x.len >= n);
++    if (self.par_eval == null) for (self.batches) |b| {
++        if (b.hooks.accept_q != null and b.hooks.update_range == null) return false;
++    };
++    return std.mem.eql(u8, std.mem.sliceAsBytes(self.newton_x), std.mem.sliceAsBytes(x[0..n]));
++}
++
++/// `acceptStates` on the charges the last Newton stamp left (`reusable`):
++/// the state halves only, each path as `acceptStates` runs them. ParEval
++/// stages as it does after its charge pass. Serially a batch with
++/// `accept_q` stages through `update_range` alone: `acceptQ`'s staging half
++/// without `update_done`, which `accept_q` does not run either, and without
++/// a rejection, which VerA emits `acceptQ` only for devices that never
++/// request. Under `check_reuse` a fresh charge pass first proves the bits.
++fn reuseCharges(self: *Circuit, x: []const f64) ?f64 {
++    if (self.check_reuse and self.reuse_check.len == self.n + self.qTapeLen()) checkReuse(self, x);
++    self.lin.valid = false;
++    var min_reject: ?f64 = null;
++    if (self.par_eval) |p| {
++        min_reject = p.update(self.batches, x);
++    } else for (self.batches) |b| {
++        if (b.hooks.accept_q != null) {
++            const tr = b.hooks.update_range.?(b.ctx, x, 0, b.count);
++            assert(tr == null);
++            continue;
++        }
++        if (b.hooks.update_state) |f| if (f(b.ctx, x)) |tr| {
++            min_reject = if (min_reject) |cur| @min(cur, tr) else tr;
++        };
++    }
++    self.q_fresh = true;
++    return min_reject;
++}
++
++/// The reused charges (`q_vec` and every q tape) against a fresh charge pass
++/// at x, bit for bit; a difference panics, naming the first. The fresh bits
++/// stay, so what follows sees the same values either way.
++fn checkReuse(self: *Circuit, x: []const f64) void {
++    const n: usize = self.n;
++    const kept = self.reuse_check;
++    @memcpy(kept[0..n], self.q_vec[0..n]);
++    self.snapshotQTape(kept[n..]);
++    self.evalQ(x, self.sim.t);
++    for (kept[0..n], self.q_vec[0..n], 0..) |a, b, i| if (@as(u64, @bitCast(a)) != @as(u64, @bitCast(b)))
++        std.debug.panic("charge reuse: q_vec[{d}] reused {e}, fresh {e}", .{ i, a, b });
++    var off: usize = n;
++    for (self.batches) |b| {
++        const tape = b.hooks.q_tape orelse continue;
++        for (tape(b.ctx), kept[off..][0..tape(b.ctx).len], 0..) |fresh, reused, j| if (@as(u64, @bitCast(fresh)) != @as(u64, @bitCast(reused)))
++            std.debug.panic("charge reuse: {s} tape[{d}] reused {e}, fresh {e}", .{ b.type_name, j, reused, fresh });
++        off += tape(b.ctx).len;
++    }
++    assert(off == kept.len);
++}
++
+ /// Copies `sim` into every batch: one store each.
+ fn publishSim(self: *const Circuit) void {
+     for (self.batches) |b| b.hooks.set_sim_state(b.ctx, self.sim);
+diff --git a/src/analysis/circuit_life.zig b/src/analysis/circuit_life.zig
+index a0ac447..8052c7f 100644
+--- a/src/analysis/circuit_life.zig
++++ b/src/analysis/circuit_life.zig
+@@ -144,7 +144,7 @@ pub fn release(self: *Circuit) void {
+     self.batches = &.{};
+     // g_base/c_base unconditionally: a failed computeBaseline can leave them
+     // allocated with has_baseline false.
+-    inline for (.{ "g_vals", "c_vals", "g_base", "c_base", "rhs", "q_vec" }) |name| {
++    inline for (.{ "g_vals", "c_vals", "g_base", "c_base", "rhs", "q_vec", "newton_x", "reuse_check" }) |name| {
+         gpa.free(@field(self, name));
+         @field(self, name) = &.{};
+     }
+diff --git a/src/analysis/root.zig b/src/analysis/root.zig
+index 870b725..f1a1112 100644
+--- a/src/analysis/root.zig
++++ b/src/analysis/root.zig
+@@ -56,6 +56,7 @@ test {
+     _ = @import("tests/session.zig");
+     _ = @import("tests/sweep.zig");
+     _ = @import("tests/transient.zig");
++    _ = @import("tests/perstep.zig");
+     _ = @import("tests/integration.zig");
+     _ = @import("tests/jacobian.zig");
+     _ = @import("tests/certify.zig");
+diff --git a/src/analysis/tests/perstep.assets/bench_ngspice_mosamp.sp b/src/analysis/tests/perstep.assets/bench_ngspice_mosamp.sp
+new file mode 100644
+index 0000000..d2d7194
+--- /dev/null
++++ b/src/analysis/tests/perstep.assets/bench_ngspice_mosamp.sp
+@@ -0,0 +1,56 @@
++mosamp - mos amplifier - transient
++* Expected results: bench_ngspice_mosamp.expected.json
++* Origin: benchmark/fixtures/ngspice/mosamp/circuit.sp
++
++* The original options line (removed acct)
++* .options acct abstol=10n  vntol=10n
++
++.options  abstol=10n  vntol=10n noacct
++* The oracle is the converged waveform (gear, reltol=1e-7, tmax 0.05 ns).
++* The deck runs gear with trtol=1: the trapezoid rule rings undamped in
++* i(vin) and i(vb) at any tolerance, and the options above leave ngspice
++* 1.3e3x off the converged v(66).
++.options reltol=1e-6 abstol=1e-15 vntol=1e-9 method=gear trtol=1
++.tran 0.1us 10us 0 0.1ns
++m1  15 15  1 32 m w=88.9u  l=25.4u
++m2   1  1  2 32 m w=12.7u  l=266.7u
++m3   2  2 30 32 m w=88.9u  l=25.4u
++m4  15  5  4 32 m w=12.7u  l=106.7u
++m5   4  4 30 32 m w=88.9u  l=12.7u
++m6  15 15  5 32 m w=44.5u  l=25.4u
++m7   5 20  8 32 m w=482.6u l=12.7u
++m8   8  2 30 32 m w=88.9u  l=25.4u
++m9  15 15  6 32 m w=44.5u  l=25.4u
++m10  6 21  8 32 m w=482.6u l=12.7u
++m11 15  6  7 32 m w=12.7u  l=106.7u
++m12  7  4 30 32 m w=88.9u  l=12.7u
++m13 15 10  9 32 m w=139.7u l=12.7u
++m14  9 11 30 32 m w=139.7u l=12.7u
++m15 15 15 12 32 m w=12.7u  l=207.8u
++m16 12 12 11 32 m w=54.1u  l=12.7u
++m17 11 11 30 32 m w=54.1u  l=12.7u
++m18 15 15 10 32 m w=12.7u  l=45.2u
++m19 10 12 13 32 m w=270.5u l=12.7u
++m20 13  7 30 32 m w=270.5u l=12.7u
++m21 15 10 14 32 m w=254u   l=12.7u
++m22 14 11 30 32 m w=241.3u l=12.7u
++m23 15 20 16 32 m w=19u    l=38.1u
++m24 16 14 30 32 m w=406.4u l=12.7u
++m25 15 15 20 32 m w=38.1u  l=42.7u
++m26 20 16 30 32 m w=381u   l=25.4u
++m27 20 15 66 32 m w=22.9u  l=7.6u
++cc 7 9 40pf
++cl 66 0 70pf
++vin 21 0 pulse(0 5 1ns 1ns 1ns 5us 10us)
++vccp 15 0 dc +15
++vddn 30 0 dc -15
++vb 32 0 dc -20
++.model m nmos(nsub=2.2e15 uo=575 ucrit=49k uexp=0.1 tox=0.11u xj=2.95u
+++   level=2 cgso=1.5n cgdo=1.5n cbd=4.5f cbs=4.5f ld=2.4485u nss=3.2e10
+++   kp=2e-5 phi=0.6 )
++.print tran v(20) v(66)
++.plot  tran v(20) v(66)
++* perstep: the corpus deck with one-solve acceptance on (item 4); same
++* .expected.json as the corpus copy.
++.options iter1tol=1e-2
++.end
+diff --git a/src/analysis/tests/perstep.assets/scaling_inverter_chain_256.sp b/src/analysis/tests/perstep.assets/scaling_inverter_chain_256.sp
+new file mode 100644
+index 0000000..d8ef5a1
+--- /dev/null
++++ b/src/analysis/tests/perstep.assets/scaling_inverter_chain_256.sp
+@@ -0,0 +1,783 @@
++* CMOS Inverter Chain: 256 stages — stress test
++* Expected results: scaling_inverter_chain_256.expected.json
++* Origin: benchmark/fixtures/scaling/inverter_chain_256/circuit.sp
++* Every stage carries a 10 fF load: the level-1 card declares no TOX/CGSO/CJ,
++* so a bare chain has capacitance-free internal nodes and no simulator can
++* time-step it (ngspice 44.2 aborts "Timestep too small" at mn103 too).
++.model nch NMOS(level=1 VTO=0.7 KP=110u GAMMA=0.4 LAMBDA=0.04 PHI=0.65)
++.model pch PMOS(level=1 VTO=-0.7 KP=50u GAMMA=0.57 LAMBDA=0.05 PHI=0.65)
++Vdd vdd 0 DC 1.8
++Vin in 0 PULSE(0 1.8 0 0.1n 0.1n 5n 10n)
++Mn1 s1 in 0 0 nch W=0.5u L=0.18u
++Mp1 s1 in vdd vdd pch W=1u L=0.18u
++Cl1 s1 0 10f
++Mn2 s2 s1 0 0 nch W=0.5u L=0.18u
++Mp2 s2 s1 vdd vdd pch W=1u L=0.18u
++Cl2 s2 0 10f
++Mn3 s3 s2 0 0 nch W=0.5u L=0.18u
++Mp3 s3 s2 vdd vdd pch W=1u L=0.18u
++Cl3 s3 0 10f
++Mn4 s4 s3 0 0 nch W=0.5u L=0.18u
++Mp4 s4 s3 vdd vdd pch W=1u L=0.18u
++Cl4 s4 0 10f
++Mn5 s5 s4 0 0 nch W=0.5u L=0.18u
++Mp5 s5 s4 vdd vdd pch W=1u L=0.18u
++Cl5 s5 0 10f
++Mn6 s6 s5 0 0 nch W=0.5u L=0.18u
++Mp6 s6 s5 vdd vdd pch W=1u L=0.18u
++Cl6 s6 0 10f
++Mn7 s7 s6 0 0 nch W=0.5u L=0.18u
++Mp7 s7 s6 vdd vdd pch W=1u L=0.18u
++Cl7 s7 0 10f
++Mn8 s8 s7 0 0 nch W=0.5u L=0.18u
++Mp8 s8 s7 vdd vdd pch W=1u L=0.18u
++Cl8 s8 0 10f
++Mn9 s9 s8 0 0 nch W=0.5u L=0.18u
++Mp9 s9 s8 vdd vdd pch W=1u L=0.18u
++Cl9 s9 0 10f
++Mn10 s10 s9 0 0 nch W=0.5u L=0.18u
++Mp10 s10 s9 vdd vdd pch W=1u L=0.18u
++Cl10 s10 0 10f
++Mn11 s11 s10 0 0 nch W=0.5u L=0.18u
++Mp11 s11 s10 vdd vdd pch W=1u L=0.18u
++Cl11 s11 0 10f
++Mn12 s12 s11 0 0 nch W=0.5u L=0.18u
++Mp12 s12 s11 vdd vdd pch W=1u L=0.18u
++Cl12 s12 0 10f
++Mn13 s13 s12 0 0 nch W=0.5u L=0.18u
++Mp13 s13 s12 vdd vdd pch W=1u L=0.18u
++Cl13 s13 0 10f
++Mn14 s14 s13 0 0 nch W=0.5u L=0.18u
++Mp14 s14 s13 vdd vdd pch W=1u L=0.18u
++Cl14 s14 0 10f
++Mn15 s15 s14 0 0 nch W=0.5u L=0.18u
++Mp15 s15 s14 vdd vdd pch W=1u L=0.18u
++Cl15 s15 0 10f
++Mn16 s16 s15 0 0 nch W=0.5u L=0.18u
++Mp16 s16 s15 vdd vdd pch W=1u L=0.18u
++Cl16 s16 0 10f
++Mn17 s17 s16 0 0 nch W=0.5u L=0.18u
++Mp17 s17 s16 vdd vdd pch W=1u L=0.18u
++Cl17 s17 0 10f
++Mn18 s18 s17 0 0 nch W=0.5u L=0.18u
++Mp18 s18 s17 vdd vdd pch W=1u L=0.18u
++Cl18 s18 0 10f
++Mn19 s19 s18 0 0 nch W=0.5u L=0.18u
++Mp19 s19 s18 vdd vdd pch W=1u L=0.18u
++Cl19 s19 0 10f
++Mn20 s20 s19 0 0 nch W=0.5u L=0.18u
++Mp20 s20 s19 vdd vdd pch W=1u L=0.18u
++Cl20 s20 0 10f
++Mn21 s21 s20 0 0 nch W=0.5u L=0.18u
++Mp21 s21 s20 vdd vdd pch W=1u L=0.18u
++Cl21 s21 0 10f
++Mn22 s22 s21 0 0 nch W=0.5u L=0.18u
++Mp22 s22 s21 vdd vdd pch W=1u L=0.18u
++Cl22 s22 0 10f
++Mn23 s23 s22 0 0 nch W=0.5u L=0.18u
++Mp23 s23 s22 vdd vdd pch W=1u L=0.18u
++Cl23 s23 0 10f
++Mn24 s24 s23 0 0 nch W=0.5u L=0.18u
++Mp24 s24 s23 vdd vdd pch W=1u L=0.18u
++Cl24 s24 0 10f
++Mn25 s25 s24 0 0 nch W=0.5u L=0.18u
++Mp25 s25 s24 vdd vdd pch W=1u L=0.18u
++Cl25 s25 0 10f
++Mn26 s26 s25 0 0 nch W=0.5u L=0.18u
++Mp26 s26 s25 vdd vdd pch W=1u L=0.18u
++Cl26 s26 0 10f
++Mn27 s27 s26 0 0 nch W=0.5u L=0.18u
++Mp27 s27 s26 vdd vdd pch W=1u L=0.18u
++Cl27 s27 0 10f
++Mn28 s28 s27 0 0 nch W=0.5u L=0.18u
++Mp28 s28 s27 vdd vdd pch W=1u L=0.18u
++Cl28 s28 0 10f
++Mn29 s29 s28 0 0 nch W=0.5u L=0.18u
++Mp29 s29 s28 vdd vdd pch W=1u L=0.18u
++Cl29 s29 0 10f
++Mn30 s30 s29 0 0 nch W=0.5u L=0.18u
++Mp30 s30 s29 vdd vdd pch W=1u L=0.18u
++Cl30 s30 0 10f
++Mn31 s31 s30 0 0 nch W=0.5u L=0.18u
++Mp31 s31 s30 vdd vdd pch W=1u L=0.18u
++Cl31 s31 0 10f
++Mn32 s32 s31 0 0 nch W=0.5u L=0.18u
++Mp32 s32 s31 vdd vdd pch W=1u L=0.18u
++Cl32 s32 0 10f
++Mn33 s33 s32 0 0 nch W=0.5u L=0.18u
++Mp33 s33 s32 vdd vdd pch W=1u L=0.18u
++Cl33 s33 0 10f
++Mn34 s34 s33 0 0 nch W=0.5u L=0.18u
++Mp34 s34 s33 vdd vdd pch W=1u L=0.18u
++Cl34 s34 0 10f
++Mn35 s35 s34 0 0 nch W=0.5u L=0.18u
++Mp35 s35 s34 vdd vdd pch W=1u L=0.18u
++Cl35 s35 0 10f
++Mn36 s36 s35 0 0 nch W=0.5u L=0.18u
++Mp36 s36 s35 vdd vdd pch W=1u L=0.18u
++Cl36 s36 0 10f
++Mn37 s37 s36 0 0 nch W=0.5u L=0.18u
++Mp37 s37 s36 vdd vdd pch W=1u L=0.18u
++Cl37 s37 0 10f
++Mn38 s38 s37 0 0 nch W=0.5u L=0.18u
++Mp38 s38 s37 vdd vdd pch W=1u L=0.18u
++Cl38 s38 0 10f
++Mn39 s39 s38 0 0 nch W=0.5u L=0.18u
++Mp39 s39 s38 vdd vdd pch W=1u L=0.18u
++Cl39 s39 0 10f
++Mn40 s40 s39 0 0 nch W=0.5u L=0.18u
++Mp40 s40 s39 vdd vdd pch W=1u L=0.18u
++Cl40 s40 0 10f
++Mn41 s41 s40 0 0 nch W=0.5u L=0.18u
++Mp41 s41 s40 vdd vdd pch W=1u L=0.18u
++Cl41 s41 0 10f
++Mn42 s42 s41 0 0 nch W=0.5u L=0.18u
++Mp42 s42 s41 vdd vdd pch W=1u L=0.18u
++Cl42 s42 0 10f
++Mn43 s43 s42 0 0 nch W=0.5u L=0.18u
++Mp43 s43 s42 vdd vdd pch W=1u L=0.18u
++Cl43 s43 0 10f
++Mn44 s44 s43 0 0 nch W=0.5u L=0.18u
++Mp44 s44 s43 vdd vdd pch W=1u L=0.18u
++Cl44 s44 0 10f
++Mn45 s45 s44 0 0 nch W=0.5u L=0.18u
++Mp45 s45 s44 vdd vdd pch W=1u L=0.18u
++Cl45 s45 0 10f
++Mn46 s46 s45 0 0 nch W=0.5u L=0.18u
++Mp46 s46 s45 vdd vdd pch W=1u L=0.18u
++Cl46 s46 0 10f
++Mn47 s47 s46 0 0 nch W=0.5u L=0.18u
++Mp47 s47 s46 vdd vdd pch W=1u L=0.18u
++Cl47 s47 0 10f
++Mn48 s48 s47 0 0 nch W=0.5u L=0.18u
++Mp48 s48 s47 vdd vdd pch W=1u L=0.18u
++Cl48 s48 0 10f
++Mn49 s49 s48 0 0 nch W=0.5u L=0.18u
++Mp49 s49 s48 vdd vdd pch W=1u L=0.18u
++Cl49 s49 0 10f
++Mn50 s50 s49 0 0 nch W=0.5u L=0.18u
++Mp50 s50 s49 vdd vdd pch W=1u L=0.18u
++Cl50 s50 0 10f
++Mn51 s51 s50 0 0 nch W=0.5u L=0.18u
++Mp51 s51 s50 vdd vdd pch W=1u L=0.18u
++Cl51 s51 0 10f
++Mn52 s52 s51 0 0 nch W=0.5u L=0.18u
++Mp52 s52 s51 vdd vdd pch W=1u L=0.18u
++Cl52 s52 0 10f
++Mn53 s53 s52 0 0 nch W=0.5u L=0.18u
++Mp53 s53 s52 vdd vdd pch W=1u L=0.18u
++Cl53 s53 0 10f
++Mn54 s54 s53 0 0 nch W=0.5u L=0.18u
++Mp54 s54 s53 vdd vdd pch W=1u L=0.18u
++Cl54 s54 0 10f
++Mn55 s55 s54 0 0 nch W=0.5u L=0.18u
++Mp55 s55 s54 vdd vdd pch W=1u L=0.18u
++Cl55 s55 0 10f
++Mn56 s56 s55 0 0 nch W=0.5u L=0.18u
++Mp56 s56 s55 vdd vdd pch W=1u L=0.18u
++Cl56 s56 0 10f
++Mn57 s57 s56 0 0 nch W=0.5u L=0.18u
++Mp57 s57 s56 vdd vdd pch W=1u L=0.18u
++Cl57 s57 0 10f
++Mn58 s58 s57 0 0 nch W=0.5u L=0.18u
++Mp58 s58 s57 vdd vdd pch W=1u L=0.18u
++Cl58 s58 0 10f
++Mn59 s59 s58 0 0 nch W=0.5u L=0.18u
++Mp59 s59 s58 vdd vdd pch W=1u L=0.18u
++Cl59 s59 0 10f
++Mn60 s60 s59 0 0 nch W=0.5u L=0.18u
++Mp60 s60 s59 vdd vdd pch W=1u L=0.18u
++Cl60 s60 0 10f
++Mn61 s61 s60 0 0 nch W=0.5u L=0.18u
++Mp61 s61 s60 vdd vdd pch W=1u L=0.18u
++Cl61 s61 0 10f
++Mn62 s62 s61 0 0 nch W=0.5u L=0.18u
++Mp62 s62 s61 vdd vdd pch W=1u L=0.18u
++Cl62 s62 0 10f
++Mn63 s63 s62 0 0 nch W=0.5u L=0.18u
++Mp63 s63 s62 vdd vdd pch W=1u L=0.18u
++Cl63 s63 0 10f
++Mn64 s64 s63 0 0 nch W=0.5u L=0.18u
++Mp64 s64 s63 vdd vdd pch W=1u L=0.18u
++Cl64 s64 0 10f
++Mn65 s65 s64 0 0 nch W=0.5u L=0.18u
++Mp65 s65 s64 vdd vdd pch W=1u L=0.18u
++Cl65 s65 0 10f
++Mn66 s66 s65 0 0 nch W=0.5u L=0.18u
++Mp66 s66 s65 vdd vdd pch W=1u L=0.18u
++Cl66 s66 0 10f
++Mn67 s67 s66 0 0 nch W=0.5u L=0.18u
++Mp67 s67 s66 vdd vdd pch W=1u L=0.18u
++Cl67 s67 0 10f
++Mn68 s68 s67 0 0 nch W=0.5u L=0.18u
++Mp68 s68 s67 vdd vdd pch W=1u L=0.18u
++Cl68 s68 0 10f
++Mn69 s69 s68 0 0 nch W=0.5u L=0.18u
++Mp69 s69 s68 vdd vdd pch W=1u L=0.18u
++Cl69 s69 0 10f
++Mn70 s70 s69 0 0 nch W=0.5u L=0.18u
++Mp70 s70 s69 vdd vdd pch W=1u L=0.18u
++Cl70 s70 0 10f
++Mn71 s71 s70 0 0 nch W=0.5u L=0.18u
++Mp71 s71 s70 vdd vdd pch W=1u L=0.18u
++Cl71 s71 0 10f
++Mn72 s72 s71 0 0 nch W=0.5u L=0.18u
++Mp72 s72 s71 vdd vdd pch W=1u L=0.18u
++Cl72 s72 0 10f
++Mn73 s73 s72 0 0 nch W=0.5u L=0.18u
++Mp73 s73 s72 vdd vdd pch W=1u L=0.18u
++Cl73 s73 0 10f
++Mn74 s74 s73 0 0 nch W=0.5u L=0.18u
++Mp74 s74 s73 vdd vdd pch W=1u L=0.18u
++Cl74 s74 0 10f
++Mn75 s75 s74 0 0 nch W=0.5u L=0.18u
++Mp75 s75 s74 vdd vdd pch W=1u L=0.18u
++Cl75 s75 0 10f
++Mn76 s76 s75 0 0 nch W=0.5u L=0.18u
++Mp76 s76 s75 vdd vdd pch W=1u L=0.18u
++Cl76 s76 0 10f
++Mn77 s77 s76 0 0 nch W=0.5u L=0.18u
++Mp77 s77 s76 vdd vdd pch W=1u L=0.18u
++Cl77 s77 0 10f
++Mn78 s78 s77 0 0 nch W=0.5u L=0.18u
++Mp78 s78 s77 vdd vdd pch W=1u L=0.18u
++Cl78 s78 0 10f
++Mn79 s79 s78 0 0 nch W=0.5u L=0.18u
++Mp79 s79 s78 vdd vdd pch W=1u L=0.18u
++Cl79 s79 0 10f
++Mn80 s80 s79 0 0 nch W=0.5u L=0.18u
++Mp80 s80 s79 vdd vdd pch W=1u L=0.18u
++Cl80 s80 0 10f
++Mn81 s81 s80 0 0 nch W=0.5u L=0.18u
++Mp81 s81 s80 vdd vdd pch W=1u L=0.18u
++Cl81 s81 0 10f
++Mn82 s82 s81 0 0 nch W=0.5u L=0.18u
++Mp82 s82 s81 vdd vdd pch W=1u L=0.18u
++Cl82 s82 0 10f
++Mn83 s83 s82 0 0 nch W=0.5u L=0.18u
++Mp83 s83 s82 vdd vdd pch W=1u L=0.18u
++Cl83 s83 0 10f
++Mn84 s84 s83 0 0 nch W=0.5u L=0.18u
++Mp84 s84 s83 vdd vdd pch W=1u L=0.18u
++Cl84 s84 0 10f
++Mn85 s85 s84 0 0 nch W=0.5u L=0.18u
++Mp85 s85 s84 vdd vdd pch W=1u L=0.18u
++Cl85 s85 0 10f
++Mn86 s86 s85 0 0 nch W=0.5u L=0.18u
++Mp86 s86 s85 vdd vdd pch W=1u L=0.18u
++Cl86 s86 0 10f
++Mn87 s87 s86 0 0 nch W=0.5u L=0.18u
++Mp87 s87 s86 vdd vdd pch W=1u L=0.18u
++Cl87 s87 0 10f
++Mn88 s88 s87 0 0 nch W=0.5u L=0.18u
++Mp88 s88 s87 vdd vdd pch W=1u L=0.18u
++Cl88 s88 0 10f
++Mn89 s89 s88 0 0 nch W=0.5u L=0.18u
++Mp89 s89 s88 vdd vdd pch W=1u L=0.18u
++Cl89 s89 0 10f
++Mn90 s90 s89 0 0 nch W=0.5u L=0.18u
++Mp90 s90 s89 vdd vdd pch W=1u L=0.18u
++Cl90 s90 0 10f
++Mn91 s91 s90 0 0 nch W=0.5u L=0.18u
++Mp91 s91 s90 vdd vdd pch W=1u L=0.18u
++Cl91 s91 0 10f
++Mn92 s92 s91 0 0 nch W=0.5u L=0.18u
++Mp92 s92 s91 vdd vdd pch W=1u L=0.18u
++Cl92 s92 0 10f
++Mn93 s93 s92 0 0 nch W=0.5u L=0.18u
++Mp93 s93 s92 vdd vdd pch W=1u L=0.18u
++Cl93 s93 0 10f
++Mn94 s94 s93 0 0 nch W=0.5u L=0.18u
++Mp94 s94 s93 vdd vdd pch W=1u L=0.18u
++Cl94 s94 0 10f
++Mn95 s95 s94 0 0 nch W=0.5u L=0.18u
++Mp95 s95 s94 vdd vdd pch W=1u L=0.18u
++Cl95 s95 0 10f
++Mn96 s96 s95 0 0 nch W=0.5u L=0.18u
++Mp96 s96 s95 vdd vdd pch W=1u L=0.18u
++Cl96 s96 0 10f
++Mn97 s97 s96 0 0 nch W=0.5u L=0.18u
++Mp97 s97 s96 vdd vdd pch W=1u L=0.18u
++Cl97 s97 0 10f
++Mn98 s98 s97 0 0 nch W=0.5u L=0.18u
++Mp98 s98 s97 vdd vdd pch W=1u L=0.18u
++Cl98 s98 0 10f
++Mn99 s99 s98 0 0 nch W=0.5u L=0.18u
++Mp99 s99 s98 vdd vdd pch W=1u L=0.18u
++Cl99 s99 0 10f
++Mn100 s100 s99 0 0 nch W=0.5u L=0.18u
++Mp100 s100 s99 vdd vdd pch W=1u L=0.18u
++Cl100 s100 0 10f
++Mn101 s101 s100 0 0 nch W=0.5u L=0.18u
++Mp101 s101 s100 vdd vdd pch W=1u L=0.18u
++Cl101 s101 0 10f
++Mn102 s102 s101 0 0 nch W=0.5u L=0.18u
++Mp102 s102 s101 vdd vdd pch W=1u L=0.18u
++Cl102 s102 0 10f
++Mn103 s103 s102 0 0 nch W=0.5u L=0.18u
++Mp103 s103 s102 vdd vdd pch W=1u L=0.18u
++Cl103 s103 0 10f
++Mn104 s104 s103 0 0 nch W=0.5u L=0.18u
++Mp104 s104 s103 vdd vdd pch W=1u L=0.18u
++Cl104 s104 0 10f
++Mn105 s105 s104 0 0 nch W=0.5u L=0.18u
++Mp105 s105 s104 vdd vdd pch W=1u L=0.18u
++Cl105 s105 0 10f
++Mn106 s106 s105 0 0 nch W=0.5u L=0.18u
++Mp106 s106 s105 vdd vdd pch W=1u L=0.18u
++Cl106 s106 0 10f
++Mn107 s107 s106 0 0 nch W=0.5u L=0.18u
++Mp107 s107 s106 vdd vdd pch W=1u L=0.18u
++Cl107 s107 0 10f
++Mn108 s108 s107 0 0 nch W=0.5u L=0.18u
++Mp108 s108 s107 vdd vdd pch W=1u L=0.18u
++Cl108 s108 0 10f
++Mn109 s109 s108 0 0 nch W=0.5u L=0.18u
++Mp109 s109 s108 vdd vdd pch W=1u L=0.18u
++Cl109 s109 0 10f
++Mn110 s110 s109 0 0 nch W=0.5u L=0.18u
++Mp110 s110 s109 vdd vdd pch W=1u L=0.18u
++Cl110 s110 0 10f
++Mn111 s111 s110 0 0 nch W=0.5u L=0.18u
++Mp111 s111 s110 vdd vdd pch W=1u L=0.18u
++Cl111 s111 0 10f
++Mn112 s112 s111 0 0 nch W=0.5u L=0.18u
++Mp112 s112 s111 vdd vdd pch W=1u L=0.18u
++Cl112 s112 0 10f
++Mn113 s113 s112 0 0 nch W=0.5u L=0.18u
++Mp113 s113 s112 vdd vdd pch W=1u L=0.18u
++Cl113 s113 0 10f
++Mn114 s114 s113 0 0 nch W=0.5u L=0.18u
++Mp114 s114 s113 vdd vdd pch W=1u L=0.18u
++Cl114 s114 0 10f
++Mn115 s115 s114 0 0 nch W=0.5u L=0.18u
++Mp115 s115 s114 vdd vdd pch W=1u L=0.18u
++Cl115 s115 0 10f
++Mn116 s116 s115 0 0 nch W=0.5u L=0.18u
++Mp116 s116 s115 vdd vdd pch W=1u L=0.18u
++Cl116 s116 0 10f
++Mn117 s117 s116 0 0 nch W=0.5u L=0.18u
++Mp117 s117 s116 vdd vdd pch W=1u L=0.18u
++Cl117 s117 0 10f
++Mn118 s118 s117 0 0 nch W=0.5u L=0.18u
++Mp118 s118 s117 vdd vdd pch W=1u L=0.18u
++Cl118 s118 0 10f
++Mn119 s119 s118 0 0 nch W=0.5u L=0.18u
++Mp119 s119 s118 vdd vdd pch W=1u L=0.18u
++Cl119 s119 0 10f
++Mn120 s120 s119 0 0 nch W=0.5u L=0.18u
++Mp120 s120 s119 vdd vdd pch W=1u L=0.18u
++Cl120 s120 0 10f
++Mn121 s121 s120 0 0 nch W=0.5u L=0.18u
++Mp121 s121 s120 vdd vdd pch W=1u L=0.18u
++Cl121 s121 0 10f
++Mn122 s122 s121 0 0 nch W=0.5u L=0.18u
++Mp122 s122 s121 vdd vdd pch W=1u L=0.18u
++Cl122 s122 0 10f
++Mn123 s123 s122 0 0 nch W=0.5u L=0.18u
++Mp123 s123 s122 vdd vdd pch W=1u L=0.18u
++Cl123 s123 0 10f
++Mn124 s124 s123 0 0 nch W=0.5u L=0.18u
++Mp124 s124 s123 vdd vdd pch W=1u L=0.18u
++Cl124 s124 0 10f
++Mn125 s125 s124 0 0 nch W=0.5u L=0.18u
++Mp125 s125 s124 vdd vdd pch W=1u L=0.18u
++Cl125 s125 0 10f
++Mn126 s126 s125 0 0 nch W=0.5u L=0.18u
++Mp126 s126 s125 vdd vdd pch W=1u L=0.18u
++Cl126 s126 0 10f
++Mn127 s127 s126 0 0 nch W=0.5u L=0.18u
++Mp127 s127 s126 vdd vdd pch W=1u L=0.18u
++Cl127 s127 0 10f
++Mn128 s128 s127 0 0 nch W=0.5u L=0.18u
++Mp128 s128 s127 vdd vdd pch W=1u L=0.18u
++Cl128 s128 0 10f
++Mn129 s129 s128 0 0 nch W=0.5u L=0.18u
++Mp129 s129 s128 vdd vdd pch W=1u L=0.18u
++Cl129 s129 0 10f
++Mn130 s130 s129 0 0 nch W=0.5u L=0.18u
++Mp130 s130 s129 vdd vdd pch W=1u L=0.18u
++Cl130 s130 0 10f
++Mn131 s131 s130 0 0 nch W=0.5u L=0.18u
++Mp131 s131 s130 vdd vdd pch W=1u L=0.18u
++Cl131 s131 0 10f
++Mn132 s132 s131 0 0 nch W=0.5u L=0.18u
++Mp132 s132 s131 vdd vdd pch W=1u L=0.18u
++Cl132 s132 0 10f
++Mn133 s133 s132 0 0 nch W=0.5u L=0.18u
++Mp133 s133 s132 vdd vdd pch W=1u L=0.18u
++Cl133 s133 0 10f
++Mn134 s134 s133 0 0 nch W=0.5u L=0.18u
++Mp134 s134 s133 vdd vdd pch W=1u L=0.18u
++Cl134 s134 0 10f
++Mn135 s135 s134 0 0 nch W=0.5u L=0.18u
++Mp135 s135 s134 vdd vdd pch W=1u L=0.18u
++Cl135 s135 0 10f
++Mn136 s136 s135 0 0 nch W=0.5u L=0.18u
++Mp136 s136 s135 vdd vdd pch W=1u L=0.18u
++Cl136 s136 0 10f
++Mn137 s137 s136 0 0 nch W=0.5u L=0.18u
++Mp137 s137 s136 vdd vdd pch W=1u L=0.18u
++Cl137 s137 0 10f
++Mn138 s138 s137 0 0 nch W=0.5u L=0.18u
++Mp138 s138 s137 vdd vdd pch W=1u L=0.18u
++Cl138 s138 0 10f
++Mn139 s139 s138 0 0 nch W=0.5u L=0.18u
++Mp139 s139 s138 vdd vdd pch W=1u L=0.18u
++Cl139 s139 0 10f
++Mn140 s140 s139 0 0 nch W=0.5u L=0.18u
++Mp140 s140 s139 vdd vdd pch W=1u L=0.18u
++Cl140 s140 0 10f
++Mn141 s141 s140 0 0 nch W=0.5u L=0.18u
++Mp141 s141 s140 vdd vdd pch W=1u L=0.18u
++Cl141 s141 0 10f
++Mn142 s142 s141 0 0 nch W=0.5u L=0.18u
++Mp142 s142 s141 vdd vdd pch W=1u L=0.18u
++Cl142 s142 0 10f
++Mn143 s143 s142 0 0 nch W=0.5u L=0.18u
++Mp143 s143 s142 vdd vdd pch W=1u L=0.18u
++Cl143 s143 0 10f
++Mn144 s144 s143 0 0 nch W=0.5u L=0.18u
++Mp144 s144 s143 vdd vdd pch W=1u L=0.18u
++Cl144 s144 0 10f
++Mn145 s145 s144 0 0 nch W=0.5u L=0.18u
++Mp145 s145 s144 vdd vdd pch W=1u L=0.18u
++Cl145 s145 0 10f
++Mn146 s146 s145 0 0 nch W=0.5u L=0.18u
++Mp146 s146 s145 vdd vdd pch W=1u L=0.18u
++Cl146 s146 0 10f
++Mn147 s147 s146 0 0 nch W=0.5u L=0.18u
++Mp147 s147 s146 vdd vdd pch W=1u L=0.18u
++Cl147 s147 0 10f
++Mn148 s148 s147 0 0 nch W=0.5u L=0.18u
++Mp148 s148 s147 vdd vdd pch W=1u L=0.18u
++Cl148 s148 0 10f
++Mn149 s149 s148 0 0 nch W=0.5u L=0.18u
++Mp149 s149 s148 vdd vdd pch W=1u L=0.18u
++Cl149 s149 0 10f
++Mn150 s150 s149 0 0 nch W=0.5u L=0.18u
++Mp150 s150 s149 vdd vdd pch W=1u L=0.18u
++Cl150 s150 0 10f
++Mn151 s151 s150 0 0 nch W=0.5u L=0.18u
++Mp151 s151 s150 vdd vdd pch W=1u L=0.18u
++Cl151 s151 0 10f
++Mn152 s152 s151 0 0 nch W=0.5u L=0.18u
++Mp152 s152 s151 vdd vdd pch W=1u L=0.18u
++Cl152 s152 0 10f
++Mn153 s153 s152 0 0 nch W=0.5u L=0.18u
++Mp153 s153 s152 vdd vdd pch W=1u L=0.18u
++Cl153 s153 0 10f
++Mn154 s154 s153 0 0 nch W=0.5u L=0.18u
++Mp154 s154 s153 vdd vdd pch W=1u L=0.18u
++Cl154 s154 0 10f
++Mn155 s155 s154 0 0 nch W=0.5u L=0.18u
++Mp155 s155 s154 vdd vdd pch W=1u L=0.18u
++Cl155 s155 0 10f
++Mn156 s156 s155 0 0 nch W=0.5u L=0.18u
++Mp156 s156 s155 vdd vdd pch W=1u L=0.18u
++Cl156 s156 0 10f
++Mn157 s157 s156 0 0 nch W=0.5u L=0.18u
++Mp157 s157 s156 vdd vdd pch W=1u L=0.18u
++Cl157 s157 0 10f
++Mn158 s158 s157 0 0 nch W=0.5u L=0.18u
++Mp158 s158 s157 vdd vdd pch W=1u L=0.18u
++Cl158 s158 0 10f
++Mn159 s159 s158 0 0 nch W=0.5u L=0.18u
++Mp159 s159 s158 vdd vdd pch W=1u L=0.18u
++Cl159 s159 0 10f
++Mn160 s160 s159 0 0 nch W=0.5u L=0.18u
++Mp160 s160 s159 vdd vdd pch W=1u L=0.18u
++Cl160 s160 0 10f
++Mn161 s161 s160 0 0 nch W=0.5u L=0.18u
++Mp161 s161 s160 vdd vdd pch W=1u L=0.18u
++Cl161 s161 0 10f
++Mn162 s162 s161 0 0 nch W=0.5u L=0.18u
++Mp162 s162 s161 vdd vdd pch W=1u L=0.18u
++Cl162 s162 0 10f
++Mn163 s163 s162 0 0 nch W=0.5u L=0.18u
++Mp163 s163 s162 vdd vdd pch W=1u L=0.18u
++Cl163 s163 0 10f
++Mn164 s164 s163 0 0 nch W=0.5u L=0.18u
++Mp164 s164 s163 vdd vdd pch W=1u L=0.18u
++Cl164 s164 0 10f
++Mn165 s165 s164 0 0 nch W=0.5u L=0.18u
++Mp165 s165 s164 vdd vdd pch W=1u L=0.18u
++Cl165 s165 0 10f
++Mn166 s166 s165 0 0 nch W=0.5u L=0.18u
++Mp166 s166 s165 vdd vdd pch W=1u L=0.18u
++Cl166 s166 0 10f
++Mn167 s167 s166 0 0 nch W=0.5u L=0.18u
++Mp167 s167 s166 vdd vdd pch W=1u L=0.18u
++Cl167 s167 0 10f
++Mn168 s168 s167 0 0 nch W=0.5u L=0.18u
++Mp168 s168 s167 vdd vdd pch W=1u L=0.18u
++Cl168 s168 0 10f
++Mn169 s169 s168 0 0 nch W=0.5u L=0.18u
++Mp169 s169 s168 vdd vdd pch W=1u L=0.18u
++Cl169 s169 0 10f
++Mn170 s170 s169 0 0 nch W=0.5u L=0.18u
++Mp170 s170 s169 vdd vdd pch W=1u L=0.18u
++Cl170 s170 0 10f
++Mn171 s171 s170 0 0 nch W=0.5u L=0.18u
++Mp171 s171 s170 vdd vdd pch W=1u L=0.18u
++Cl171 s171 0 10f
++Mn172 s172 s171 0 0 nch W=0.5u L=0.18u
++Mp172 s172 s171 vdd vdd pch W=1u L=0.18u
++Cl172 s172 0 10f
++Mn173 s173 s172 0 0 nch W=0.5u L=0.18u
++Mp173 s173 s172 vdd vdd pch W=1u L=0.18u
++Cl173 s173 0 10f
++Mn174 s174 s173 0 0 nch W=0.5u L=0.18u
++Mp174 s174 s173 vdd vdd pch W=1u L=0.18u
++Cl174 s174 0 10f
++Mn175 s175 s174 0 0 nch W=0.5u L=0.18u
++Mp175 s175 s174 vdd vdd pch W=1u L=0.18u
++Cl175 s175 0 10f
++Mn176 s176 s175 0 0 nch W=0.5u L=0.18u
++Mp176 s176 s175 vdd vdd pch W=1u L=0.18u
++Cl176 s176 0 10f
++Mn177 s177 s176 0 0 nch W=0.5u L=0.18u
++Mp177 s177 s176 vdd vdd pch W=1u L=0.18u
++Cl177 s177 0 10f
++Mn178 s178 s177 0 0 nch W=0.5u L=0.18u
++Mp178 s178 s177 vdd vdd pch W=1u L=0.18u
++Cl178 s178 0 10f
++Mn179 s179 s178 0 0 nch W=0.5u L=0.18u
++Mp179 s179 s178 vdd vdd pch W=1u L=0.18u
++Cl179 s179 0 10f
++Mn180 s180 s179 0 0 nch W=0.5u L=0.18u
++Mp180 s180 s179 vdd vdd pch W=1u L=0.18u
++Cl180 s180 0 10f
++Mn181 s181 s180 0 0 nch W=0.5u L=0.18u
++Mp181 s181 s180 vdd vdd pch W=1u L=0.18u
++Cl181 s181 0 10f
++Mn182 s182 s181 0 0 nch W=0.5u L=0.18u
++Mp182 s182 s181 vdd vdd pch W=1u L=0.18u
++Cl182 s182 0 10f
++Mn183 s183 s182 0 0 nch W=0.5u L=0.18u
++Mp183 s183 s182 vdd vdd pch W=1u L=0.18u
++Cl183 s183 0 10f
++Mn184 s184 s183 0 0 nch W=0.5u L=0.18u
++Mp184 s184 s183 vdd vdd pch W=1u L=0.18u
++Cl184 s184 0 10f
++Mn185 s185 s184 0 0 nch W=0.5u L=0.18u
++Mp185 s185 s184 vdd vdd pch W=1u L=0.18u
++Cl185 s185 0 10f
++Mn186 s186 s185 0 0 nch W=0.5u L=0.18u
++Mp186 s186 s185 vdd vdd pch W=1u L=0.18u
++Cl186 s186 0 10f
++Mn187 s187 s186 0 0 nch W=0.5u L=0.18u
++Mp187 s187 s186 vdd vdd pch W=1u L=0.18u
++Cl187 s187 0 10f
++Mn188 s188 s187 0 0 nch W=0.5u L=0.18u
++Mp188 s188 s187 vdd vdd pch W=1u L=0.18u
++Cl188 s188 0 10f
++Mn189 s189 s188 0 0 nch W=0.5u L=0.18u
++Mp189 s189 s188 vdd vdd pch W=1u L=0.18u
++Cl189 s189 0 10f
++Mn190 s190 s189 0 0 nch W=0.5u L=0.18u
++Mp190 s190 s189 vdd vdd pch W=1u L=0.18u
++Cl190 s190 0 10f
++Mn191 s191 s190 0 0 nch W=0.5u L=0.18u
++Mp191 s191 s190 vdd vdd pch W=1u L=0.18u
++Cl191 s191 0 10f
++Mn192 s192 s191 0 0 nch W=0.5u L=0.18u
++Mp192 s192 s191 vdd vdd pch W=1u L=0.18u
++Cl192 s192 0 10f
++Mn193 s193 s192 0 0 nch W=0.5u L=0.18u
++Mp193 s193 s192 vdd vdd pch W=1u L=0.18u
++Cl193 s193 0 10f
++Mn194 s194 s193 0 0 nch W=0.5u L=0.18u
++Mp194 s194 s193 vdd vdd pch W=1u L=0.18u
++Cl194 s194 0 10f
++Mn195 s195 s194 0 0 nch W=0.5u L=0.18u
++Mp195 s195 s194 vdd vdd pch W=1u L=0.18u
++Cl195 s195 0 10f
++Mn196 s196 s195 0 0 nch W=0.5u L=0.18u
++Mp196 s196 s195 vdd vdd pch W=1u L=0.18u
++Cl196 s196 0 10f
++Mn197 s197 s196 0 0 nch W=0.5u L=0.18u
++Mp197 s197 s196 vdd vdd pch W=1u L=0.18u
++Cl197 s197 0 10f
++Mn198 s198 s197 0 0 nch W=0.5u L=0.18u
++Mp198 s198 s197 vdd vdd pch W=1u L=0.18u
++Cl198 s198 0 10f
++Mn199 s199 s198 0 0 nch W=0.5u L=0.18u
++Mp199 s199 s198 vdd vdd pch W=1u L=0.18u
++Cl199 s199 0 10f
++Mn200 s200 s199 0 0 nch W=0.5u L=0.18u
++Mp200 s200 s199 vdd vdd pch W=1u L=0.18u
++Cl200 s200 0 10f
++Mn201 s201 s200 0 0 nch W=0.5u L=0.18u
++Mp201 s201 s200 vdd vdd pch W=1u L=0.18u
++Cl201 s201 0 10f
++Mn202 s202 s201 0 0 nch W=0.5u L=0.18u
++Mp202 s202 s201 vdd vdd pch W=1u L=0.18u
++Cl202 s202 0 10f
++Mn203 s203 s202 0 0 nch W=0.5u L=0.18u
++Mp203 s203 s202 vdd vdd pch W=1u L=0.18u
++Cl203 s203 0 10f
++Mn204 s204 s203 0 0 nch W=0.5u L=0.18u
++Mp204 s204 s203 vdd vdd pch W=1u L=0.18u
++Cl204 s204 0 10f
++Mn205 s205 s204 0 0 nch W=0.5u L=0.18u
++Mp205 s205 s204 vdd vdd pch W=1u L=0.18u
++Cl205 s205 0 10f
++Mn206 s206 s205 0 0 nch W=0.5u L=0.18u
++Mp206 s206 s205 vdd vdd pch W=1u L=0.18u
++Cl206 s206 0 10f
++Mn207 s207 s206 0 0 nch W=0.5u L=0.18u
++Mp207 s207 s206 vdd vdd pch W=1u L=0.18u
++Cl207 s207 0 10f
++Mn208 s208 s207 0 0 nch W=0.5u L=0.18u
++Mp208 s208 s207 vdd vdd pch W=1u L=0.18u
++Cl208 s208 0 10f
++Mn209 s209 s208 0 0 nch W=0.5u L=0.18u
++Mp209 s209 s208 vdd vdd pch W=1u L=0.18u
++Cl209 s209 0 10f
++Mn210 s210 s209 0 0 nch W=0.5u L=0.18u
++Mp210 s210 s209 vdd vdd pch W=1u L=0.18u
++Cl210 s210 0 10f
++Mn211 s211 s210 0 0 nch W=0.5u L=0.18u
++Mp211 s211 s210 vdd vdd pch W=1u L=0.18u
++Cl211 s211 0 10f
++Mn212 s212 s211 0 0 nch W=0.5u L=0.18u
++Mp212 s212 s211 vdd vdd pch W=1u L=0.18u
++Cl212 s212 0 10f
++Mn213 s213 s212 0 0 nch W=0.5u L=0.18u
++Mp213 s213 s212 vdd vdd pch W=1u L=0.18u
++Cl213 s213 0 10f
++Mn214 s214 s213 0 0 nch W=0.5u L=0.18u
++Mp214 s214 s213 vdd vdd pch W=1u L=0.18u
++Cl214 s214 0 10f
++Mn215 s215 s214 0 0 nch W=0.5u L=0.18u
++Mp215 s215 s214 vdd vdd pch W=1u L=0.18u
++Cl215 s215 0 10f
++Mn216 s216 s215 0 0 nch W=0.5u L=0.18u
++Mp216 s216 s215 vdd vdd pch W=1u L=0.18u
++Cl216 s216 0 10f
++Mn217 s217 s216 0 0 nch W=0.5u L=0.18u
++Mp217 s217 s216 vdd vdd pch W=1u L=0.18u
++Cl217 s217 0 10f
++Mn218 s218 s217 0 0 nch W=0.5u L=0.18u
++Mp218 s218 s217 vdd vdd pch W=1u L=0.18u
++Cl218 s218 0 10f
++Mn219 s219 s218 0 0 nch W=0.5u L=0.18u
++Mp219 s219 s218 vdd vdd pch W=1u L=0.18u
++Cl219 s219 0 10f
++Mn220 s220 s219 0 0 nch W=0.5u L=0.18u
++Mp220 s220 s219 vdd vdd pch W=1u L=0.18u
++Cl220 s220 0 10f
++Mn221 s221 s220 0 0 nch W=0.5u L=0.18u
++Mp221 s221 s220 vdd vdd pch W=1u L=0.18u
++Cl221 s221 0 10f
++Mn222 s222 s221 0 0 nch W=0.5u L=0.18u
++Mp222 s222 s221 vdd vdd pch W=1u L=0.18u
++Cl222 s222 0 10f
++Mn223 s223 s222 0 0 nch W=0.5u L=0.18u
++Mp223 s223 s222 vdd vdd pch W=1u L=0.18u
++Cl223 s223 0 10f
++Mn224 s224 s223 0 0 nch W=0.5u L=0.18u
++Mp224 s224 s223 vdd vdd pch W=1u L=0.18u
++Cl224 s224 0 10f
++Mn225 s225 s224 0 0 nch W=0.5u L=0.18u
++Mp225 s225 s224 vdd vdd pch W=1u L=0.18u
++Cl225 s225 0 10f
++Mn226 s226 s225 0 0 nch W=0.5u L=0.18u
++Mp226 s226 s225 vdd vdd pch W=1u L=0.18u
++Cl226 s226 0 10f
++Mn227 s227 s226 0 0 nch W=0.5u L=0.18u
++Mp227 s227 s226 vdd vdd pch W=1u L=0.18u
++Cl227 s227 0 10f
++Mn228 s228 s227 0 0 nch W=0.5u L=0.18u
++Mp228 s228 s227 vdd vdd pch W=1u L=0.18u
++Cl228 s228 0 10f
++Mn229 s229 s228 0 0 nch W=0.5u L=0.18u
++Mp229 s229 s228 vdd vdd pch W=1u L=0.18u
++Cl229 s229 0 10f
++Mn230 s230 s229 0 0 nch W=0.5u L=0.18u
++Mp230 s230 s229 vdd vdd pch W=1u L=0.18u
++Cl230 s230 0 10f
++Mn231 s231 s230 0 0 nch W=0.5u L=0.18u
++Mp231 s231 s230 vdd vdd pch W=1u L=0.18u
++Cl231 s231 0 10f
++Mn232 s232 s231 0 0 nch W=0.5u L=0.18u
++Mp232 s232 s231 vdd vdd pch W=1u L=0.18u
++Cl232 s232 0 10f
++Mn233 s233 s232 0 0 nch W=0.5u L=0.18u
++Mp233 s233 s232 vdd vdd pch W=1u L=0.18u
++Cl233 s233 0 10f
++Mn234 s234 s233 0 0 nch W=0.5u L=0.18u
++Mp234 s234 s233 vdd vdd pch W=1u L=0.18u
++Cl234 s234 0 10f
++Mn235 s235 s234 0 0 nch W=0.5u L=0.18u
++Mp235 s235 s234 vdd vdd pch W=1u L=0.18u
++Cl235 s235 0 10f
++Mn236 s236 s235 0 0 nch W=0.5u L=0.18u
++Mp236 s236 s235 vdd vdd pch W=1u L=0.18u
++Cl236 s236 0 10f
++Mn237 s237 s236 0 0 nch W=0.5u L=0.18u
++Mp237 s237 s236 vdd vdd pch W=1u L=0.18u
++Cl237 s237 0 10f
++Mn238 s238 s237 0 0 nch W=0.5u L=0.18u
++Mp238 s238 s237 vdd vdd pch W=1u L=0.18u
++Cl238 s238 0 10f
++Mn239 s239 s238 0 0 nch W=0.5u L=0.18u
++Mp239 s239 s238 vdd vdd pch W=1u L=0.18u
++Cl239 s239 0 10f
++Mn240 s240 s239 0 0 nch W=0.5u L=0.18u
++Mp240 s240 s239 vdd vdd pch W=1u L=0.18u
++Cl240 s240 0 10f
++Mn241 s241 s240 0 0 nch W=0.5u L=0.18u
++Mp241 s241 s240 vdd vdd pch W=1u L=0.18u
++Cl241 s241 0 10f
++Mn242 s242 s241 0 0 nch W=0.5u L=0.18u
++Mp242 s242 s241 vdd vdd pch W=1u L=0.18u
++Cl242 s242 0 10f
++Mn243 s243 s242 0 0 nch W=0.5u L=0.18u
++Mp243 s243 s242 vdd vdd pch W=1u L=0.18u
++Cl243 s243 0 10f
++Mn244 s244 s243 0 0 nch W=0.5u L=0.18u
++Mp244 s244 s243 vdd vdd pch W=1u L=0.18u
++Cl244 s244 0 10f
++Mn245 s245 s244 0 0 nch W=0.5u L=0.18u
++Mp245 s245 s244 vdd vdd pch W=1u L=0.18u
++Cl245 s245 0 10f
++Mn246 s246 s245 0 0 nch W=0.5u L=0.18u
++Mp246 s246 s245 vdd vdd pch W=1u L=0.18u
++Cl246 s246 0 10f
++Mn247 s247 s246 0 0 nch W=0.5u L=0.18u
++Mp247 s247 s246 vdd vdd pch W=1u L=0.18u
++Cl247 s247 0 10f
++Mn248 s248 s247 0 0 nch W=0.5u L=0.18u
++Mp248 s248 s247 vdd vdd pch W=1u L=0.18u
++Cl248 s248 0 10f
++Mn249 s249 s248 0 0 nch W=0.5u L=0.18u
++Mp249 s249 s248 vdd vdd pch W=1u L=0.18u
++Cl249 s249 0 10f
++Mn250 s250 s249 0 0 nch W=0.5u L=0.18u
++Mp250 s250 s249 vdd vdd pch W=1u L=0.18u
++Cl250 s250 0 10f
++Mn251 s251 s250 0 0 nch W=0.5u L=0.18u
++Mp251 s251 s250 vdd vdd pch W=1u L=0.18u
++Cl251 s251 0 10f
++Mn252 s252 s251 0 0 nch W=0.5u L=0.18u
++Mp252 s252 s251 vdd vdd pch W=1u L=0.18u
++Cl252 s252 0 10f
++Mn253 s253 s252 0 0 nch W=0.5u L=0.18u
++Mp253 s253 s252 vdd vdd pch W=1u L=0.18u
++Cl253 s253 0 10f
++Mn254 s254 s253 0 0 nch W=0.5u L=0.18u
++Mp254 s254 s253 vdd vdd pch W=1u L=0.18u
++Cl254 s254 0 10f
++Mn255 s255 s254 0 0 nch W=0.5u L=0.18u
++Mp255 s255 s254 vdd vdd pch W=1u L=0.18u
++Cl255 s255 0 10f
++Mn256 s256 s255 0 0 nch W=0.5u L=0.18u
++Mp256 s256 s255 vdd vdd pch W=1u L=0.18u
++Cload s256 0 10f
++.tran 0.1n 50n
++* perstep: the corpus deck with one-solve acceptance on (item 4); same
++* .expected.json as the corpus copy.
++.options iter1tol=1e-2
++.end
+diff --git a/src/analysis/tests/perstep.assets/vacask_ring.sp b/src/analysis/tests/perstep.assets/vacask_ring.sp
+new file mode 100644
+index 0000000..b09a829
+--- /dev/null
++++ b/src/analysis/tests/perstep.assets/vacask_ring.sp
+@@ -0,0 +1,581 @@
++* PSP103 wrappers and models
++* Expected results: vacask_ring.expected.json
++* Origin: benchmark/fixtures/vacask/ring/circuit.sp
++* Instance names start with 'm' (SPICE device letter for MOSFETs).
++
++.subckt nmos d g s b w=1u l=0.2u ld=0.5u ls=0.5u
++  mn d g s b psp103n w={w} l={l} ad={w*ld} as={w*ls} pd={2*(w+ld)} ps={2*(w+ls)}
++.ends
++
++.subckt pmos d g s b w=1u l=0.2u ld=0.5u ls=0.5u
++  mp d g s b psp103p w={w} l={l} ad={w*ld} as={w*ls} pd={2*(w+ld)} ps={2*(w+ls)}
++.ends
++
++.model psp103n NMOS(level=1040
+++    tr=27.0
+++    dta=0
+++    swgeo=1
+++    qmc=1.0
+++    lvaro=-10.0e-9
+++    lvarl=0
+++    lvarw=0
+++    lap=10.0e-9
+++    wvaro=10.0e-9
+++    wvarl=0
+++    wvarw=0
+++    wot=0
+++    dlq=0
+++    dwq=0
+++    vfbo=-1.1
+++    vfbl=0
+++    vfbw=0
+++    vfblw=0
+++    stvfbo=5.0e-4
+++    stvfbl=0
+++    stvfbw=0
+++    stvfblw=0
+++    toxo=1.5e-9
+++    epsroxo=3.9
+++    nsubo=3.0e+23
+++    nsubw=0
+++    wseg=1.5e-10
+++    npck=1.0e+24
+++    npckw=0
+++    wsegp=0.9e-8
+++    lpck=5.5e-8
+++    lpckw=0
+++    fol1=2.0e-2
+++    fol2=5.0e-6
+++    facneffaco=0.8
+++    facneffacl=0
+++    facneffacw=0
+++    facneffaclw=0
+++    gfacnudo=0.1
+++    gfacnudl=0
+++    gfacnudlexp=1
+++    gfacnudw=0
+++    gfacnudlw=0
+++    vsbnudo=0
+++    dvsbnudo=1
+++    vnsubo=0
+++    nslpo=0.05
+++    dnsubo=0
+++    dphibo=0
+++    dphibl=0
+++    dphiblexp=1.0
+++    dphibw=0
+++    dphiblw=0
+++    delvtaco=0
+++    delvtacl=0
+++    delvtaclexp=1
+++    delvtacw=0
+++    delvtaclw=0
+++    npo=1.5e+26
+++    npl=10.0e-18
+++    cto=5.0e-15
+++    ctl=4.0e-2
+++    ctlexp=0.6
+++    ctw=0
+++    ctlw=0
+++    toxovo=1.5e-9
+++    toxovdo=2.0e-9
+++    lov=10.0e-9
+++    lovd=0
+++    novo=7.5e+25
+++    novdo=5.0e+25
+++    cfl=3.0e-4
+++    cflexp=2.0
+++    cfw=5.0e-3
+++    cfbo=0.3
+++    uo=3.5e-2
+++    fbet1=-0.3
+++    fbet1w=0.15
+++    lp1=1.5e-7
+++    lp1w=-2.5e-2
+++    fbet2=50.0
+++    lp2=8.5e-10
+++    betw1=5.0e-2
+++    betw2=-2.0e-2
+++    wbet=5.0e-10
+++    stbeto=1.75
+++    stbetl=-2.0e-2
+++    stbetw=-2.0e-3
+++    stbetlw=-3.0e-3
+++    mueo=0.6
+++    muew=-1.2e-2
+++    stmueo=0.5
+++    themuo=2.75
+++    stthemuo=-0.1
+++    cso=1.0e-2
+++    csl=0
+++    cslexp=1
+++    csw=0
+++    cslw=0
+++    stcso=-5.0
+++    xcoro=0.15
+++    xcorl=2.0e-3
+++    xcorw=-3.0e-2
+++    xcorlw=-3.5e-3
+++    stxcoro=1.25
+++    fetao=1
+++    rsw1=50
+++    rsw2=5.0e-2
+++    strso=-2.0
+++    rsbo=0
+++    rsgo=0
+++    thesato=1.0e-6
+++    thesatl=0.6
+++    thesatlexp=0.75
+++    thesatw=-1.0e-2
+++    thesatlw=0
+++    stthesato=1.5
+++    stthesatl=-2.5e-2
+++    stthesatw=-2.0e-2
+++    stthesatlw=-5.0e-3
+++    thesatbo=0.15
+++    thesatgo=0.75
+++    axo=20
+++    axl=0.2
+++    alpl=7.0e-3
+++    alplexp=0.6
+++    alpw=5.0e-2
+++    alp1l1=2.5e-2
+++    alp1lexp=0.4
+++    alp1l2=0.1
+++    alp1w=8.5e-3
+++    alp2l1=0.5
+++    alp2lexp=0
+++    alp2l2=0.5
+++    alp2w=-0.2
+++    vpo=0.25
+++    a1o=1.0
+++    a1l=0
+++    a1w=0
+++    a2o=10.0
+++    sta2o=-0.5
+++    a3o=1.0
+++    a3l=0
+++    a3w=0
+++    a4o=0
+++    a4l=0
+++    a4w=0
+++    gcoo=5.0
+++    iginvlw=50.0
+++    igovw=10.0
+++    igovdw=0
+++    stigo=1.5
+++    gc2o=1.0
+++    gc3o=-1.0
+++    chibo=3.1
+++    agidlw=50.0
+++    agidldw=0
+++    bgidlo=35.0
+++    bgidldo=41
+++    stbgidlo=-5.0e-4
+++    stbgidldo=0
+++    cgidlo=0.15
+++    cgidldo=0
+++    cgbovl=0
+++    cfrw=5.0e-17
+++    cfrdw=0
+++    fnto=1
+++    nfalw=8.0e+22
+++    nfblw=3.0e7
+++    nfclw=0
+++    rgo=0
+++    rint=0
+++    rvpoly=0
+++    rshg=0
+++    dlsil=0
+++    rbulko=0
+++    rwello=0
+++    rjundo=0
+++    rjunso=0
+++    swjunexp=0
+++    trj=27.0
+++    imax=1.0e3
+++    vjunref=2.5
+++    fjunq=0.03
+++    cjorbot=1.0e-3
+++    cjorsti=1.0e-9
+++    cjorgat=0.5e-9
+++    vbirbot=0.75
+++    vbirsti=1.0
+++    vbirgat=0.75
+++    pbot=0.35
+++    psti=0.35
+++    pgat=0.6
+++    phigbot=1.16
+++    phigsti=1.16
+++    phiggat=1.16
+++    idsatrbot=5.0e-9
+++    idsatrsti=1.0e-18
+++    idsatrgat=1.0e-18
+++    csrhbot=5.0e2
+++    csrhsti=0
+++    csrhgat=1.0e3
+++    xjunsti=1.0e-8
+++    xjungat=1.0e-9
+++    ctatbot=5.0e2
+++    ctatsti=0
+++    ctatgat=1.0e3
+++    mefftatbot=0.25
+++    mefftatsti=0.25
+++    mefftatgat=0.25
+++    cbbtbot=1.0e-12
+++    cbbtsti=1.0e-18
+++    cbbtgat=1.0e-18
+++    fbbtrbot=1.0e9
+++    fbbtrsti=1.0e9
+++    fbbtrgat=1.0e9
+++    stfbbtbot=-1.0e-3
+++    stfbbtsti=-1.0e-3
+++    stfbbtgat=-1.0e-2
+++    vbrbot=10.0
+++    vbrsti=10.0
+++    vbrgat=10.0
+++    pbrbot=3
+++    pbrsti=4
+++    pbrgat=3
+++    vjunrefd=2.5
+++    fjunqd=0.03
+++    cjorbotd=1.0e-3
+++    cjorstid=1.0e-9
+++    cjorgatd=1.0e-9
+++    vbirbotd=1.0
+++    vbirstid=1.0
+++    vbirgatd=1.0
+++    pbotd=0.5
+++    pstid=0.5
+++    pgatd=0.5
+++    phigbotd=1.16
+++    phigstid=1.16
+++    phiggatd=1.16
+++    idsatrbotd=1.0e-12
+++    idsatrstid=1.0e-18
+++    idsatrgatd=1.0e-18
+++    csrhbotd=1.0e+2
+++    csrhstid=1.0e-4
+++    csrhgatd=1.0e-4
+++    xjunstid=1.0e-7
+++    xjungatd=1.0e-7
+++    ctatbotd=1.0e+2
+++    ctatstid=1.0e-4
+++    ctatgatd=1.0e-4
+++    mefftatbotd=0.25
+++    mefftatstid=0.25
+++    mefftatgatd=0.25
+++    cbbtbotd=1.0e-12
+++    cbbtstid=1.0e-18
+++    cbbtgatd=1.0e-18
+++    fbbtrbotd=1.0e9
+++    fbbtrstid=1.0e9
+++    fbbtrgatd=1.0e9
+++    stfbbtbotd=-1.0e-3
+++    stfbbtstid=-1.0e-3
+++    stfbbtgatd=-1.0e-3
+++    vbrbotd=10.0
+++    vbrstid=10.0
+++    vbrgatd=10.0
+++    pbrbotd=4
+++    pbrstid=4
+++    pbrgatd=4)
++.model psp103p PMOS(level=1040
+++    tr=27.0
+++    dta=0
+++    swgeo=1
+++    qmc=1.0
+++    lvaro=-10.0e-9
+++    lvarl=0
+++    lvarw=0
+++    lap=10.0e-9
+++    wvaro=10.0e-9
+++    wvarl=0
+++    wvarw=0
+++    wot=0
+++    dlq=0
+++    dwq=0
+++    vfbo=-1.1
+++    vfbl=0
+++    vfbw=0
+++    vfblw=0
+++    stvfbo=5.0e-4
+++    stvfbl=0
+++    stvfbw=0
+++    stvfblw=0
+++    toxo=1.5e-9
+++    epsroxo=3.9
+++    nsubo=3.0e+23
+++    nsubw=0
+++    wseg=1.5e-10
+++    npck=1.0e+24
+++    npckw=0
+++    wsegp=0.9e-8
+++    lpck=5.5e-8
+++    lpckw=0
+++    fol1=2.0e-2
+++    fol2=5.0e-6
+++    facneffaco=0.8
+++    facneffacl=0
+++    facneffacw=0
+++    facneffaclw=0
+++    gfacnudo=0.1
+++    gfacnudl=0
+++    gfacnudlexp=1
+++    gfacnudw=0
+++    gfacnudlw=0
+++    vsbnudo=0
+++    dvsbnudo=1
+++    vnsubo=0
+++    nslpo=0.05
+++    dnsubo=0
+++    dphibo=0
+++    dphibl=0
+++    dphiblexp=1.0
+++    dphibw=0
+++    dphiblw=0
+++    delvtaco=0
+++    delvtacl=0
+++    delvtaclexp=1
+++    delvtacw=0
+++    delvtaclw=0
+++    npo=1.5e+26
+++    npl=10.0e-18
+++    cto=5.0e-15
+++    ctl=4.0e-2
+++    ctlexp=0.6
+++    ctw=0
+++    ctlw=0
+++    toxovo=1.5e-9
+++    toxovdo=2.0e-9
+++    lov=10.0e-9
+++    lovd=0
+++    novo=7.5e+25
+++    novdo=5.0e+25
+++    cfl=3.0e-4
+++    cflexp=2.0
+++    cfw=5.0e-3
+++    cfbo=0.3
+++    uo=3.5e-2
+++    fbet1=-0.3
+++    fbet1w=0.15
+++    lp1=1.5e-7
+++    lp1w=-2.5e-2
+++    fbet2=50.0
+++    lp2=8.5e-10
+++    betw1=5.0e-2
+++    betw2=-2.0e-2
+++    wbet=5.0e-10
+++    stbeto=1.75
+++    stbetl=-2.0e-2
+++    stbetw=-2.0e-3
+++    stbetlw=-3.0e-3
+++    mueo=0.6
+++    muew=-1.2e-2
+++    stmueo=0.5
+++    themuo=2.75
+++    stthemuo=-0.1
+++    cso=1.0e-2
+++    csl=0
+++    cslexp=1
+++    csw=0
+++    cslw=0
+++    stcso=-5.0
+++    xcoro=0.15
+++    xcorl=2.0e-3
+++    xcorw=-3.0e-2
+++    xcorlw=-3.5e-3
+++    stxcoro=1.25
+++    fetao=1
+++    rsw1=50
+++    rsw2=5.0e-2
+++    strso=-2.0
+++    rsbo=0
+++    rsgo=0
+++    thesato=1.0e-6
+++    thesatl=0.6
+++    thesatlexp=0.75
+++    thesatw=-1.0e-2
+++    thesatlw=0
+++    stthesato=1.5
+++    stthesatl=-2.5e-2
+++    stthesatw=-2.0e-2
+++    stthesatlw=-5.0e-3
+++    thesatbo=0.15
+++    thesatgo=0.75
+++    axo=20
+++    axl=0.2
+++    alpl=7.0e-3
+++    alplexp=0.6
+++    alpw=5.0e-2
+++    alp1l1=2.5e-2
+++    alp1lexp=0.4
+++    alp1l2=0.1
+++    alp1w=8.5e-3
+++    alp2l1=0.5
+++    alp2lexp=0
+++    alp2l2=0.5
+++    alp2w=-0.2
+++    vpo=0.25
+++    a1o=1.0
+++    a1l=0
+++    a1w=0
+++    a2o=10.0
+++    sta2o=-0.5
+++    a3o=1.0
+++    a3l=0
+++    a3w=0
+++    a4o=0
+++    a4l=0
+++    a4w=0
+++    gcoo=5.0
+++    iginvlw=50.0
+++    igovw=10.0
+++    igovdw=0
+++    stigo=1.5
+++    gc2o=1.0
+++    gc3o=-1.0
+++    chibo=3.1
+++    agidlw=50.0
+++    agidldw=0
+++    bgidlo=35.0
+++    bgidldo=41
+++    stbgidlo=-5.0e-4
+++    stbgidldo=0
+++    cgidlo=0.15
+++    cgidldo=0
+++    cgbovl=0
+++    cfrw=5.0e-17
+++    cfrdw=0
+++    fnto=1
+++    nfalw=8.0e+22
+++    nfblw=3.0e7
+++    nfclw=0
+++    rgo=0
+++    rint=0
+++    rvpoly=0
+++    rshg=0
+++    dlsil=0
+++    rbulko=0
+++    rwello=0
+++    rjundo=0
+++    rjunso=0
+++    swjunexp=0
+++    trj=27.0
+++    imax=1.0e3
+++    vjunref=2.5
+++    fjunq=0.03
+++    cjorbot=1.0e-3
+++    cjorsti=1.0e-9
+++    cjorgat=0.5e-9
+++    vbirbot=0.75
+++    vbirsti=1.0
+++    vbirgat=0.75
+++    pbot=0.35
+++    psti=0.35
+++    pgat=0.6
+++    phigbot=1.16
+++    phigsti=1.16
+++    phiggat=1.16
+++    idsatrbot=5.0e-9
+++    idsatrsti=1.0e-18
+++    idsatrgat=1.0e-18
+++    csrhbot=5.0e2
+++    csrhsti=0
+++    csrhgat=1.0e3
+++    xjunsti=1.0e-8
+++    xjungat=1.0e-9
+++    ctatbot=5.0e2
+++    ctatsti=0
+++    ctatgat=1.0e3
+++    mefftatbot=0.25
+++    mefftatsti=0.25
+++    mefftatgat=0.25
+++    cbbtbot=1.0e-12
+++    cbbtsti=1.0e-18
+++    cbbtgat=1.0e-18
+++    fbbtrbot=1.0e9
+++    fbbtrsti=1.0e9
+++    fbbtrgat=1.0e9
+++    stfbbtbot=-1.0e-3
+++    stfbbtsti=-1.0e-3
+++    stfbbtgat=-1.0e-2
+++    vbrbot=10.0
+++    vbrsti=10.0
+++    vbrgat=10.0
+++    pbrbot=3
+++    pbrsti=4
+++    pbrgat=3
+++    vjunrefd=2.5
+++    fjunqd=0.03
+++    cjorbotd=1.0e-3
+++    cjorstid=1.0e-9
+++    cjorgatd=1.0e-9
+++    vbirbotd=1.0
+++    vbirstid=1.0
+++    vbirgatd=1.0
+++    pbotd=0.5
+++    pstid=0.5
+++    pgatd=0.5
+++    phigbotd=1.16
+++    phigstid=1.16
+++    phiggatd=1.16
+++    idsatrbotd=1.0e-12
+++    idsatrstid=1.0e-18
+++    idsatrgatd=1.0e-18
+++    csrhbotd=1.0e+2
+++    csrhstid=1.0e-4
+++    csrhgatd=1.0e-4
+++    xjunstid=1.0e-7
+++    xjungatd=1.0e-7
+++    ctatbotd=1.0e+2
+++    ctatstid=1.0e-4
+++    ctatgatd=1.0e-4
+++    mefftatbotd=0.25
+++    mefftatstid=0.25
+++    mefftatgatd=0.25
+++    cbbtbotd=1.0e-12
+++    cbbtstid=1.0e-18
+++    cbbtgatd=1.0e-18
+++    fbbtrbotd=1.0e9
+++    fbbtrstid=1.0e9
+++    fbbtrgatd=1.0e9
+++    stfbbtbotd=-1.0e-3
+++    stfbbtstid=-1.0e-3
+++    stfbbtgatd=-1.0e-3
+++    vbrbotd=10.0
+++    vbrstid=10.0
+++    vbrgatd=10.0
+++    pbrbotd=4
+++    pbrstid=4
+++    pbrgatd=4)
++
++* 9 stage CMOS ring oscillator (VACASK benchmark)
++* 18 PSP MOSFETs, 1.2V supply
++
++.subckt inverter in out vdd vss w=1u l=0.2u pfact=2
++  xmp out in vdd vdd pmos w={w*pfact} l={l}
++  xmn out in vss vss nmos w={w} l={l}
++.ends
++
++i0 0 1 dc 0 pulse 0 10u 1n 1n 1n 1n
++xu1 1 2 vdd 0  inverter w={10u} l={1u}
++xu2 2 3 vdd 0  inverter w={10u} l={1u}
++xu3 3 4 vdd 0  inverter w={10u} l={1u}
++xu4 4 5 vdd 0  inverter w={10u} l={1u}
++xu5 5 6 vdd 0  inverter w={10u} l={1u}
++xu6 6 7 vdd 0  inverter w={10u} l={1u}
++xu7 7 8 vdd 0  inverter w={10u} l={1u}
++xu8 8 9 vdd 0  inverter w={10u} l={1u}
++xu9 9 1 vdd 0  inverter w={10u} l={1u}
++
++vdd vdd 0 1.2
++
++.options method=trap klu
++
++.tran 0.05n 1u 0 0.05n
++
++* perstep: the corpus deck with one-solve acceptance on (item 4); same
++* .expected.json as the corpus copy.
++.options iter1tol=1e-2
++.end
+diff --git a/src/analysis/tests/perstep.zig b/src/analysis/tests/perstep.zig
+new file mode 100644
+index 0000000..2866531
+--- /dev/null
++++ b/src/analysis/tests/perstep.zig
+@@ -0,0 +1,392 @@
++//! `perstep:` tests of the per-step economies of the transient Newton:
++//! one-solve acceptance of linear circuits (`converger.OneSolve.linear`),
++//! accepted charges taken from the last Newton stamp
++//! (`Circuit.newton_q`), the staged G + alpha C pass
++//! (`direct.Solver.stageCombined`) and `.options iter1tol`.
++//! Oracles: the same run with the economy forced off (a reference
++//! implementation), bit for bit, counted through `Sim`'s step statistics,
++//! the device hooks and `direct.test_passes`; for `iter1tol`, the default
++//! run within its Newton tolerance.
++
++const std = @import("std");
++const testing = std.testing;
++const Allocator = std.mem.Allocator;
++const root = @import("../types.zig");
++const Sim = @import("../tran/Sim.zig");
++const tran_types = @import("../tran/types.zig");
++const converger = @import("solver").converger;
++const direct = @import("solver").direct;
++const contract = @import("contract");
++const models = @import("models");
++const evaluator = @import("device_eval");
++const device = @import("device");
++const Builder = @import("builder").Builder;
++const Options = tran_types.Options;
++const Waveform = tran_types.Waveform;
++const Planes = device.abi.Planes;
++
++/// What one transient left behind.
++const Run = struct {
++    attempts: u64,
++    nr_iters: u64,
++    /// `Sim.init`'s choice, before `Setup` replaced it.
++    chosen: converger.OneSolve,
++    /// The recorded rows, point-major; owned.
++    rows: []f64,
++    /// `direct.test_passes` over the step loop.
++    passes: u64,
++    /// Charge-pass hook calls (`eval_q`, `accept_q`) of the counted batch.
++    charge_passes: u64,
++
++    fn deinit(r: Run, gpa: Allocator) void {
++        gpa.free(r.rows);
++    }
++};
++
++/// What a run changes on the circuit after `Sim.init`.
++const Setup = struct {
++    one_solve: ?converger.OneSolve = null,
++    check_reuse: ?bool = null,
++    /// The batch whose charge passes `Run.charge_passes` counts.
++    count: ?[]const u8 = null,
++};
++
++/// Counts the charge passes of one batch, forwarding to its own hooks.
++const ChargeCount = struct {
++    var eval_q: ?*const fn (*anyopaque, *const Planes, u32, u32, []const f64, f64) void = null;
++    var accept_q: ?*const fn (*anyopaque, *const Planes, u32, u32, []const f64) void = null;
++    var calls: u64 = 0;
++
++    fn evalQ(ctx: *anyopaque, pl: *const Planes, first: u32, last: u32, x: []const f64, t: f64) void {
++        calls += 1;
++        eval_q.?(ctx, pl, first, last, x, t);
++    }
++    fn acceptQ(ctx: *anyopaque, pl: *const Planes, first: u32, last: u32, x: []const f64) void {
++        calls += 1;
++        accept_q.?(ctx, pl, first, last, x);
++    }
++};
++
++/// Runs `options` on `ckt` from `x0` through `Sim` and returns its counts
++/// and rows. Expects the run to reach t_stop.
++fn runTran(gpa: Allocator, ckt: *root.Circuit, x0: []const f64, probes: []const u32, options: Options, setup: Setup) !Run {
++    const x = try gpa.dupe(f64, x0);
++    defer gpa.free(x);
++    var wf = try Waveform.init(gpa, @intCast(probes.len), 256);
++    defer wf.deinit();
++    // The batch borrows `hooks` for this run only.
++    var hooks: device.abi.Hooks = undefined;
++    var counted: ?struct { b: *device.abi.Batch, own: *const device.abi.Hooks } = null;
++    defer if (counted) |c| {
++        c.b.hooks = c.own;
++    };
++    if (setup.count) |name| for (ckt.batches) |*b| {
++        if (!std.mem.eql(u8, b.type_name, name)) continue;
++        counted = .{ .b = b, .own = b.hooks };
++        hooks = b.hooks.*;
++        ChargeCount.eval_q = hooks.eval_q;
++        ChargeCount.accept_q = hooks.accept_q;
++        if (hooks.eval_q != null) hooks.eval_q = ChargeCount.evalQ;
++        if (hooks.accept_q != null) hooks.accept_q = ChargeCount.acceptQ;
++        b.hooks = &hooks;
++    };
++    var s: Sim = undefined;
++    try Sim.init(&s, ckt, x, probes, &wf, options, gpa, null, null);
++    defer s.deinit();
++    const chosen = ckt.one_solve;
++    if (setup.one_solve) |o| ckt.one_solve = o;
++    if (setup.check_reuse) |c| ckt.check_reuse = c;
++    direct.test_passes.nnz = 0;
++    ChargeCount.calls = 0;
++    try testing.expect(try s.drive());
++    return .{
++        .attempts = s.st.attempts,
++        .nr_iters = s.st.nr_iters,
++        .chosen = chosen,
++        .rows = try gpa.dupe(f64, wf.data()),
++        .passes = direct.test_passes.nnz,
++        .charge_passes = ChargeCount.calls,
++    };
++}
++
++/// A PULSE source into `sections` RC sections (1 kOhm, 1 pF), with a diode
++/// from the last node to ground when `diode`. Returns the prepared circuit
++/// and the last node.
++fn ladder(gpa: Allocator, lib: *const device.Library, sections: u32, diode: bool) !struct { device.Circuit, u32 } {
++    var b = try Builder.init(gpa, lib);
++    const in = try b.addNode();
++    try b.addDevice(models.vsource, "", &.{ .waveform = 1, .pulse_v1 = 0, .pulse_v2 = 1, .pulse_td = 0.2e-9, .pulse_tr = 0.1e-9, .pulse_tf = 0.1e-9, .pulse_pw = 2e-9, .pulse_per = 5e-9 }, &.{}, .{ in, root.GROUND });
++    var prev = in;
++    for (0..sections) |_| {
++        const next = try b.addNode();
++        try b.addDevice(models.resistor, "", &.{ .r = 1e3 }, &.{}, .{ prev, next });
++        try b.addDevice(models.capacitor, "", &.{ .c = 1e-12 }, &.{}, .{ next, root.GROUND });
++        prev = next;
++    }
++    if (diode) try b.addDevice(models.diode, "", &.{}, &.{}, .{ prev, root.GROUND });
++    return .{ try b.compile(), prev };
++}
++
++const ladder_options: Options = .{ .t_stop = 6e-9, .dt_init = 0.05e-9 };
++
++/// R (1 kOhm) and C (1 nF) from node 1 to ground beside one instance of D,
++/// node 1 starting at 1 V. Caller deinits it.
++fn rcWith(comptime D: type, gpa: Allocator) !root.Circuit {
++    const RStore = evaluator.ProtoStore(models.resistor);
++    const rstore = try gpa.create(RStore);
++    rstore.* = .{};
++    try rstore.append(&.{ .r = 1e3 }, &.{}, .{ 1, 0 });
++    const CStore = evaluator.ProtoStore(models.capacitor);
++    const cstore = try gpa.create(CStore);
++    cstore.* = .{};
++    try cstore.append(&.{ .c = 1e-9 }, &.{}, .{ 1, 0 });
++    const DStore = evaluator.ProtoStore(D);
++    const dstore = try gpa.create(DStore);
++    dstore.* = .{};
++    try dstore.append(&.{}, &.{}, .{ 1, 0 });
++    const protos = [_]evaluator.Proto{
++        .{ .ctx = rstore, .type_name = @typeName(models.resistor), .pattern = RStore.addPattern, .finalize = RStore.finalize, .destroy = RStore.destroy, .apply_perm = RStore.applyPerm },
++        .{ .ctx = cstore, .type_name = @typeName(models.capacitor), .pattern = CStore.addPattern, .finalize = CStore.finalize, .destroy = CStore.destroy, .apply_perm = CStore.applyPerm },
++        .{ .ctx = dstore, .type_name = "extra", .pattern = DStore.addPattern, .finalize = DStore.finalize, .destroy = DStore.destroy, .apply_perm = DStore.applyPerm },
++    };
++    const intern_bytes = try gpa.dupe(u8, "00");
++    const intern_offs = try gpa.dupe(u32, &.{ 0, 1, 2 });
++    return root.freeze(gpa, 2, intern_bytes, intern_offs, &protos, &@as([protos.len]device.DeviceType, @splat(.unset)), null);
++}
++
++const rc_options: Options = .{ .t_stop = 3e-6, .dt_init = 2e-7 };
++
++/// The 1 mS conductance of `Plain`, `Limiter` and `Held`.
++fn conductance(comptime D: type, comptime S: type, xv: *const [2]S.V) contract.Rows(D, S) {
++    const v = contract.probes(D, S, xv);
++    const current = v[0].sub(v[1]).scale(1e-3);
++    return contract.rows(D, S, .{ current, current.neg() });
++}
++
++/// A conductance whose Jacobian VerA would call constant: linear.
++const Plain = struct {
++    pub const U = enum(u8) { p, n };
++    pub const num_ports: usize = 2;
++    pub const Model = struct {};
++    pub const Instance = struct {};
++    pub const constant: contract.Constant = .{ .g = true, .c = true };
++    pub fn eval(comptime S: type, xv: *const [2]S.V, _: *const Model, _: *const Instance, _: contract.SimState) contract.Rows(@This(), S) {
++        return conductance(@This(), S, xv);
++    }
++};
++
++/// `Plain` with a `limit` that clamps nothing: only its presence differs.
++const Limiter = struct {
++    pub const U = enum(u8) { p, n };
++    pub const num_ports: usize = 2;
++    pub const Model = struct {};
++    pub const Instance = struct {};
++    pub const constant: contract.Constant = .{ .g = true, .c = true };
++    pub fn eval(comptime S: type, xv: *const [2]S.V, _: *const Model, _: *const Instance, _: contract.SimState) contract.Rows(@This(), S) {
++        return conductance(@This(), S, xv);
++    }
++    pub fn limit(comptime _: type, _: *const Model, _: *const Instance, cur: [2]f64, _: [2]f64, _: contract.SimState) contract.LimitResult(2) {
++        return .{ .x = cur, .converged = true };
++    }
++};
++
++/// `Plain` with accepted-step state that `eval` never reads.
++const Held = struct {
++    pub const U = enum(u8) { p, n };
++    pub const num_ports: usize = 2;
++    pub const Model = struct {};
++    pub const Instance = struct { v__held__: f64 = 0 };
++    pub const State = struct { committed: f64 = 0 };
++    pub const constant: contract.Constant = .{ .g = true, .c = true };
++    pub fn initState(_: *const Model, _: *const Instance) State {
++        return .{};
++    }
++    pub fn eval(comptime S: type, xv: *const [2]S.V, _: *const Model, _: *const Instance, _: contract.SimState) contract.Rows(@This(), S) {
++        return conductance(@This(), S, xv);
++    }
++    pub fn updateState(comptime _: type, _: *const Model, inst: *Instance, x: [2]f64, _: *State, _: contract.SimState) contract.UpdateResult {
++        inst.v__held__ = x[0] - x[1];
++        return .ok;
++    }
++    pub fn stateCtl(_: *const Model, inst: *Instance, st: *State, op: contract.StateCtlOp) bool {
++        switch (op) {
++            .commit => st.committed = inst.v__held__,
++            .revert => inst.v__held__ = st.committed,
++            .query => {},
++        }
++        return false;
++    }
++};
++
++test "perstep: a linear ladder takes one Newton solve per attempt, bitwise the rows of two" {
++    const gpa = testing.allocator;
++    var lib = try device.Library.init(gpa);
++    defer lib.deinit();
++    var prepared, const out = try ladder(gpa, &lib, 12, false);
++    defer prepared.deinit();
++    const probes = [_]u32{out};
++    var one = try root.Circuit.instantiate(&prepared, gpa);
++    defer one.deinit();
++    const x0 = try gpa.alloc(f64, one.n);
++    defer gpa.free(x0);
++    @memset(x0, 0);
++    const fast = try runTran(gpa, &one, x0, &probes, ladder_options, .{});
++    defer fast.deinit(gpa);
++    var two = try root.Circuit.instantiate(&prepared, gpa);
++    defer two.deinit();
++    const slow = try runTran(gpa, &two, x0, &probes, ladder_options, .{ .one_solve = .{} });
++    defer slow.deinit(gpa);
++    try testing.expect(fast.chosen.linear);
++    try testing.expectEqual(fast.attempts, fast.nr_iters);
++    try testing.expectEqual(2 * slow.attempts, slow.nr_iters);
++    try testing.expectEqual(slow.attempts, fast.attempts);
++    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(slow.rows), std.mem.sliceAsBytes(fast.rows));
++}
++
++test "perstep: a diode in the ladder keeps the second Newton solve" {
++    const gpa = testing.allocator;
++    var lib = try device.Library.init(gpa);
++    defer lib.deinit();
++    var prepared, const out = try ladder(gpa, &lib, 4, true);
++    defer prepared.deinit();
++    var ckt = try root.Circuit.instantiate(&prepared, gpa);
++    defer ckt.deinit();
++    const x0 = try gpa.alloc(f64, ckt.n);
++    defer gpa.free(x0);
++    @memset(x0, 0);
++    const r = try runTran(gpa, &ckt, x0, &.{out}, ladder_options, .{});
++    defer r.deinit(gpa);
++    try testing.expect(!r.chosen.linear);
++    try testing.expect(r.nr_iters >= 2 * r.attempts);
++}
++
++/// A linear RC beside one `D` instance (or digital) keeps two solves.
++fn expectTwoSolves(comptime D: type, digital: bool) !void {
++    const gpa = testing.allocator;
++    var ckt = try rcWith(D, gpa);
++    defer ckt.deinit();
++    if (digital) ckt.batches[0].digital = true;
++    const r = try runTran(gpa, &ckt, &.{ 0, 1 }, &.{1}, rc_options, .{});
++    defer r.deinit(gpa);
++    try testing.expect(!r.chosen.linear);
++    try testing.expectEqual(2 * r.attempts, r.nr_iters);
++}
++
++test "perstep: the one-solve predicate admits the plain conductance" {
++    const gpa = testing.allocator;
++    var ckt = try rcWith(Plain, gpa);
++    defer ckt.deinit();
++    const r = try runTran(gpa, &ckt, &.{ 0, 1 }, &.{1}, rc_options, .{});
++    defer r.deinit(gpa);
++    try testing.expect(r.chosen.linear);
++    try testing.expectEqual(r.attempts, r.nr_iters);
++}
++
++test "perstep: a limiting device keeps the second Newton solve" {
++    try expectTwoSolves(Limiter, false);
++}
++
++test "perstep: a stateful device keeps the second Newton solve" {
++    try expectTwoSolves(Held, false);
++}
++
++test "perstep: a digital (.v) device type keeps the second Newton solve" {
++    try expectTwoSolves(Plain, true);
++}
++
++test "perstep: a converged attempt takes its charges from the last Newton stamp, no charge pass" {
++    const gpa = testing.allocator;
++    var lib = try device.Library.init(gpa);
++    defer lib.deinit();
++    var prepared, const out = try ladder(gpa, &lib, 12, false);
++    defer prepared.deinit();
++    const probes = [_]u32{out};
++    var a = try root.Circuit.instantiate(&prepared, gpa);
++    defer a.deinit();
++    const x0 = try gpa.alloc(f64, a.n);
++    defer gpa.free(x0);
++    @memset(x0, 0);
++    // Two solves per attempt, so the last stamp is at the accepted point;
++    // no check pass, so every charge pass counted is the engine's own.
++    const reused = try runTran(gpa, &a, x0, &probes, ladder_options, .{ .one_solve = .{}, .check_reuse = false, .count = "capacitor" });
++    defer reused.deinit(gpa);
++    try testing.expectEqual(@as(u64, 0), reused.charge_passes);
++    // The same run with every reuse checked against a fresh charge pass.
++    var b = try root.Circuit.instantiate(&prepared, gpa);
++    defer b.deinit();
++    const checked = try runTran(gpa, &b, x0, &probes, ladder_options, .{ .one_solve = .{}, .check_reuse = true, .count = "capacitor" });
++    defer checked.deinit(gpa);
++    try testing.expectEqual(checked.attempts, checked.charge_passes);
++    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(checked.rows), std.mem.sliceAsBytes(reused.rows));
++}
++
++test "perstep: reused charges on a limiting diode ladder equal a fresh charge pass at every step" {
++    const gpa = testing.allocator;
++    var lib = try device.Library.init(gpa);
++    defer lib.deinit();
++    var prepared, const out = try ladder(gpa, &lib, 4, true);
++    defer prepared.deinit();
++    var ckt = try root.Circuit.instantiate(&prepared, gpa);
++    defer ckt.deinit();
++    const x0 = try gpa.alloc(f64, ckt.n);
++    defer gpa.free(x0);
++    @memset(x0, 0);
++    // `checkReuse` panics on a differing bit.
++    const r = try runTran(gpa, &ckt, x0, &.{out}, ladder_options, .{ .check_reuse = true });
++    defer r.deinit(gpa);
++    try testing.expect(r.attempts > 0);
++}
++
++test "perstep: one pass over the matrix values per Newton iteration" {
++    const gpa = testing.allocator;
++    var lib = try device.Library.init(gpa);
++    defer lib.deinit();
++    var prepared, const out = try ladder(gpa, &lib, 12, false);
++    defer prepared.deinit();
++    var ckt = try root.Circuit.instantiate(&prepared, gpa);
++    defer ckt.deinit();
++    const x0 = try gpa.alloc(f64, ckt.n);
++    defer gpa.free(x0);
++    @memset(x0, 0);
++    const r = try runTran(gpa, &ckt, x0, &.{out}, ladder_options, .{ .one_solve = .{} });
++    defer r.deinit(gpa);
++    try testing.expectEqual(r.nr_iters, r.passes);
++}
++
++test "perstep: iter1tol saves Newton solves and stays within the transient's tolerance" {
++    const gpa = testing.allocator;
++    var lib = try device.Library.init(gpa);
++    defer lib.deinit();
++    var prepared, const out = try ladder(gpa, &lib, 4, true);
++    defer prepared.deinit();
++    var runs: [2]Run = undefined;
++    for (&runs, [_]f64{ 0, 1e-2 }) |*r, eta| {
++        var ckt = try root.Circuit.instantiate(&prepared, gpa);
++        defer ckt.deinit();
++        const x0 = try gpa.alloc(f64, ckt.n);
++        defer gpa.free(x0);
++        @memset(x0, 0);
++        var o = ladder_options;
++        o.tol.iter1tol = eta;
++        r.* = try runTran(gpa, &ckt, x0, &.{out}, o, .{});
++    }
++    defer for (runs) |r| r.deinit(gpa);
++    try testing.expectEqual(@as(f64, 0), runs[0].chosen.eta);
++    try testing.expectEqual(@as(f64, 1e-2), runs[1].chosen.eta);
++    try testing.expect(runs[1].nr_iters < runs[0].nr_iters);
++    // Both grids sample one waveform: at the default's times, the other
++    // interpolated, within the step's LTE allowance (trtol * reltol, 7e-3)
++    // plus a millivolt for the interpolation.
++    const a = runs[0].rows;
++    const b = runs[1].rows;
++    var j: usize = 0;
++    var i: usize = 0;
++    while (i < a.len) : (i += 2) {
++        const t = a[i];
++        while (j + 4 <= b.len and b[j + 2] < t) j += 2;
++        if (j + 4 > b.len) break;
++        const w = (t - b[j]) / (b[j + 2] - b[j]);
++        const v = b[j + 1] + w * (b[j + 3] - b[j + 1]);
++        try testing.expectApproxEqAbs(a[i + 1], v, 7e-3 * @abs(a[i + 1]) + 1e-3);
++    }
++}
+diff --git a/src/analysis/tran/Sim.zig b/src/analysis/tran/Sim.zig
+index 597f933..bd5bfd0 100644
+--- a/src/analysis/tran/Sim.zig
++++ b/src/analysis/tran/Sim.zig
+@@ -205,7 +205,8 @@ pub fn lteG(s: *const Sim) []const f64 {
+     return if (s.n_qt > 0) s.qt_g else s.g_row;
+ }
+ 
+-/// Frees the scratch `init` allocated and clears `land_rejects`.
++/// Frees the scratch `init` allocated and clears `land_rejects` and
++/// `one_solve`.
+ pub fn deinit(s: *Sim) void {
+     // Every exit reports, including underflow, cancellation and errors.
+     // Output samples are deliberately separate from accepted solver steps.
+@@ -224,6 +225,7 @@ pub fn deinit(s: *Sim) void {
+     a.free(s.x_prev);
+     a.free(s.x_try);
+     s.ckt.land_rejects = false;
++    s.ckt.one_solve = .{};
+     s.* = undefined;
+ }
+ 
+diff --git a/src/analysis/tran/integrator.zig b/src/analysis/tran/integrator.zig
+index 868c364..4206604 100644
+--- a/src/analysis/tran/integrator.zig
++++ b/src/analysis/tran/integrator.zig
+@@ -20,7 +20,8 @@
+ //! - `pub fn advanceCurrent(method: Method, i_cur: []f64, q0: []const f64, q1: []const f64, q2: []const f64, c: Coeffs) void`
+ //! - `pub fn companionAt(comptime method: Method, comptime accumulate: bool, out: []f64, q0: []const f64, q1: []const f64, q2: []const f64, i_prev: []const f64, c: Coeffs) void`
+ //! - `pub fn Hook(comptime fixed: ?Method) type`, with `assemble(self, ckt, x: []const f64, t: f64) void`,
+-//!   `vals(self, ckt) []f64`, `diagAt(self, ckt, slot: u32) f64`, `accept(self, n: usize) void`
++//!   `vals(self, ckt) []f64`, `valsFor(self, ckt, slv) ![]f64`, `diagAt(self, ckt, slot: u32) f64`,
++//!   `accept(self, n: usize) void`
+ //! - `pub fn rebaseCurrent(i_cur: []f64, q_new: []const f64, q_old: []const f64, alpha: f64) void`
+ //! - `pub fn diagnoseBound(method: Method, cur_method: Method, q: []const []const f64, i_prev: []const f64, g: []const f64, c: Coeffs, lte: LteIn, dts: []const f64) LteDiagnostic`
+ //! - `pub fn stepBound(comptime w: usize, method: Method, cur_method: Method, q: [4][]const f64, i_prev: []const f64, c: Coeffs, lte: LteIn) f64`
+@@ -322,6 +323,15 @@ pub fn Hook(comptime fixed: ?Method) type {
+             return self.a_vals;
+         }
+ 
++        /// `vals` for `newton`'s direct factor through `slv`: tran's G + ag0·C
++        /// staged in the solver's own buffer with its unchanged-matrix test
++        /// in one pass (`Circuit.newtonGCStaged`). Fails only on that
++        /// buffer's first allocation.
++        pub fn valsFor(self: *const Self, ckt: anytype, slv: anytype) ![]f64 {
++            if (fixed != null or !self.has_charge) return self.vals(ckt);
++            return ckt.newtonGCStaged(self.c.ag0, self.a_vals, slv);
++        }
++
+         /// Returns one diagonal of the combined matrix without materializing
+         /// it (`Circuit.gcAt`); the residual gate calls this per unknown.
+         pub fn diagAt(self: *const Self, ckt: anytype, slot: u32) f64 {
+diff --git a/src/analysis/tran/sim_init.zig b/src/analysis/tran/sim_init.zig
+index a3346cc..dae07a8 100644
+--- a/src/analysis/tran/sim_init.zig
++++ b/src/analysis/tran/sim_init.zig
+@@ -29,11 +29,21 @@ const lteSnap = host_ops.lteSnap;
+ const nextBp = Sim.nextBp;
+ const newtonOptions = Sim.newtonOptions;
+ 
++/// Device types whose stamps are affine in x within one solve although VerA
++/// does not mark their Jacobian constant: a source's branch row is
++/// `V(p, n) - value(t)`, and `value` reads `$abstime` and
++/// `$simparam("sourceScaleFactor")`, host state that rules out a baseline
++/// but is fixed within a transient solve. Neither limits, and their timer
++/// state never reaches a hook (`traits.skipsTimerState`).
++// ponytail: hand-kept; a VerA "affine in x" flag beside `constant` would replace it.
++const affine_in_x = std.StaticStringMap(void).initComptime(.{ .{"vsource"}, .{"isource"} });
++
+ /// Everything `simulateWith` did before its step loop, in its order:
+ /// scratch, the charge rings, uic bookkeeping, the baseline, history
+ /// seeding, the tangents' operating point, delay-line seeding, the
+ /// breakpoint and VPI setup, and the t = 0 row. Leaves the device state
+-/// committed at t = 0 and `land_rejects` set; `deinit` clears it.
++/// committed at t = 0, `land_rejects` set and `one_solve` chosen
++/// (`oneSolveOf`); `deinit` clears both.
+ pub fn init(
+     s: *Sim,
+     ckt: *root.Circuit,
+@@ -304,6 +314,8 @@ pub fn init(
+     // differences read.
+     s.dt_old = @splat(s.effective_dt_max);
+     s.attempted_dt = dt;
++    // After `uicStart`, whose solve stays two-iteration.
++    ckt.one_solve = oneSolveOf(ckt, options);
+     if (s.stats_on) std.debug.print(
+         "tran-config: dt_init={e:.17} requested_ceiling={e:.17} effective_ceiling={e:.17} initial_dt={e:.17} dt_min={e:.17} method={s} lte={s} uic={} tol={any}\n",
+         .{ options.dt_init, options.requestedCeiling(.api), s.effective_dt_max, dt, options.dt_min, @tagName(options.method), if (s.n_qt > 0) "charge-tape" else "row", options.uic, options.tol },
+@@ -311,6 +323,35 @@ pub fn init(
+ }
+ 
+ // ---- private ----
++
++/// The transient's `converger.OneSolve`. Linear when every Newton solve is
++/// F(x) = A x - b with A and b fixed within the solve and nothing can refuse
++/// its first iterate: every batch has a constant Jacobian or is
++/// `affine_in_x`, none limits, predicts its first iterate, keeps Newton
++/// history, a convergence or load test, accepted-step state or a bypass,
++/// none is digital, and no VPI application, GPU context, device LU or
++/// solver pin is attached. `iter1tol` (eta) applies without convergence
++/// and load tests, GPU, device LU, VPI or pin. A new hook that can move a
++/// solve's answer or refuse its first iterate must join these tests.
++fn oneSolveOf(ckt: *const root.Circuit, options: Options) converger.OneSolve {
++    if (ckt.vpi != null or ckt.gpuContext() != null or ckt.lu != null or ckt.load_check != null) return .{};
++    switch (ckt.knobs.newton.pin) {
++        .auto, .direct => {},
++        .jfnk, .jfnk_nolu => return .{},
++    }
++    var linear = true;
++    for (ckt.batches) |b| {
++        const h = b.hooks;
++        if (h.check_convergence != null or h.mark_load_check_rows != null) return .{};
++        const affine = b.has_const_jacobian or affine_in_x.has(b.type_name);
++        const stateful = h.apply_limits != null or h.limit_range != null or h.advance_iteration != null or
++            h.predict_first_iterate != null or h.update_state != null or h.update_range != null or
++            h.commit_state != null or h.state_ctl != null or h.bound_step != null or h.accept_q != null;
++        if (b.digital or !affine or stateful or h.set_bypass != null) linear = false;
++    }
++    return .{ .linear = linear, .eta = options.tol.iter1tol };
++}
++
+ /// The t = 0 row: `x` itself after an operating point. Under uic no
+ /// operating point ran and `x` holds only the `.ic` values, which break KVL
+ /// (V1 = 2 V read as 0 V, #161), so the row is instead one step solve over
+diff --git a/src/core/numerics.zig b/src/core/numerics.zig
+index 811daa4..3bd1e4b 100644
+--- a/src/core/numerics.zig
++++ b/src/core/numerics.zig
+@@ -129,6 +129,13 @@ pub const Tolerances = struct {
+     chgtol: f64 = 1e-14,
+     /// Factor by which the truncation-error estimate is assumed to overshoot.
+     trtol: f64 = 7.0,
++    /// `.options iter1tol`: a transient Newton solve accepts its first
++    /// iterate when that iterate's delta score (the largest |dx| over its
++    /// row's reltol*|x| + vntol, or abstol on a current) is at most this,
++    /// nothing limited and no device runs a convergence test
++    /// (`converger.OneSolve.eta`). 0, the default, keeps ngspice's second
++    /// iterate; in [0, 1).
++    iter1tol: f64 = 0,
+     /// `.options temp` for this query alone, in degC (one entry of an HSPICE
+     /// `.temp` list); null runs at the deck temperature.
+     temp_c: ?f64 = null,
+diff --git a/src/core/validate.zig b/src/core/validate.zig
+index a4d1648..de21832 100644
+--- a/src/core/validate.zig
++++ b/src/core/validate.zig
+@@ -183,11 +183,13 @@ fn finite(value: anytype) bool {
+ 
+ /// reltol and trtol scale every acceptance test and step bound, so they must
+ /// be positive. abstol, vntol and chgtol are absolute floors that ngspice
+-/// accepts at 0, leaving the relative part alone.
++/// accepts at 0, leaving the relative part alone. iter1tol is in [0, 1).
+ fn tolerance(t: Tolerances) Error!void {
+     inline for (.{ "reltol", "residual_tol", "trtol" }) |field| try positive(@field(t, field));
+     if (t.abstol < 0 or t.vntol < 0 or t.chgtol < 0 or t.gmin < 0 or t.gmin_start < 0) return error.InvalidQueryOptions;
+     if (t.itl1 == 0 or t.itl2 == 0 or t.itl4 == 0) return error.InvalidQueryOptions;
++    // A delta score of 1 fails the delta test itself.
++    if (!(t.iter1tol >= 0 and t.iter1tol < 1)) return error.InvalidQueryOptions;
+     if (t.temp_c) |c| try kelvin(c);
+ }
+ 
+diff --git a/src/frontend/analysis_options.zig b/src/frontend/analysis_options.zig
+index c52aeb1..8f49f0f 100644
+--- a/src/frontend/analysis_options.zig
++++ b/src/frontend/analysis_options.zig
+@@ -77,7 +77,7 @@ const runlvl_trtol = [6]f64{ 28, 14, 7, 3.5, 1.75, 0.875 };
+ /// Option names outside this list (and the ones `foldOptions` passes on to
+ /// other readers) are not simulated, and each draws a warning in every
+ /// dialect. `gshunt`, `cshunt` and `rshunt` are read by the netlist.
+-const Option = enum(u8) { method, tran_ceiling, reltol, abstol, vntol, gmin, trtol, chgtol, itl1, itl2, itl4, maxord, temp, tnom, delmax, xmu, gshunt, cshunt, rshunt, maxwarns };
++const Option = enum(u8) { method, tran_ceiling, reltol, abstol, vntol, gmin, trtol, chgtol, itl1, itl2, itl4, maxord, temp, tnom, delmax, xmu, gshunt, cshunt, rshunt, maxwarns, iter1tol };
+ 
+ /// Folds the deck's `.options` and `.temp` cards; `InvalidAnalysisArguments`
+ /// on a value out of range, logged with its card. The last `.temp` card
+@@ -132,6 +132,7 @@ fn foldOptions(config: []const netlist.Config, dialect: netlist.Dialect, line: *
+         .{ "absi", .abstol },   .{ "gmindc", .gmin },               .{ "delmax", .delmax },
+         .{ "gshunt", .gshunt }, .{ "cshunt", .cshunt },             .{ "xmu", .xmu },
+         .{ "rshunt", .rshunt }, .{ "tran_ceiling", .tran_ceiling }, .{ "maxwarns", .maxwarns },
++        .{ "iter1tol", .iter1tol },
+     });
+     const methods = std.StaticStringMap(requests.Method).initComptime(.{
+         .{ "gear", .gear_2 }, .{ "trap", .trapezoidal }, .{ "trapezoidal", .trapezoidal }, .{ "bdf", .gear_2 },
+@@ -245,6 +246,11 @@ fn foldOptions(config: []const netlist.Config, dialect: netlist.Dialect, line: *
+                     if (!(value >= 0 and value <= 0.5)) return error.InvalidAnalysisArguments;
+                     o.xmu = value;
+                 },
++                // A delta score of 1 fails the delta test itself.
++                .iter1tol => {
++                    if (!(value >= 0 and value < 1)) return error.InvalidAnalysisArguments;
++                    o.tol.iter1tol = value;
++                },
+                 .gshunt, .cshunt, .rshunt => if (value < 0) return error.InvalidAnalysisArguments,
+                 .maxwarns => {
+                     if (!(value >= 0 and value <= std.math.maxInt(u32))) return error.InvalidAnalysisArguments;
+diff --git a/src/frontend/tests/prepared.zig b/src/frontend/tests/prepared.zig
+index d6a4a21..4b1b384 100644
+--- a/src/frontend/tests/prepared.zig
++++ b/src/frontend/tests/prepared.zig
+@@ -708,3 +708,20 @@ test "every allocation in prepare and build can fail without a leak" {
+     try prepareAndBuild(std.testing.allocator, &lib, src);
+     try std.testing.checkAllAllocationFailures(core.testing.fixed_growth, prepareAndBuild, .{ &lib, src });
+ }
++
++test "perstep: .options iter1tol reaches the transient's tolerances, 0 by default, and fails outside [0, 1)" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const o = try analyses.deckOptions((try parse(a, "one solve\n.options iter1tol=1e-2\n.end\n")).deck.config, .ngspice);
++    try std.testing.expectEqual(@as(f64, 1e-2), o.tol.iter1tol);
++    var tran: Job = .{ .tran = .{ .t_stop = 1e-6, .dt_init = 1e-8 } };
++    analyses.applyDeckOptions(&tran, o);
++    try std.testing.expectEqual(@as(f64, 1e-2), tran.tran.tol.iter1tol);
++    const d = try analyses.deckOptions((try parse(a, "default\n.options reltol=1e-4\n.end\n")).deck.config, .ngspice);
++    try std.testing.expectEqual(@as(f64, 0), d.tol.iter1tol);
++    for ([_][]const u8{ "iter1tol=1", "iter1tol=-1e-3", "iter1tol=2" }) |bad| {
++        const source = try std.fmt.allocPrint(a, "bad\n.options {s}\n.end\n", .{bad});
++        try std.testing.expectError(error.InvalidAnalysisArguments, analyses.deckOptions((try parse(a, source)).deck.config, .ngspice));
++    }
++}
+diff --git a/src/solver/converger.zig b/src/solver/converger.zig
+index 936064f..9afd3ef 100644
+--- a/src/solver/converger.zig
++++ b/src/solver/converger.zig
+@@ -13,9 +13,11 @@
+ //! nodeName, plus `certify: bool` with certifyReserve(), which `newton`
+ //! calls on entry, and certifyPoint(hook, x, t, opts), which `newton` calls
+ //! on every converged x outside the INITFIX pass, before staging, when
+-//! `certify` is true. `hook` provides assemble(sys, x, t),
+-//! vals(sys) (the Jacobian in pattern order), diagAt(sys, slot), and
+-//! optionally residual(sys, x, t) for a residual-only evaluation.
++//! `certify` is true, and an optional `one_solve: OneSolve`. `hook` provides
++//! assemble(sys, x, t), vals(sys) (the Jacobian in pattern order),
++//! diagAt(sys, slot), and optionally residual(sys, x, t) for a
++//! residual-only evaluation and valsFor(sys, slv), `vals` staged for the
++//! direct factor (`direct.Solver.stageCombined`).
+ //!
+ //! Cites ngspice NIiter (maths/ni/niiter.c), NIconvTest (maths/ni/niconv.c)
+ //! and CKTload's nodeset hold (cktload.c); dev/solvers/gpu-lu.md (the device
+@@ -31,6 +33,7 @@
+ //! - `pub const jfnk = jfnk_mod.jfnk`
+ //! - `pub const Tolerances = num.Tolerances`
+ //! - `pub const Options = struct`
++//! - `pub const OneSolve = struct`
+ //! - `pub const force_g = 1e10`
+ //! - `pub const Force = struct`
+ //! - `pub const GminStamp = struct`
+@@ -63,6 +66,9 @@ const newton_sys = @import("newton_sys.zig");
+ const newton_workspace = @import("newton_workspace.zig");
+ const jfnk_mod = @import("jfnk.zig");
+ 
++/// Debug builds run the iteration the linear tier skips (`verifyLinear`).
++const verify_one_solve = @import("builtin").mode == .debug;
++
+ /// `ESPICE_SOLVER` overrides `run`'s choice: direct, jfnk (LU-preconditioned
+ /// GMRES) or jfnk-nolu (Jacobi-preconditioned, no factorization at all).
+ pub const SolverPin = enum {
+@@ -129,6 +135,22 @@ pub const Options = struct {
+     force: []const Force = &.{},
+ };
+ 
++/// Which first iterates direct `newton` accepts without the second solve
++/// that only feeds the delta test, on a system with a `one_solve` field of
++/// this type (the transient's circuit). ngspice never does (niiter.c:
++/// `iterno != 1`). W = 1 only: the lane loop ignores it.
++pub const OneSolve = struct {
++    /// Every solve is linear (`sim_init`'s predicate): x1 = x0 + dx1 is the
++    /// answer up to LU roundoff, the second iteration would accept it, and
++    /// x1 is what that iteration publishes, so the result is the same bits.
++    /// Debug builds run that iteration and assert both.
++    linear: bool = false,
++    /// `.options iter1tol`: accept x1 when iteration 1's delta score is at
++    /// most this, nothing limited and the device gates pass; 0 is off.
++    /// Within Newton tolerance of the two-iteration answer, not bitwise.
++    eta: f64 = 0,
++};
++
+ /// Conductance, in siemens, of a `Force` hold.
+ pub const force_g = 1e10;
+ 
+@@ -287,8 +309,12 @@ pub fn newtonLanes(
+         prof.start();
+         hook.assemble(sys, x, t);
+         prof.lap(.eval);
+-        const v = hook.vals(sys);
++        const v = if (comptime stages(W, @TypeOf(hook))) try hook.valsFor(sys, slv) else hook.vals(sys);
+         loadExtras(sys, v, x, opts);
++        // A load moved the values `valsFor` tested; `factor` tests again.
++        if (comptime stages(W, @TypeOf(hook))) if (opts.gmin > 0 or opts.force.len > 0) {
++            slv.staged = .none;
++        };
+         if (iter == 0) limit = plausibleLimit(sys, x[0..sys.n], sys.rhs[0..sys.n], v);
+         var norm_f: f64 = 0; // read only by the traces
+         if (W == 1) {
+@@ -348,6 +374,8 @@ pub fn newtonLanes(
+         // The loop exit (class B): at W = 1 the INITFIX pass or the
+         // return; above, each lane that passed leaves INITFIX or freezes.
+         if (W == 1) {
++            if (comptime @hasField(S, "one_solve")) if (st.why == .first_iter and oneSolve(sys, hook, ws, x, t, opts, limit, st.scaled))
++                return .{ .converged = true, .iterations = 1 };
+             if (st.converged and init_fix) {
+                 init_fix = false;
+             } else if (st.converged) {
+@@ -496,6 +524,54 @@ pub fn updateAndNorm(comptime W: usize, x: []Lanes(W).V, dx: []const Lanes(W).V,
+ 
+ // ---- private ----
+ 
++/// Whether `newton` at width W takes its matrix through `hook.valsFor`,
++/// which stages it with the factor's unchanged test (`direct.Solver.stageCombined`).
++fn stages(comptime W: usize, comptime H: type) bool {
++    return W == 1 and @hasDecl(newton_sys.Deref(H), "valsFor");
++}
++
++/// The `OneSolve` acceptance of iteration 1's result x1, which `x` holds
++/// after a `finalizeStep` that refused it only as the first iterate. Runs
++/// the gates the second iterate would meet that x1 can meet (the runaway
++/// bound, the device test, staging), and stages x1. False leaves the solve
++/// as `newton` would continue it; a refused staging is a flip, which forces
++/// that iteration as it does after any iterate.
++fn oneSolve(sys: anytype, hook: anytype, ws: *Workspace, x: []f64, t: f64, opts: Options, limit: f64, score: f64) bool {
++    const S = newton_sys.Deref(@TypeOf(sys));
++    const cfg: OneSolve = sys.one_solve;
++    const n = sys.n;
++    if (!(cfg.linear or (cfg.eta > 0 and score <= cfg.eta))) return false;
++    // The residual gate would read F(x1), which no stamp has made.
++    if (opts.init_fix or opts.residual_tol != inf or !plausible(x[0..n], limit)) return false;
++    if (comptime @hasDecl(S, "checkConvergence")) if (!sys.checkConvergence(x[0..n])) return false;
++    if (verify_one_solve and cfg.linear) verifyLinear(sys, hook, ws, x, t, opts);
++    if (comptime @hasDecl(S, "certify") and S.certify) sys.certifyPoint(hook, x[0..n], t, opts);
++    if (comptime @hasDecl(S, "updateStates")) if (sys.updateStates(x[0..n]) != null) return false;
++    return true;
++}
++
++/// Debug builds, linear tier: runs the second iteration `oneSolve` skips,
++/// as `newton` would, and panics unless it would have accepted x1: the
++/// matrix the factored one (the factor skips, `gen` stays) and a delta
++/// score under 1. Leaves x and x_old at x1, as that iteration's acceptance.
++fn verifyLinear(sys: anytype, hook: anytype, ws: *Workspace, x: []f64, t: f64, opts: Options) void {
++    const n = sys.n;
++    const slv = &ws.slv;
++    hook.assemble(sys, x, t);
++    const v = if (comptime stages(1, @TypeOf(hook))) hook.valsFor(sys, slv) catch |e| std.debug.panic("one-solve check: {s}", .{@errorName(e)}) else hook.vals(sys);
++    loadExtras(sys, v, x, opts);
++    if (comptime stages(1, @TypeOf(hook))) if (opts.gmin > 0 or opts.force.len > 0) {
++        slv.staged = .none;
++    };
++    const gen = slv.gen;
++    slv.factor(v, newton_sys.executionOf(sys)) catch |e| std.debug.panic("one-solve check: {s}", .{@errorName(e)});
++    if (slv.gen != gen) std.debug.panic("one-solve check: the matrix moved between iterates 1 and 2", .{});
++    slv.solveNeg(sys.rhs, ws.dx);
++    const score = updateAndNorm(1, x[0..n], ws.dx[0..n], ws.x_old[0..n], sys.current_row[0..n], opts.reltol, opts.abstol, opts.vntol, true);
++    if (!(score < 1.0)) std.debug.panic("one-solve check: the skipped iterate scores {e}", .{score});
++    @memcpy(x[0..n], ws.x_old[0..n]);
++}
++
+ /// `finalizeStep`'s verdict: the lanes it accepted and each lane's delta
+ /// score; `why` names the first gate that refused, read by the W = 1 trace.
+ fn Step(comptime W: usize) type {
+-- 
+2.43.0
+

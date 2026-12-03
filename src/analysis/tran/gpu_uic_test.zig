@@ -55,7 +55,7 @@ test "uic on device step control: the first step's next breakpoint is Sim's, uic
 
     // The device's answer at the same accepted point: the sources' part
     // (the breakpoint kernels' `best`) is `nextBp` without the extra.
-    const src = Sim.nextBp(&ckt, &.{}, null, s.t + s.min_break) orelse inf;
+    const src = if (Sim.nextBp(&ckt, &.{}, null, s.t + s.min_break, s.min_break)) |bp| bp.t else inf;
     st.t_new = s.t;
     st.dt_next = s.dt;
     st.event = lk.step_accept;

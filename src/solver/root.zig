@@ -16,6 +16,7 @@
 //! - `pub const freq_solve = @import("freq_solve.zig")`
 //! - `pub const gmres = @import("gmres.zig")`
 //! - `pub const gcrodr = @import("gcrodr.zig")`
+//! - `pub const reuse = @import("reuse.zig")`
 //! - `pub const converger = @import("converger.zig")`
 //! - `pub const confirm = @import("confirm.zig")`
 //! - `pub const lanes = @import("lane/lanes.zig")`
@@ -32,6 +33,8 @@ pub const arnoldi = @import("arnoldi.zig");
 pub const freq_solve = @import("freq_solve.zig");
 pub const gmres = @import("gmres.zig");
 pub const gcrodr = @import("gcrodr.zig");
+/// Stale-factor GMRES for Newton's linear solves (`ESPICE_SOLVER=reuse`).
+pub const reuse = @import("reuse.zig");
 pub const converger = @import("converger.zig");
 /// Lever C3's confirm step in the Newton loop (`ESPICE_PERF`).
 pub const confirm = @import("confirm.zig");

@@ -1,0 +1,1899 @@
+From 89b1fb6431aafb9a1d4fd9ada4a6071464544890 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 03:10:52 +0000
+Subject: [PATCH 2/4] solver/blr: block low-rank LU of a dense trailing block,
+ with its oracles
+
+Compress-update-factor BLR LU with a global threshold (Higham and Mary,
+MIMS EPrint 2019.15), truncated QRCP compression and recompression of
+low-rank updates, block-restricted partial pivoting, solve, iterative
+refinement with a LAWN 41 verdict, and a rank/bytes/multiply-add census.
+Tests (all named blr:): K1 backward error against the paper's bound on
+500 seeded matrices, K2 eps = 0 against dense_lu, K3 refinement
+verdicts, K4 exact off-diagonal rank, and the trailing Schur complement
+of seeded RC meshes under the engine's ordering.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ src/solver/blr/lowrank.zig | 315 +++++++++++++++++++++
+ src/solver/blr/measure.zig | 533 ++++++++++++++++++++++++++++++++++
+ src/solver/blr/refine.zig  |  91 ++++++
+ src/solver/blr/root.zig    | 566 +++++++++++++++++++++++++++++++++++++
+ src/solver/blr/tests.zig   | 331 ++++++++++++++++++++++
+ 5 files changed, 1836 insertions(+)
+ create mode 100644 src/solver/blr/lowrank.zig
+ create mode 100644 src/solver/blr/measure.zig
+ create mode 100644 src/solver/blr/refine.zig
+ create mode 100644 src/solver/blr/root.zig
+ create mode 100644 src/solver/blr/tests.zig
+
+diff --git a/src/solver/blr/lowrank.zig b/src/solver/blr/lowrank.zig
+new file mode 100644
+index 0000000..ae6cccf
+--- /dev/null
++++ b/src/solver/blr/lowrank.zig
+@@ -0,0 +1,315 @@
++//! Low-rank compression for the BLR kernel (`root.zig`): a dense block, or a
++//! sum of two low-rank products, in; X Y^T with ||B - X Y^T||_F <= tol out,
++//! or "stays dense" when the rank passes the block's cap. Blocks are
++//! row-major; a low-rank block of rank r stores X (rows x r) then Y
++//! (cols x r), both row-major, in the block's own slot.
++//!
++//! Truncated Householder QR with column pivoting (QRCP). Cites: Businger and
++//! Golub, "Linear least squares solutions by Householder transformations",
++//! Numer. Math. 7, 1965 (QRCP itself; from memory, unverified). The stop
++//! test is the exact Frobenius norm of the trailing block, recomputed every
++//! step, so ||B P - Q_k R_k||_F <= tol holds without LAPACK's norm
++//! downdating: the bound Higham and Mary, "Solving block low-rank linear
++//! systems by LU factorization is numerically stable", MIMS EPrint 2019.15,
++//! Assumption 2.4, asks of a truncated SVD (opened). Recompression of a sum
++//! follows their Lemma 3.4: QR of both concatenated factors, then truncate
++//! the small middle product.
++//!
++//! Contents:
++//! - `pub const Scratch = struct`
++//!   - `pub fn len(b: usize) usize`
++//!   - `pub fn init(buf: []f64, perm: []u16, b: usize) Scratch`
++//! - `pub fn compress(rows: usize, cols: usize, slot: []f64, tol: f64, cap: usize, s: Scratch, madds: *u64) ?usize`
++//! - `pub fn recompress(rows: usize, cols: usize, slot: []f64, ra: usize, xb: []const f64, yb: []const f64, rb: usize, tol: f64, cap: usize, s: Scratch, madds: *u64) ?usize`
++
++const std = @import("std");
++const assert = std.debug.assert;
++
++/// Workspace for one compression of a block of at most b x b, carved from a
++/// caller-owned buffer of `len(b)` f64s and a `perm` of 3b u16s. Every
++/// field holds a b x b column-major matrix or a length-b vector.
++pub const Scratch = struct {
++    /// Concatenated left factors, then their QR.
++    xc: []f64,
++    /// Concatenated right factors, then their QR.
++    yc: []f64,
++    /// The middle product, then its QRCP.
++    mid: []f64,
++    /// Explicit Q of `xc` and of `yc`.
++    qx: []f64,
++    qy: []f64,
++    /// Explicit Q of `mid`.
++    qm: []f64,
++    tau: [3][]f64,
++    nrm: []f64,
++    perm: [3][]u16,
++
++    /// f64s `init` carves for blocks of at most b x b.
++    pub fn len(b: usize) usize {
++        return 6 * b * b + 4 * b;
++    }
++
++    /// Carves the workspace. Asserts that `buf` holds `len(b)` f64s and
++    /// `perm` 3b entries.
++    pub fn init(buf: []f64, perm: []u16, b: usize) Scratch {
++        assert(buf.len >= len(b));
++        assert(perm.len >= 3 * b);
++        const bb = b * b;
++        return .{
++            .xc = buf[0..bb],
++            .yc = buf[bb..][0..bb],
++            .mid = buf[2 * bb ..][0..bb],
++            .qx = buf[3 * bb ..][0..bb],
++            .qy = buf[4 * bb ..][0..bb],
++            .qm = buf[5 * bb ..][0..bb],
++            .tau = .{ buf[6 * bb ..][0..b], buf[6 * bb + b ..][0..b], buf[6 * bb + 2 * b ..][0..b] },
++            .nrm = buf[6 * bb + 3 * b ..][0..b],
++            .perm = .{ perm[0..b], perm[b..][0..b], perm[2 * b ..][0..b] },
++        };
++    }
++};
++
++/// Compresses the dense rows x cols block in `slot` (row-major) in place to
++/// X Y^T with ||B - X Y^T||_F <= tol and X orthonormal, and returns its
++/// rank r <= cap; the slot then holds X then Y. Null, with the slot
++/// untouched, when the rank at `tol` passes `cap`. A zero block returns
++/// rank 0. Asserts that the block fits the scratch and `slot` holds it.
++pub fn compress(rows: usize, cols: usize, slot: []f64, tol: f64, cap: usize, s: Scratch, madds: *u64) ?usize {
++    assert(slot.len >= rows * cols);
++    assert(rows * cols <= s.xc.len);
++    assert(cap * (rows + cols) <= rows * cols);
++    const a = s.xc[0 .. rows * cols];
++    for (0..rows) |i| for (0..cols) |j| {
++        a[j * rows + i] = slot[i * cols + j];
++    };
++    const k = qrcp(rows, cols, a, s.tau[0], s.perm[0], s.nrm, tol * tol, cap, madds) orelse return null;
++    assert(k <= cap);
++    formQ(rows, k, a, s.tau[0], s.qx, madds);
++    // X = Q_k, then Y[perm[c], l] = R[l, c]: B = Q R P^T.
++    const x = slot[0 .. rows * k];
++    const y = slot[rows * k ..][0 .. cols * k];
++    for (0..rows) |i| for (0..k) |l| {
++        x[i * k + l] = s.qx[l * rows + i];
++    };
++    for (0..cols) |c| for (0..k) |l| {
++        y[@as(usize, s.perm[0][c]) * k + l] = if (l <= c) a[c * rows + l] else 0;
++    };
++    return k;
++}
++
++/// Recompresses Xa Ya^T + Xb Yb^T, where Xa, Ya (rank `ra`) sit in `slot`
++/// as `compress` leaves them and Xb (rows x rb), Yb (cols x rb) are
++/// row-major, to one X Y^T within `tol` in Frobenius norm and writes it to
++/// `slot`; returns its rank. Null, with the slot untouched, when that rank
++/// passes `cap`. Asserts that ra + rb <= b and that every factor fits.
++pub fn recompress(
++    rows: usize,
++    cols: usize,
++    slot: []f64,
++    ra: usize,
++    xb: []const f64,
++    yb: []const f64,
++    rb: usize,
++    tol: f64,
++    cap: usize,
++    s: Scratch,
++    madds: *u64,
++) ?usize {
++    const r = ra + rb;
++    assert(rows * r <= s.xc.len);
++    assert(cols * r <= s.yc.len);
++    assert(xb.len >= rows * rb);
++    assert(yb.len >= cols * rb);
++    const xa = slot[0 .. rows * ra];
++    const ya = slot[rows * ra ..][0 .. cols * ra];
++    // Concatenate column-major: [Xa Xb] and [Ya Yb].
++    for (0..r) |c| {
++        for (0..rows) |i| s.xc[c * rows + i] = if (c < ra) xa[i * ra + c] else xb[i * rb + c - ra];
++        for (0..cols) |i| s.yc[c * cols + i] = if (c < ra) ya[i * ra + c] else yb[i * rb + c - ra];
++    }
++    const no_cap = std.math.maxInt(usize);
++    const kx = qrcp(rows, r, s.xc[0 .. rows * r], s.tau[0], s.perm[0], s.nrm, -1, no_cap, madds).?;
++    const ky = qrcp(cols, r, s.yc[0 .. cols * r], s.tau[1], s.perm[1], s.nrm, -1, no_cap, madds).?;
++    assert(kx <= @min(rows, r));
++    assert(ky <= @min(cols, r));
++    // mid = Rx Px^T (Ry Py^T)^T, kx x ky column-major: entry (i, j) sums
++    // over the original column index c, which sits at Rx's pivoted column
++    // px^-1(c). Walk the pivoted columns of both and match by perm.
++    const mid = s.mid[0 .. kx * ky];
++    @memset(mid, 0);
++    for (0..r) |cx| {
++        const c = s.perm[0][cx];
++        // The pivoted position of original column c in Ry.
++        const cy = for (0..r) |t| {
++            if (s.perm[1][t] == c) break t;
++        } else unreachable;
++        for (0..ky) |j| {
++            if (j > cy) break;
++            const ry = s.yc[cy * cols + j];
++            if (ry == 0) continue;
++            for (0..kx) |i| {
++                if (i > cx) break;
++                mid[j * kx + i] += s.xc[cx * rows + i] * ry;
++            }
++        }
++        madds.* += @min(kx, cx + 1) * @min(ky, cy + 1);
++    }
++    const k = qrcp(kx, ky, mid, s.tau[2], s.perm[2], s.nrm, tol * tol, cap, madds) orelse return null;
++    assert(k <= cap);
++    formQ(rows, kx, s.xc[0 .. rows * r], s.tau[0], s.qx, madds);
++    formQ(cols, ky, s.yc[0 .. cols * r], s.tau[1], s.qy, madds);
++    formQ(kx, k, mid, s.tau[2], s.qm, madds);
++    // X = Qx Qm_k (rows x k); Y = Qy (Rm Pm^T)^T (cols x k).
++    const x = slot[0 .. rows * k];
++    const y = slot[rows * k ..][0 .. cols * k];
++    for (0..rows) |i| for (0..k) |l| {
++        var v: f64 = 0;
++        for (0..kx) |t| v += s.qx[t * rows + i] * s.qm[l * kx + t];
++        x[i * k + l] = v;
++    };
++    @memset(y, 0);
++    for (0..ky) |c| {
++        const orig = s.perm[2][c];
++        for (0..k) |l| {
++            if (l > c) break;
++            const rv = mid[c * kx + l];
++            for (0..cols) |i| y[i * k + l] += s.qy[@as(usize, orig) * cols + i] * rv;
++        }
++    }
++    madds.* += rows * k * kx + cols * k * ky;
++    return k;
++}
++
++// ---- private ----
++
++/// Householder QR with column pivoting of the rows x cols column-major `a`,
++/// stopped at the first step k whose trailing block has squared Frobenius
++/// norm <= tol_sq (exact, recomputed each step). Returns k, or null once
++/// k would pass `cap`. On return `a` holds R in its first k rows and the
++/// reflectors below the diagonal; `perm[j]` is the original column at
++/// pivoted position j. tol_sq < 0 runs to min(rows, cols).
++fn qrcp(rows: usize, cols: usize, a: []f64, tau: []f64, perm: []u16, nrm: []f64, tol_sq: f64, cap: usize, madds: *u64) ?usize {
++    assert(a.len >= rows * cols);
++    assert(perm.len >= cols);
++    assert(nrm.len >= cols);
++    for (0..cols) |c| perm[c] = @intCast(c);
++    const steps = @min(rows, cols);
++    var k: usize = 0;
++    while (k < steps) : (k += 1) {
++        var total: f64 = 0;
++        var best: usize = k;
++        for (k..cols) |c| {
++            var v: f64 = 0;
++            for (a[c * rows + k .. c * rows + rows]) |e| v += e * e;
++            nrm[c] = v;
++            total += v;
++            if (v > nrm[best]) best = c;
++        }
++        madds.* += (cols - k) * (rows - k);
++        if (total <= tol_sq) break;
++        if (k == cap) return null;
++        if (best != k) {
++            for (0..rows) |i| std.mem.swap(f64, &a[k * rows + i], &a[best * rows + i]);
++            std.mem.swap(u16, &perm[k], &perm[best]);
++        }
++        tau[k] = reflect(a[k * rows + k .. k * rows + rows]);
++        for (k + 1..cols) |c| applyReflector(a[k * rows + k .. k * rows + rows], tau[k], a[c * rows + k .. c * rows + rows]);
++        madds.* += 2 * (cols - k - 1) * (rows - k);
++    }
++    assert(k <= steps);
++    assert(k <= cap);
++    return k;
++}
++
++/// Turns column x into beta e_1 with H = I - tau v v^T, v = [1; x[1..]]
++/// stored over x[1..], beta over x[0]; returns tau (0 when x is zero).
++fn reflect(x: []f64) f64 {
++    assert(x.len > 0);
++    var tail: f64 = 0;
++    for (x[1..]) |e| tail += e * e;
++    const alpha = x[0];
++    if (tail == 0) return 0;
++    const norm = @sqrt(alpha * alpha + tail);
++    const beta = if (alpha >= 0) -norm else norm;
++    const scale = 1 / (alpha - beta);
++    for (x[1..]) |*e| e.* *= scale;
++    x[0] = beta;
++    assert(beta != 0);
++    return (beta - alpha) / beta;
++}
++
++/// col -= tau v (v^T col), v = [1; refl[1..]].
++fn applyReflector(refl: []const f64, tau: f64, col: []f64) void {
++    assert(refl.len == col.len);
++    if (tau == 0) return;
++    var w = col[0];
++    for (refl[1..], col[1..]) |v, c| w += v * c;
++    w *= tau;
++    col[0] -= w;
++    for (refl[1..], col[1..]) |v, *c| c.* -= w * v;
++}
++
++/// The first k columns of Q = H_0 ... H_{k-1} into `q` (rows x k,
++/// column-major), by backward accumulation onto [I_k; 0].
++fn formQ(rows: usize, k: usize, a: []const f64, tau: []const f64, q: []f64, madds: *u64) void {
++    assert(k <= rows);
++    assert(q.len >= rows * k);
++    @memset(q[0 .. rows * k], 0);
++    for (0..k) |j| q[j * rows + j] = 1;
++    var j = k;
++    while (j > 0) {
++        j -= 1;
++        for (j..k) |c| applyReflector(a[j * rows + j .. j * rows + rows], tau[j], q[c * rows + j .. c * rows + rows]);
++        madds.* += 2 * (k - j) * (rows - j);
++    }
++}
++
++// ---- tests ----
++
++test "blr: compress reproduces a block within tol and returns its exact rank" {
++    const gpa = std.testing.allocator;
++    var prng = std.Random.DefaultPrng.init(0xb1a1);
++    const rnd = prng.random();
++    const b = 24;
++    const buf = try gpa.alloc(f64, Scratch.len(b));
++    defer gpa.free(buf);
++    const perm = try gpa.alloc(u16, 3 * b);
++    defer gpa.free(perm);
++    const s = Scratch.init(buf, perm, b);
++    var madds: u64 = 0;
++    for (0..50) |_| {
++        const rows = 4 + rnd.uintLessThan(usize, b - 3);
++        const cols = 4 + rnd.uintLessThan(usize, b - 3);
++        const true_rank = rnd.uintLessThan(usize, @min(rows, cols) / 2 + 1);
++        // B = sum of true_rank random outer products: rank exactly true_rank.
++        var blk: [b * b]f64 = undefined;
++        var orig: [b * b]f64 = undefined;
++        @memset(orig[0 .. rows * cols], 0);
++        for (0..true_rank) |_| {
++            var u: [b]f64 = undefined;
++            var v: [b]f64 = undefined;
++            for (u[0..rows]) |*e| e.* = rnd.floatNorm(f64);
++            for (v[0..cols]) |*e| e.* = rnd.floatNorm(f64);
++            for (0..rows) |i| for (0..cols) |j| {
++                orig[i * cols + j] += u[i] * v[j];
++            };
++        }
++        @memcpy(blk[0 .. rows * cols], orig[0 .. rows * cols]);
++        var fro: f64 = 0;
++        for (orig[0 .. rows * cols]) |e| fro += e * e;
++        const tol = 1e-10 * @sqrt(fro) + 1e-300;
++        const cap = rows * cols / (rows + cols);
++        const k = compress(rows, cols, &blk, tol, cap, s, &madds) orelse {
++            try std.testing.expect(true_rank > cap);
++            continue;
++        };
++        try std.testing.expectEqual(true_rank, k);
++        var err: f64 = 0;
++        for (0..rows) |i| for (0..cols) |j| {
++            var v: f64 = 0;
++            for (0..k) |l| v += blk[i * k + l] * blk[rows * k + j * k + l];
++            err += (v - orig[i * cols + j]) * (v - orig[i * cols + j]);
++        };
++        try std.testing.expect(@sqrt(err) <= tol);
++    }
++}
+diff --git a/src/solver/blr/measure.zig b/src/solver/blr/measure.zig
+new file mode 100644
+index 0000000..787c067
+--- /dev/null
++++ b/src/solver/blr/measure.zig
+@@ -0,0 +1,533 @@
++//! Test-only: extracts the dense trailing Schur complement of a circuit
++//! matrix the engine has ordered and measures how it compresses (B2, B3).
++//! In: a CSC matrix (a seeded RC mesh here), an ordering (`order.order`,
++//! the sparse LU's own), m. Out: S = A22 - A21 A11^-1 A12 of the last m
++//! columns of A(q, q), row-major, exact to the sparse LU's rounding (A11
++//! is factored by `direct.Solver`, m solves), and the census, refinement
++//! and GMRES counts of its BLR factor at each threshold.
++//!
++//! The pivoting is symmetric (rows follow q), which is the sparse LU's own
++//! choice wherever threshold pivoting keeps the diagonal, as it does on
++//! these diagonally dominant meshes. Cites: Higham and Mary, MIMS EPrint
++//! 2019.15, (2.11) for the solve backward error; Saad and Schultz, GMRES.
++//! `ESPICE_BLR_MEASURE=full` runs the report sizes of
++//! dev/research/blr-circuit-matrices.md and prints the table (any other
++//! value prints at the small sizes); unset, the same code runs small and
++//! silent.
++//!
++//! Contents:
++//! - `pub const Csc = struct`
++//!   - `pub fn deinit(self: *Csc, gpa: Allocator) void`
++//! - `pub const Mesh = struct`
++//! - `pub fn rcMesh(gpa: Allocator, mesh: Mesh, rnd: std.Random) !Csc`
++//! - `pub fn trailingSchur(gpa: Allocator, a: Csc, m: u32, out: []f64) !void`
++//! - `pub fn engineOrder(gpa: Allocator, a: Csc, q: []u32) !void`
++//! - `pub fn trailingSchurOrdered(gpa: Allocator, a: Csc, q: []const u32, m: u32, out: []f64) !void`
++//! - `pub fn laplaceSeparator(gpa: Allocator, m: u32, out: []f64, rnd: std.Random) !void`
++//! - `pub fn seededCircuit(gpa: Allocator, m: u32, out: []f64, rnd: std.Random) !void`
++//! - `pub fn report(comptime fmt: []const u8, args: anytype) void`
++
++const std = @import("std");
++const assert = std.debug.assert;
++const Allocator = std.mem.Allocator;
++const blr = @import("root.zig");
++const order = @import("../order.zig");
++const direct = @import("../direct.zig");
++const Gmres = @import("../gmres.zig").Gmres;
++const Blr = blr.Blr;
++
++/// A square CSC matrix with sorted row indices and a full structural
++/// diagonal, all four slices owned.
++pub const Csc = struct {
++    n: u32,
++    col_ptr: []u32,
++    row_idx: []u32,
++    vals: []f64,
++
++    /// Frees the three slices; `gpa` must be the one that allocated them.
++    pub fn deinit(self: *Csc, gpa: Allocator) void {
++        gpa.free(self.col_ptr);
++        gpa.free(self.row_idx);
++        gpa.free(self.vals);
++        self.* = undefined;
++    }
++};
++
++/// The RC mesh generator's knobs.
++pub const Mesh = struct {
++    nx: u32,
++    ny: u32,
++    nz: u32 = 1,
++    /// Voltage-source supply pads on the z = 0 boundary: MNA branch rows.
++    pads: u32 = 4,
++    /// Fraction of nodes tapped to one shared rail node (0: no rail).
++    rail: f64 = 0.05,
++};
++
++/// Coordinate entries, summed on conversion.
++const Triplets = struct {
++    rows: std.ArrayList(u32) = .empty,
++    cols: std.ArrayList(u32) = .empty,
++    vals: std.ArrayList(f64) = .empty,
++
++    fn deinit(self: *Triplets, gpa: Allocator) void {
++        self.rows.deinit(gpa);
++        self.cols.deinit(gpa);
++        self.vals.deinit(gpa);
++    }
++
++    fn add(self: *Triplets, gpa: Allocator, r: u32, c: u32, v: f64) !void {
++        try self.rows.append(gpa, r);
++        try self.cols.append(gpa, c);
++        try self.vals.append(gpa, v);
++    }
++
++    /// The four entries of a conductance g between nodes i and j.
++    fn conductance(self: *Triplets, gpa: Allocator, i: u32, j: u32, g: f64) !void {
++        try self.add(gpa, i, i, g);
++        try self.add(gpa, j, j, g);
++        try self.add(gpa, i, j, -g);
++        try self.add(gpa, j, i, -g);
++    }
++
++    fn toCsc(self: *const Triplets, gpa: Allocator, n: u32) !Csc {
++        return self.toCscRect(gpa, n, n);
++    }
++
++    /// rows x cols CSC, rows sorted and duplicates summed.
++    fn toCscRect(self: *const Triplets, gpa: Allocator, rows: u32, cols: u32) !Csc {
++        const nnz_in = self.rows.items.len;
++        const cp = try gpa.alloc(u32, cols + 1);
++        errdefer gpa.free(cp);
++        @memset(cp, 0);
++        for (self.cols.items) |c| cp[c + 1] += 1;
++        for (0..cols) |c| cp[c + 1] += cp[c];
++        const ri = try gpa.alloc(u32, nnz_in);
++        errdefer gpa.free(ri);
++        const vs = try gpa.alloc(f64, nnz_in);
++        errdefer gpa.free(vs);
++        const fill = try gpa.alloc(u32, cols);
++        defer gpa.free(fill);
++        @memcpy(fill, cp[0..cols]);
++        for (self.rows.items, self.cols.items, self.vals.items) |r, c, v| {
++            assert(r < rows);
++            ri[fill[c]] = r;
++            vs[fill[c]] = v;
++            fill[c] += 1;
++        }
++        // Per column: insertion sort by row, then merge duplicates.
++        var w: u32 = 0;
++        for (0..cols) |c| {
++            const lo = cp[c];
++            const hi = cp[c + 1];
++            for (@min(lo + 1, hi)..hi) |e| {
++                var k = e;
++                while (k > lo and ri[k - 1] > ri[k]) : (k -= 1) {
++                    std.mem.swap(u32, &ri[k - 1], &ri[k]);
++                    std.mem.swap(f64, &vs[k - 1], &vs[k]);
++                }
++            }
++            cp[c] = w;
++            for (lo..hi) |e| {
++                if (w > cp[c] and ri[w - 1] == ri[e]) {
++                    vs[w - 1] += vs[e];
++                } else {
++                    ri[w] = ri[e];
++                    vs[w] = vs[e];
++                    w += 1;
++                }
++            }
++        }
++        cp[cols] = w;
++        return .{ .n = cols, .col_ptr = cp, .row_idx = try shrink(u32, gpa, ri, w), .vals = try shrink(f64, gpa, vs, w) };
++    }
++};
++
++/// A seeded RC mesh at a transient step: conductances 0.5 to 1.5 S
++/// between grid neighbours, C/h of 5e-4 to 1.5e-3 S to ground at every
++/// node, `pads` voltage sources (branch unknowns with an explicit zero
++/// diagonal, as the engine's pattern merge leaves them), and a rail node
++/// tapped through 0.025 to 0.075 S by a fraction of the nodes, fed through
++/// a 1 S package conductance from a node held by its own source.
++/// Unknowns: mesh nodes, rail, package node, then the branches.
++pub fn rcMesh(gpa: Allocator, mesh: Mesh, rnd: std.Random) !Csc {
++    const nodes = mesh.nx * mesh.ny * mesh.nz;
++    const rail: u32 = if (mesh.rail > 0) 1 else 0;
++    const n = nodes + 2 * rail + mesh.pads + rail;
++    var t: Triplets = .{};
++    defer t.deinit(gpa);
++    const id = struct {
++        fn f(m: Mesh, x: u32, y: u32, z: u32) u32 {
++            return x + m.nx * (y + m.ny * z);
++        }
++    }.f;
++    for (0..mesh.nz) |zi| for (0..mesh.ny) |yi| for (0..mesh.nx) |xi| {
++        const x: u32 = @intCast(xi);
++        const y: u32 = @intCast(yi);
++        const z: u32 = @intCast(zi);
++        const i = id(mesh, x, y, z);
++        try t.add(gpa, i, i, 5e-4 + 1e-3 * rnd.float(f64));
++        if (x + 1 < mesh.nx) try t.conductance(gpa, i, id(mesh, x + 1, y, z), 0.5 + rnd.float(f64));
++        if (y + 1 < mesh.ny) try t.conductance(gpa, i, id(mesh, x, y + 1, z), 0.5 + rnd.float(f64));
++        if (z + 1 < mesh.nz) try t.conductance(gpa, i, id(mesh, x, y, z + 1), 0.5 + rnd.float(f64));
++        if (rail == 1 and rnd.float(f64) < mesh.rail) try t.conductance(gpa, i, nodes, 0.025 + 0.05 * rnd.float(f64));
++    };
++    if (rail == 1) {
++        try t.add(gpa, nodes, nodes, 1e-3);
++        try t.conductance(gpa, nodes, nodes + 1, 1);
++    }
++    // Pads spread along the y = 0 edge, then the package node's source.
++    for (0..mesh.pads + rail) |k| {
++        const node: u32 = if (k == mesh.pads) nodes + 1 else @intCast((k * mesh.nx) / mesh.pads);
++        const br: u32 = nodes + 2 * rail + @as(u32, @intCast(k));
++        try t.add(gpa, node, br, 1);
++        try t.add(gpa, br, node, 1);
++        try t.add(gpa, br, br, 0);
++    }
++    return t.toCsc(gpa, n);
++}
++
++/// S of the last m columns of `a` under `engineOrder`. Asserts what
++/// `trailingSchurOrdered` asserts.
++pub fn trailingSchur(gpa: Allocator, a: Csc, m: u32, out: []f64) !void {
++    const q = try gpa.alloc(u32, a.n);
++    defer gpa.free(q);
++    try engineOrder(gpa, a, q);
++    try trailingSchurOrdered(gpa, a, q, m, out);
++}
++
++/// The sparse LU's column order (`order.order`), with every zero-diagonal
++/// unknown (a voltage-source branch) and the rows of its column moved to
++/// the front, in order: the LU pivots such a column on its node's row, and
++/// a symmetric split that kept only one of the pair would leave A11
++/// singular. Asserts that `q` holds n entries.
++pub fn engineOrder(gpa: Allocator, a: Csc, q: []u32) !void {
++    assert(q.len == a.n);
++    const ws_buf = try gpa.alloc(u32, order.wsSize(a.n, a.col_ptr[a.n]) + a.n);
++    defer gpa.free(ws_buf);
++    const q0 = ws_buf[0..a.n];
++    var ws = order.Ws.init(ws_buf[a.n..]);
++    try order.order(a.n, a.col_ptr, a.row_idx, q0, &ws);
++    const front = try gpa.alloc(bool, a.n);
++    defer gpa.free(front);
++    @memset(front, false);
++    for (0..a.n) |c| for (a.col_ptr[c]..a.col_ptr[c + 1]) |e| {
++        if (a.row_idx[e] != c or a.vals[e] != 0) continue;
++        for (a.col_ptr[c]..a.col_ptr[c + 1]) |e2| front[a.row_idx[e2]] = true;
++    };
++    var k: usize = 0;
++    for ([_]bool{ true, false }) |want| for (q0) |c| if (front[c] == want) {
++        q[k] = c;
++        k += 1;
++    };
++    assert(k == a.n);
++}
++
++/// S = A22 - A21 A11^-1 A12 of A(q, q) split at n - m, row-major m x m into
++/// `out`: A11 factored once by `direct.Solver`, one solve per column of
++/// A12. Asserts that 0 < m <= n and `out` holds m^2.
++pub fn trailingSchurOrdered(gpa: Allocator, a: Csc, q: []const u32, m: u32, out: []f64) !void {
++    const n = a.n;
++    assert(m > 0);
++    assert(m <= n);
++    assert(out.len >= @as(usize, m) * m);
++    const n1 = n - m;
++    const pos = try gpa.alloc(u32, n);
++    defer gpa.free(pos);
++    for (q, 0..) |c, k| pos[c] = @intCast(k);
++    @memset(out[0 .. @as(usize, m) * m], 0);
++    // A22 straight into out; A11, A21 (by leading column) and A12 as triplets.
++    var t11: Triplets = .{};
++    defer t11.deinit(gpa);
++    var t21: Triplets = .{};
++    defer t21.deinit(gpa);
++    var t12: Triplets = .{};
++    defer t12.deinit(gpa);
++    for (0..n) |c| for (a.col_ptr[c]..a.col_ptr[c + 1]) |e| {
++        const pr = pos[a.row_idx[e]];
++        const pc = pos[c];
++        const v = a.vals[e];
++        if (pr >= n1 and pc >= n1) {
++            out[@as(usize, pr - n1) * m + pc - n1] += v;
++        } else if (pr < n1 and pc < n1) {
++            try t11.add(gpa, pr, pc, v);
++        } else if (pc < n1) {
++            try t21.add(gpa, pr - n1, pc, v);
++        } else try t12.add(gpa, pr, pc - n1, v);
++    };
++    if (n1 == 0) return;
++    var a11 = try t11.toCsc(gpa, n1);
++    defer a11.deinit(gpa);
++    var a21 = try t21.toCscRect(gpa, m, n1);
++    defer a21.deinit(gpa);
++    var a12 = try t12.toCscRect(gpa, n1, m);
++    defer a12.deinit(gpa);
++    var lu = try direct.Solver.init(gpa, n1, a11.col_ptr, a11.row_idx, null, .{});
++    defer lu.deinit();
++    try lu.factor(a11.vals, .{});
++    const y = try gpa.alloc(f64, n1);
++    defer gpa.free(y);
++    for (0..m) |jj| {
++        @memset(y, 0);
++        for (a12.col_ptr[jj]..a12.col_ptr[jj + 1]) |e| y[a12.row_idx[e]] = a12.vals[e];
++        lu.solve(y, y);
++        for (0..n1) |k| {
++            if (y[k] == 0) continue;
++            for (a21.col_ptr[k]..a21.col_ptr[k + 1]) |e| out[@as(usize, a21.row_idx[e]) * m + jj] -= a21.vals[e] * y[k];
++        }
++    }
++}
++
++/// The Schur complement of a heterogeneous 2D Laplacian (m rows, 2h + 1
++/// columns, Dirichlet sides) onto its middle column: a nested-dissection
++/// root separator, row-major m x m into `out`.
++pub fn laplaceSeparator(gpa: Allocator, m: u32, out: []f64, rnd: std.Random) !void {
++    const h: u32 = 2 + rnd.uintLessThan(u32, 6);
++    const w = 2 * h + 1;
++    var t: Triplets = .{};
++    defer t.deinit(gpa);
++    for (0..m) |yi| for (0..w) |xi| {
++        const i: u32 = @intCast(xi + w * yi);
++        if (xi == 0 or xi + 1 == w) try t.add(gpa, i, i, 0.5 + rnd.float(f64));
++        if (xi + 1 < w) try t.conductance(gpa, i, i + 1, 0.5 + rnd.float(f64));
++        if (yi + 1 < m) try t.conductance(gpa, i, i + w, 0.5 + rnd.float(f64));
++    };
++    var a = try t.toCsc(gpa, w * m);
++    defer a.deinit(gpa);
++    const q = try gpa.alloc(u32, w * m);
++    defer gpa.free(q);
++    var k: u32 = 0;
++    for (0..w * m) |i| if (i % w != h) {
++        q[k] = @intCast(i);
++        k += 1;
++    };
++    for (0..m) |yi| q[k + yi] = @intCast(h + w * yi);
++    try trailingSchurOrdered(gpa, a, q, m, out);
++}
++
++/// The trailing m x m block of a seeded 2D or 3D RC mesh about four times
++/// m nodes large, with pads and (most of the time) a rail.
++pub fn seededCircuit(gpa: Allocator, m: u32, out: []f64, rnd: std.Random) !void {
++    const three = rnd.boolean();
++    const target: f64 = @floatFromInt(4 * m);
++    const side: u32 = @intFromFloat(@ceil(if (three) std.math.cbrt(target) else @sqrt(target)));
++    var a = try rcMesh(gpa, .{
++        .nx = side,
++        .ny = side,
++        .nz = if (three) side else 1,
++        .rail = if (rnd.uintLessThan(u32, 4) == 0) 0 else 0.05,
++    }, rnd);
++    defer a.deinit(gpa);
++    try trailingSchur(gpa, a, m, out);
++}
++
++/// Prints to stderr only under `ESPICE_BLR_MEASURE`: the build runner
++/// fails a test step whose passing tests write to stderr.
++pub fn report(comptime fmt: []const u8, args: anytype) void {
++    if (std.c.getenv("ESPICE_BLR_MEASURE") == null) return;
++    std.debug.print(fmt, args);
++}
++
++// ---- private ----
++
++fn shrink(comptime T: type, gpa: Allocator, s: []T, n: usize) ![]T {
++    if (gpa.resize(s, n)) return s[0..n];
++    const out = try gpa.alloc(T, n);
++    @memcpy(out, s[0..n]);
++    gpa.free(s);
++    return out;
++}
++
++// ---- tests ----
++
++test "blr: the extracted Schur complement equals dense elimination of the same ordered matrix" {
++    // Oracle: dense_lu on the whole permuted matrix; the trailing block of
++    // its elimination after n - m steps is S, compared via S x = r for the
++    // trailing part of a solve of A(q,q) z = [0; r].
++    const gpa = std.testing.allocator;
++    const dense_lu = @import("../dense_lu.zig");
++    var prng = std.Random.DefaultPrng.init(0xb5c4);
++    const rnd = prng.random();
++    for ([_]u32{ 1, 3 }) |nz| {
++        var a = try rcMesh(gpa, .{ .nx = 6, .ny = 5, .nz = nz }, rnd);
++        defer a.deinit(gpa);
++        const n: usize = a.n;
++        const m: u32 = 12;
++        const s = try gpa.alloc(f64, m * m);
++        defer gpa.free(s);
++        try trailingSchur(gpa, a, m, s);
++        // Dense A(q, q) and a solve with right-hand side [0; r].
++        const q = try gpa.alloc(u32, n);
++        defer gpa.free(q);
++        try engineOrder(gpa, a, q);
++        const pos = try gpa.alloc(u32, n);
++        defer gpa.free(pos);
++        for (q, 0..) |c, k| pos[c] = @intCast(k);
++        const d = try gpa.alloc(f64, n * n + 2 * n);
++        defer gpa.free(d);
++        @memset(d, 0);
++        for (0..n) |c| for (a.col_ptr[c]..a.col_ptr[c + 1]) |e| {
++            d[@as(usize, pos[a.row_idx[e]]) * n + pos[c]] += a.vals[e];
++        };
++        const rhs = d[n * n ..][0..n];
++        const z = d[n * n + n ..][0..n];
++        @memset(rhs, 0);
++        for (rhs[n - m ..]) |*v| v.* = rnd.floatNorm(f64);
++        try dense_lu.factorizeSolve(n, d[0 .. n * n], rhs, z);
++        // S z2 must reproduce r.
++        for (0..m) |i| {
++            var v: f64 = 0;
++            for (0..m) |j| v += s[i * m + j] * z[n - m + j];
++            try std.testing.expectApproxEqAbs(rhs[n - m + i], v, 1e-10);
++        }
++    }
++}
++
++test "blr: B3 compressibility of trailing circuit blocks (ESPICE_BLR_MEASURE=full for the report sizes)" {
++    const gpa = std.testing.allocator;
++    const env = std.c.getenv("ESPICE_BLR_MEASURE");
++    const full = env != null and std.mem.eql(u8, std.mem.span(env.?), "full");
++    const Case = struct { name: []const u8, mesh: Mesh, m: u32, b: u32 };
++    const small = [_]Case{
++        .{ .name = "rc2d 48x48", .mesh = .{ .nx = 48, .ny = 48 }, .m = 256, .b = 32 },
++        .{ .name = "rc3d 12^3", .mesh = .{ .nx = 12, .ny = 12, .nz = 12 }, .m = 256, .b = 32 },
++    };
++    const big = [_]Case{
++        .{ .name = "rc2d 150x150", .mesh = .{ .nx = 150, .ny = 150 }, .m = 1000, .b = 125 },
++        .{ .name = "rc2d 150x150", .mesh = .{ .nx = 150, .ny = 150 }, .m = 2000, .b = 125 },
++        .{ .name = "rc3d 25^3", .mesh = .{ .nx = 25, .ny = 25, .nz = 25 }, .m = 1000, .b = 125 },
++    };
++    const cases: []const Case = if (full) &big else &small;
++    report("\n| matrix | n | m | b | eps | ranks 0/≤b16/≤b8/≤b4/≤b2/dense | mean rank | bytes / 8m^2 | flops / (2/3 m^3) | backward err (2.11) | refine steps to 1e-12 | GMRES its | verdict |\n", .{});
++    for (cases, 0..) |cs, ci| {
++        var prng = std.Random.DefaultPrng.init(0xb3_0000 + ci);
++        var a = try rcMesh(gpa, cs.mesh, prng.random());
++        defer a.deinit(gpa);
++        const s = try gpa.alloc(f64, @as(usize, cs.m) * cs.m);
++        defer gpa.free(s);
++        try trailingSchur(gpa, a, cs.m, s);
++        try measureBlock(gpa, cs.name, a.n, s, cs.m, cs.b, .expect_certified);
++    }
++}
++
++/// What `measureBlock` demands beyond K1 at every threshold.
++const Expect = enum { expect_certified, report_verdict };
++
++/// Factors S at each threshold and prints one table row per threshold,
++/// failing on a K1 miss, and with `.expect_certified` on any eps <= 1e-8
++/// that refinement cannot certify.
++fn measureBlock(gpa: Allocator, name: []const u8, n: u32, s: []const f64, m: u32, b: u32, expect: Expect) !void {
++    const mu: usize = m;
++    const vecs = try gpa.alloc(f64, 4 * mu);
++    defer gpa.free(vecs);
++    const rhs = vecs[0..mu];
++    const x = vecs[mu..][0..mu];
++    const r = vecs[2 * mu ..][0..mu];
++    const x0 = vecs[3 * mu ..][0..mu];
++    var prng = std.Random.DefaultPrng.init(0xb3);
++    for (rhs) |*v| v.* = prng.random().floatNorm(f64);
++    var f = try Blr.init(gpa, m, b);
++    defer f.deinit(gpa);
++    var gm = try Gmres.init(gpa, m, @min(m, 60));
++    defer gm.deinit(gpa);
++    var fro: f64 = 0;
++    for (s[0 .. mu * mu]) |v| fro += v * v;
++    for ([_]f64{ 1e-4, 1e-8, 1e-12 }) |eps| {
++        f.factor(s, eps) catch |e| {
++            std.debug.print("| {s} | {d} | {d} | {d} | {e} | factor: {s} |\n", .{ name, n, m, b, eps, @errorName(e) });
++            return e;
++        };
++        const c = f.census();
++        // (2.11) of the plain BLR solve against K1's bound: xi_p eps +
++        // gamma_c ||L||_F ||U||_F / ||A||_F, c = b + 2 b^1.5 + p.
++        f.solve(rhs, x0);
++        const be = backward211(m, s, x0, rhs, fro);
++        const p: f64 = @floatFromInt(f.p);
++        const bf: f64 = @floatFromInt(b);
++        const xi = @max(1, p * p / @sqrt(6.0));
++        const cu = (bf + 2 * std.math.pow(f64, bf, 1.5) + p) * std.math.floatEps(f64) / 2;
++        const bound = xi * eps + cu / (1 - cu) * factorNorms(&f) / @sqrt(fro);
++        const out = f.refine(s, rhs, x, r, 50);
++        const Op = struct {
++            a: []const f64,
++            m: usize,
++            f: *Blr,
++            pub fn matvec(o: *const @This(), v: []const f64, w: []f64) void {
++                for (0..o.m) |i| {
++                    var acc: f64 = 0;
++                    for (o.a[i * o.m ..][0..o.m], v) |aij, vj| acc += aij * vj;
++                    w[i] = acc;
++                }
++            }
++            pub fn precond(o: *const @This(), v: []f64) void {
++                o.f.solve(v, v);
++            }
++        };
++        const op: Op = .{ .a = s, .m = mu, .f = &f };
++        @memset(r, 0);
++        const g = gm.solve(&op, rhs, r, 1e-12, 20);
++        const lr = (f.p * f.p - f.p) - c.hist[5];
++        const mean: f64 = if (lr == 0) 0 else @as(f64, @floatFromInt(c.rank_sum)) / @as(f64, @floatFromInt(lr));
++        const mf: f64 = @floatFromInt(m);
++        report("| {s} | {d} | {d} | {d} | {e} | {d}/{d}/{d}/{d}/{d}/{d} | {d:.1} | {d:.3} | {d:.3} | {e:.1} | {?d} | {d}{s} | {s} |\n", .{
++            name,             n,            m,                                                                         b,                                                                 eps,
++            c.hist[0],        c.hist[1],    c.hist[2],                                                                 c.hist[3],                                                         c.hist[4],
++            c.hist[5],        mean,         @as(f64, @floatFromInt(c.bytes)) / @as(f64, @floatFromInt(c.dense_bytes)), 2 * @as(f64, @floatFromInt(f.madds)) / (2.0 / 3.0 * mf * mf * mf), be,
++            out.steps_to_rel, g.iterations, if (g.converged) "" else " (no)",                                          @tagName(out.verdict),
++        });
++        try std.testing.expect(be <= bound);
++        if (expect == .expect_certified and eps <= 1e-8) try std.testing.expect(out.verdict == .certified);
++    }
++}
++
++/// Higham and Mary's (2.11): ||A x - v|| / (||A|| ||x|| + ||v||), 2-norms,
++/// Frobenius for A (`fro_sq` = ||A||_F^2).
++fn backward211(m: usize, a: []const f64, x: []const f64, v: []const f64, fro_sq: f64) f64 {
++    var r2: f64 = 0;
++    var x2: f64 = 0;
++    var v2: f64 = 0;
++    for (0..m) |i| {
++        var ri = -v[i];
++        for (a[i * m ..][0..m], x[0..m]) |aij, xj| ri += aij * xj;
++        r2 += ri * ri;
++        x2 += x[i] * x[i];
++        v2 += v[i] * v[i];
++    }
++    return @sqrt(r2) / (@sqrt(fro_sq) * @sqrt(x2) + @sqrt(v2));
++}
++
++/// ||L||_F ||U||_F of the factor, block by block: a low-rank block's
++/// ||X Y^T||_F^2 is the sum of (X^T X) * (Y^T Y) elementwise.
++fn factorNorms(f: *const Blr) f64 {
++    var l_sq: f64 = 0;
++    var u_sq: f64 = 0;
++    for (0..f.p) |i| for (0..f.p) |j| {
++        const rows = f.len(i);
++        const cols = f.len(j);
++        const blk = f.block(i, j);
++        const rk = f.rank[i * f.p + j];
++        if (i == j) {
++            for (0..rows) |r| for (0..cols) |c| {
++                const v = blk[r * cols + c];
++                if (c < r) l_sq += v * v else u_sq += v * v;
++            };
++            l_sq += @floatFromInt(rows);
++            continue;
++        }
++        var sq: f64 = 0;
++        if (Blr.lowRank(rk)) {
++            const w: usize = rk;
++            for (0..w) |a| for (0..w) |bb| {
++                var gx: f64 = 0;
++                var gy: f64 = 0;
++                for (0..rows) |r| gx += blk[r * w + a] * blk[r * w + bb];
++                for (0..cols) |c| gy += blk[rows * w + c * w + a] * blk[rows * w + c * w + bb];
++                sq += gx * gy;
++            };
++        } else for (blk) |v| {
++            sq += v * v;
++        }
++        if (i > j) l_sq += sq else u_sq += sq;
++    };
++    return @sqrt(l_sq) * @sqrt(u_sq);
++}
+diff --git a/src/solver/blr/refine.zig b/src/solver/blr/refine.zig
+new file mode 100644
+index 0000000..f0bd0d8
+--- /dev/null
++++ b/src/solver/blr/refine.zig
+@@ -0,0 +1,91 @@
++//! Iterative refinement against the matrix a BLR factor approximates: the
++//! factor's solve, then corrections from true residuals until LAPACK's
++//! scaled-residual bar (LAWN 41, ratio <= 30, as `src/solver/tests.zig`
++//! certifies LU solves) and a 1e-12 relative residual, or a verdict that
++//! the factor is too coarse. Cites: LAWN 41; Higham, "Accuracy and
++//! Stability of Numerical Algorithms", ch. 12 (from memory, unverified).
++//!
++//! Contents:
++//! - `pub const Verdict = enum`
++//! - `pub const Refined = struct`
++//! - `pub fn refine(self: *Blr, a: []const f64, rhs: []const f64, x: []f64, r: []f64, steps_max: u32) Refined`
++
++const std = @import("std");
++const assert = std.debug.assert;
++const Blr = @import("root.zig").Blr;
++
++/// How `refine` ended.
++pub const Verdict = enum {
++    /// The scaled residual reached LAPACK's bar of 30.
++    certified,
++    /// Refinement stalled or diverged first: the factor at this eps is too
++    /// coarse a preconditioner for this matrix.
++    not_compressible,
++};
++
++/// `refine`'s outcome; `x` holds the last iterate either way.
++pub const Refined = struct {
++    verdict: Verdict,
++    /// Corrections applied after the first solve.
++    steps: u32,
++    /// LAWN 41 ratio ||A x - b||_inf / (||A||_inf ||x||_inf m eps) at exit.
++    lawn: f64,
++    /// ||b - A x||_2 / ||b||_2 at exit.
++    rel: f64,
++    /// The first step at which `rel` <= 1e-12, if any.
++    steps_to_rel: ?u32,
++};
++
++/// Solves A x = rhs by the factor, then corrects with residuals of the
++/// row-major m x m `a` (the matrix factored) until the LAWN 41 ratio is
++/// <= 30 and ||b - A x||_2 <= 1e-12 ||b||_2, for at most `steps_max`
++/// corrections, stopping early when the residual grows tenfold. Never a
++/// silent answer: `.not_compressible` when the ratio misses 30. `r` is
++/// scratch of m entries. Asserts that every slice holds m (`a` m^2).
++pub fn refine(self: *Blr, a: []const f64, rhs: []const f64, x: []f64, r: []f64, steps_max: u32) Refined {
++    const m: usize = self.m;
++    assert(a.len >= m * m);
++    assert(rhs.len >= m);
++    assert(x.len >= m);
++    assert(r.len >= m);
++    self.solve(rhs, x);
++    var bnorm: f64 = 0;
++    for (rhs[0..m]) |v| bnorm += v * v;
++    bnorm = @sqrt(bnorm);
++    var out: Refined = .{ .verdict = .not_compressible, .steps = 0, .lawn = std.math.inf(f64), .rel = std.math.inf(f64), .steps_to_rel = null };
++    var first_rel: f64 = std.math.inf(f64);
++    var step: u32 = 0;
++    while (true) : (step += 1) {
++        var rmax: f64 = 0;
++        var anorm: f64 = 0;
++        var r2: f64 = 0;
++        var xmax: f64 = 0;
++        for (0..m) |i| {
++            var ri = rhs[i];
++            var row: f64 = 0;
++            for (a[i * m ..][0..m], x[0..m]) |aij, xj| {
++                ri -= aij * xj;
++                row += @abs(aij);
++            }
++            r[i] = ri;
++            rmax = @max(rmax, @abs(ri));
++            anorm = @max(anorm, row);
++            r2 += ri * ri;
++            xmax = @max(xmax, @abs(x[i]));
++        }
++        out.steps = step;
++        out.lawn = rmax / (anorm * xmax * @as(f64, @floatFromInt(m)) * std.math.floatEps(f64));
++        out.rel = if (bnorm == 0) @sqrt(r2) else @sqrt(r2) / bnorm;
++        if (step == 0) first_rel = out.rel;
++        if (out.rel <= 1e-12 and out.steps_to_rel == null) out.steps_to_rel = step;
++        // NaN fails every comparison and so stops as not certified.
++        if (out.lawn <= 30 and out.rel <= 1e-12) break;
++        if (step == steps_max) break;
++        if (!(out.rel <= 10 * first_rel)) break;
++        self.solve(r[0..m], r[0..m]);
++        for (x[0..m], r[0..m]) |*xi, d| xi.* += d;
++    }
++    assert(out.steps <= steps_max);
++    out.verdict = if (out.lawn <= 30) .certified else .not_compressible;
++    return out;
++}
+diff --git a/src/solver/blr/root.zig b/src/solver/blr/root.zig
+new file mode 100644
+index 0000000..cbde76f
+--- /dev/null
++++ b/src/solver/blr/root.zig
+@@ -0,0 +1,566 @@
++//! Block low-rank (BLR) LU of one dense m x m matrix, the trailing Schur
++//! complement a sparse LU leaves: the matrix and a threshold eps in; a
++//! factor P A ~ L U whose off-diagonal b x b blocks are X Y^T products out,
++//! with its solve, iterative refinement against A, and a census of ranks,
++//! bytes and multiply-adds.
++//!
++//! The variant is compress, then factor and update (CUF): every off-diagonal
++//! block is compressed first, updates stay low-rank and are recompressed,
++//! and a block an update made dense is compressed again before its own
++//! solve. The threshold is global: each truncation keeps ||B - X Y^T||_F <=
++//! eps ||A||_F. Pivoting is partial inside each diagonal block only.
++//! Cites: Higham and Mary, "Solving block low-rank linear systems by LU
++//! factorization is numerically stable", MIMS EPrint 2019.15 (opened):
++//! Algorithm 4.2 (CFU), section 4.3 (CUF has the same bound), Table 4.1
++//! (xi_p = p^2 / sqrt(6) for a global threshold with recompressions);
++//! Amestoy et al., SIAM J. Sci. Comput. 37(3), 2015 (BLR; from memory,
++//! unverified); LAWN 41's scaled residual and its bar of 30 (tests.zig).
++//!
++//! Contents:
++//! - `pub const m_max: u32 = 4096`
++//! - `pub const b_min: u32 = 4`, `pub const b_max: u32 = 512`
++//! - `pub const dense: u16`, `pub const dense_dirty: u16`
++//! - `pub const Error = error`
++//! - `pub const Census = struct`
++//! - `pub const Verdict = refine.Verdict`, `pub const Refined = refine.Refined`
++//! - `pub const Blr = struct`
++//!   - `pub fn init(gpa: Allocator, m: u32, b: u32) Allocator.Error!Blr`
++//!   - `pub fn deinit(self: *Blr, gpa: Allocator) void`
++//!   - `pub fn factor(self: *Blr, a: []const f64, eps: f64) Error!void`
++//!   - `pub fn solve(self: *Blr, rhs: []const f64, x: []f64) void`
++//!   - `pub fn refine(self: *Blr, a: []const f64, rhs: []const f64, x: []f64, r: []f64, steps_max: u32) Refined`
++//!   - `pub fn census(self: *const Blr) Census`
++//!   - `pub fn start(self: *const Blr, i: usize) usize`, `pub fn len(self: *const Blr, i: usize) usize`
++//!   - `pub fn block(self: *const Blr, i: usize, j: usize) []f64`
++//!   - `pub fn lowRank(r: u16) bool`
++
++const std = @import("std");
++const assert = std.debug.assert;
++const Allocator = std.mem.Allocator;
++const dense_lu = @import("../dense_lu.zig");
++const lowrank = @import("lowrank.zig");
++const refine_mod = @import("refine.zig");
++
++/// Capacity: the largest trailing block a factor takes.
++pub const m_max: u32 = 4096;
++/// Smallest and largest block order.
++pub const b_min: u32 = 4;
++pub const b_max: u32 = 512;
++/// Rank-table sentinel: a dense block that failed compression and has not
++/// changed since.
++pub const dense: u16 = std.math.maxInt(u16);
++/// Rank-table sentinel: a dense block an update made dense, compressed again
++/// before its own solve.
++pub const dense_dirty: u16 = std.math.maxInt(u16) - 1;
++
++comptime {
++    // Every low-rank rank (<= b_max / 2) sits below both sentinels.
++    assert(b_max / 2 < dense_dirty);
++    assert(b_min <= b_max);
++}
++
++/// How `refine` ended, and its outcome (`refine.zig`).
++pub const Verdict = refine_mod.Verdict;
++pub const Refined = refine_mod.Refined;
++
++/// Every way `factor` fails; the factor is unusable after it.
++pub const Error = error{
++    /// A diagonal block's pivot fell below eps^2 or was not finite: the
++    /// block-restricted pivoting met a block it cannot factor.
++    Singular,
++};
++
++/// What a factor stores. Ranks are of the p^2 - p off-diagonal blocks.
++pub const Census = struct {
++    /// Off-diagonal blocks by rank r against block order b: [0] r = 0,
++    /// [1] r <= b/16, [2] r <= b/8, [3] r <= b/4, [4] r <= b/2, [5] dense.
++    hist: [6]u32,
++    /// Sum and maximum of the ranks of the low-rank blocks.
++    rank_sum: u64,
++    rank_max: u16,
++    /// Bytes of values the factor needs packed (8 per f64): diagonal blocks
++    /// dense, low-rank blocks r (rows + cols), dense blocks rows cols.
++    bytes: u64,
++    /// The dense factor's bytes, 8 m^2.
++    dense_bytes: u64,
++};
++
++/// One BLR factor of order m <= `m_max` with blocks of order b. Block (i, j)
++/// lives in rows start(i).. of `slab`, at `block(i, j)`: dense row-major, or
++/// X (len(i) x r) then Y (len(j) x r) row-major when `rank[i p + j]` = r is
++/// not a sentinel. Diagonal blocks hold dense_lu's packed L\U, with
++/// block-local swaps in `piv`.
++pub const Blr = struct {
++    m: u32,
++    b: u32,
++    p: u32,
++    /// The absolute truncation threshold eps ||A||_F of the last factor.
++    tol: f64 = 0,
++    /// Multiply-adds of the last factor, compressions included.
++    madds: u64 = 0,
++    slab: []f64,
++    rank: []u16,
++    piv: []u32,
++    /// Compression scratch (`lowrank.Scratch`), its pivots, the update's
++    /// two factors, the inner product C, a densify buffer (b x b each) and
++    /// a solve vector (b), carved from `slab`'s allocation.
++    sbuf: []f64,
++    perm: []u16,
++    left: []f64,
++    right: []f64,
++    cbuf: []f64,
++    dbuf: []f64,
++    tmp: []f64,
++
++    /// Allocates a factor for order m with blocks of order b. Asserts that
++    /// 0 < m <= m_max and b_min <= b <= b_max.
++    pub fn init(gpa: Allocator, m: u32, b: u32) Allocator.Error!Blr {
++        assert(m > 0);
++        assert(m <= m_max);
++        assert(b >= b_min);
++        assert(b <= b_max);
++        const p = (m + b - 1) / b;
++        const mu: usize = m;
++        const bb = @as(usize, b) * b;
++        const vals = try gpa.alloc(f64, mu * mu + lowrank.Scratch.len(b) + 4 * bb + b);
++        errdefer gpa.free(vals);
++        const rank = try gpa.alloc(u16, @as(usize, p) * p + 3 * @as(usize, b));
++        errdefer gpa.free(rank);
++        const piv = try gpa.alloc(u32, mu);
++        var rest = vals[mu * mu ..];
++        const sl = lowrank.Scratch.len(b);
++        const self: Blr = .{
++            .m = m,
++            .b = b,
++            .p = p,
++            .slab = vals[0 .. mu * mu],
++            .rank = rank[0 .. @as(usize, p) * p],
++            .piv = piv,
++            .sbuf = rest[0..sl],
++            .perm = rank[@as(usize, p) * p ..],
++            .left = rest[sl..][0..bb],
++            .right = rest[sl + bb ..][0..bb],
++            .cbuf = rest[sl + 2 * bb ..][0..bb],
++            .dbuf = rest[sl + 3 * bb ..][0..bb],
++            .tmp = rest[sl + 4 * bb ..][0..b],
++        };
++        rest = rest[sl + 4 * bb + b ..];
++        assert(rest.len == 0);
++        return self;
++    }
++
++    /// Frees what `init` allocated; `gpa` must be its allocator.
++    pub fn deinit(self: *Blr, gpa: Allocator) void {
++        const mu: usize = self.m;
++        assert(self.slab.len == mu * mu);
++        gpa.free(self.slab.ptr[0 .. mu * mu + self.sbuf.len + 4 * self.left.len + self.tmp.len]);
++        gpa.free(self.rank.ptr[0 .. self.rank.len + self.perm.len]);
++        gpa.free(self.piv);
++        self.* = undefined;
++    }
++
++    /// Factors the row-major m x m `a` at threshold eps (0 keeps every
++    /// block exact, so the factor is a blocked LU with block-restricted
++    /// pivoting). Allocates nothing. `Singular` as `Error` says. Asserts
++    /// that `a` holds m^2 entries and 0 <= eps < 1.
++    pub fn factor(self: *Blr, a: []const f64, eps: f64) Error!void {
++        const m: usize = self.m;
++        const p: usize = self.p;
++        assert(a.len >= m * m);
++        assert(eps >= 0);
++        assert(eps < 1);
++        self.madds = 0;
++        var fro: f64 = 0;
++        for (a[0 .. m * m]) |e| fro += e * e;
++        self.tol = eps * @sqrt(fro);
++        for (0..p) |i| for (0..p) |j| {
++            const blk = self.block(i, j);
++            const cols = self.len(j);
++            for (0..self.len(i)) |r| @memcpy(blk[r * cols ..][0..cols], a[(self.start(i) + r) * m + self.start(j) ..][0..cols]);
++        };
++        @memset(self.rank, dense);
++        for (0..p) |i| for (0..p) |j| {
++            if (i != j) self.tryCompress(i, j);
++        };
++        for (0..p) |k| {
++            const sk = self.len(k);
++            dense_lu.factorize(sk, self.block(k, k), self.piv[self.start(k)..][0..sk]) catch return error.Singular;
++            self.madds += sk * sk * sk / 3;
++            for (0..p) |j| if (j != k) self.permuteRows(k, j);
++            for (k + 1..p) |i| {
++                if (self.rank[i * p + k] == dense_dirty) self.tryCompress(i, k);
++                if (self.rank[k * p + i] == dense_dirty) self.tryCompress(k, i);
++                self.solveLower(k, i);
++                self.solveUpper(i, k);
++            }
++            for (k + 1..p) |i| for (k + 1..p) |j| self.update(i, j, k);
++        }
++        assert(self.tol >= 0);
++    }
++
++    /// x = A^-1 rhs through the factor: the block swaps, then forward
++    /// through L and back through U block by block, low-rank blocks as
++    /// X (Y^T v). `rhs` and `x` may alias. Allocates nothing. Asserts that
++    /// both hold m entries.
++    pub fn solve(self: *Blr, rhs: []const f64, x: []f64) void {
++        const m: usize = self.m;
++        const p: usize = self.p;
++        assert(rhs.len >= m);
++        assert(x.len >= m);
++        if (rhs.ptr != x.ptr) @memcpy(x[0..m], rhs[0..m]);
++        for (0..p) |k| {
++            const s = self.start(k);
++            for (0..self.len(k)) |t| std.mem.swap(f64, &x[s + t], &x[s + self.piv[s + t]]);
++        }
++        for (0..p) |k| {
++            const sk = self.len(k);
++            const xk = x[self.start(k)..][0..sk];
++            for (0..k) |j| self.matvecSub(k, j, x[self.start(j)..][0..self.len(j)], xk);
++            const lu = self.block(k, k);
++            for (0..sk) |t| for (0..t) |l| {
++                xk[t] -= lu[t * sk + l] * xk[l];
++            };
++        }
++        var k = p;
++        while (k > 0) {
++            k -= 1;
++            const sk = self.len(k);
++            const xk = x[self.start(k)..][0..sk];
++            for (k + 1..p) |j| self.matvecSub(k, j, x[self.start(j)..][0..self.len(j)], xk);
++            const lu = self.block(k, k);
++            var t = sk;
++            while (t > 0) {
++                t -= 1;
++                var v = xk[t];
++                for (t + 1..sk) |l| v -= lu[t * sk + l] * xk[l];
++                xk[t] = v / lu[t * sk + t];
++            }
++        }
++    }
++
++    /// Solves A x = rhs by the factor, then corrects with residuals of the
++    /// row-major m x m `a` (the matrix factored) until the LAWN 41 ratio is
++    /// <= 30 and ||b - A x||_2 <= 1e-12 ||b||_2, for at most `steps_max`
++    /// corrections, stopping early when the residual grows tenfold. Never a
++    /// silent answer: `.not_compressible` when the ratio misses 30. `r` is
++    /// scratch of m entries. Asserts that every slice holds m (`a` m^2).
++    pub fn refine(self: *Blr, a: []const f64, rhs: []const f64, x: []f64, r: []f64, steps_max: u32) Refined {
++        return refine_mod.refine(self, a, rhs, x, r, steps_max);
++    }
++
++    /// Counts the stored ranks and the packed bytes of the last factor.
++    pub fn census(self: *const Blr) Census {
++        const p: usize = self.p;
++        var c: Census = .{ .hist = @splat(0), .rank_sum = 0, .rank_max = 0, .bytes = 0, .dense_bytes = 8 * @as(u64, self.m) * self.m };
++        for (0..p) |i| for (0..p) |j| {
++            const rows = self.len(i);
++            const cols = self.len(j);
++            const r = self.rank[i * p + j];
++            if (i == j or !lowRank(r)) {
++                c.bytes += 8 * rows * cols;
++                if (i != j) c.hist[5] += 1;
++                continue;
++            }
++            c.bytes += 8 * @as(u64, r) * (rows + cols);
++            c.rank_sum += r;
++            c.rank_max = @max(c.rank_max, r);
++            const bin: usize = if (r == 0) 0 else if (16 * r <= self.b) 1 else if (8 * r <= self.b) 2 else if (4 * r <= self.b) 3 else 4;
++            c.hist[bin] += 1;
++        };
++        assert(c.bytes <= c.dense_bytes);
++        return c;
++    }
++
++    /// First row (and column) of block row i.
++    pub fn start(self: *const Blr, i: usize) usize {
++        assert(i < self.p);
++        return i * self.b;
++    }
++
++    /// Order of block row i: b, or the remainder for the last.
++    pub fn len(self: *const Blr, i: usize) usize {
++        assert(i < self.p);
++        return @min(self.b, self.m - i * self.b);
++    }
++
++    /// The slot of block (i, j): len(i) len(j) entries.
++    pub fn block(self: *const Blr, i: usize, j: usize) []f64 {
++        return self.slab[self.start(i) * self.m + self.len(i) * self.start(j) ..][0 .. self.len(i) * self.len(j)];
++    }
++
++    /// Whether rank-table entry r is a low-rank block (not a sentinel).
++    pub fn lowRank(r: u16) bool {
++        return r < dense_dirty;
++    }
++
++    // ---- private ----
++
++    /// Compresses dense block (i, j) when its rank at `tol` fits the cap
++    /// r (rows + cols) <= rows cols; marks it `dense` otherwise.
++    fn tryCompress(self: *Blr, i: usize, j: usize) void {
++        assert(i != j);
++        const p: usize = self.p;
++        assert(!lowRank(self.rank[i * p + j]));
++        const rows = self.len(i);
++        const cols = self.len(j);
++        const s = lowrank.Scratch.init(self.sbuf, self.perm, self.b);
++        self.rank[i * p + j] = if (lowrank.compress(rows, cols, self.block(i, j), self.tol, cap(rows, cols), s, &self.madds)) |k| @intCast(k) else dense;
++    }
++
++    /// Applies diagonal block k's swaps to the rows of block (k, j).
++    fn permuteRows(self: *Blr, k: usize, j: usize) void {
++        const r = self.rank[k * self.p + j];
++        const w = if (lowRank(r)) @as(usize, r) else self.len(j);
++        const blk = self.block(k, j);
++        const s = self.start(k);
++        for (0..self.len(k)) |t| {
++            const q = self.piv[s + t];
++            assert(q >= t);
++            if (q != t) for (0..w) |c| std.mem.swap(f64, &blk[t * w + c], &blk[q * w + c]);
++        }
++    }
++
++    /// U_kj = L_kk^-1 A_kj in place: on the rows of X when low-rank.
++    fn solveLower(self: *Blr, k: usize, j: usize) void {
++        assert(j > k);
++        const sk = self.len(k);
++        const r = self.rank[k * self.p + j];
++        const w = if (lowRank(r)) @as(usize, r) else self.len(j);
++        const lu = self.block(k, k);
++        const blk = self.block(k, j);
++        for (0..sk) |t| for (0..t) |l| {
++            const f = lu[t * sk + l];
++            for (blk[t * w ..][0..w], blk[l * w ..][0..w]) |*d, v| d.* -= f * v;
++        };
++        self.madds += sk * sk / 2 * w;
++    }
++
++    /// L_ik = A_ik U_kk^-1 in place: Y <- U^-T Y when low-rank.
++    fn solveUpper(self: *Blr, i: usize, k: usize) void {
++        assert(i > k);
++        const sk = self.len(k);
++        const si = self.len(i);
++        const r = self.rank[i * self.p + k];
++        const lu = self.block(k, k);
++        const blk = self.block(i, k);
++        if (lowRank(r)) {
++            const w: usize = r;
++            const y = blk[si * w ..][0 .. sk * w];
++            for (0..sk) |t| {
++                for (0..t) |l| {
++                    const f = lu[l * sk + t];
++                    for (y[t * w ..][0..w], y[l * w ..][0..w]) |*d, v| d.* -= f * v;
++                }
++                const inv = 1 / lu[t * sk + t];
++                for (y[t * w ..][0..w]) |*d| d.* *= inv;
++            }
++            self.madds += sk * sk / 2 * w;
++            return;
++        }
++        for (0..si) |row| {
++            const x = blk[row * sk ..][0..sk];
++            for (0..sk) |t| {
++                var v = x[t];
++                for (0..t) |l| v -= x[l] * lu[l * sk + t];
++                x[t] = v / lu[t * sk + t];
++            }
++        }
++        self.madds += si * sk * sk / 2;
++    }
++
++    /// A_ij -= L_ik U_kj. Low-rank whenever either factor is: the update is
++    /// built as left right^T (q columns), then subtracted from a dense
++    /// target or recompressed into a low-rank one (densified past its cap).
++    fn update(self: *Blr, i: usize, j: usize, k: usize) void {
++        const p: usize = self.p;
++        const si = self.len(i);
++        const sk = self.len(k);
++        const sj = self.len(j);
++        const rl = self.rank[i * p + k];
++        const ru = self.rank[k * p + j];
++        const lblk = self.block(i, k);
++        const ublk = self.block(k, j);
++        const target = self.block(i, j);
++        const tr = self.rank[i * p + j];
++        if (!lowRank(rl) and !lowRank(ru)) {
++            if (lowRank(tr)) self.densify(i, j);
++            for (0..si) |r| for (0..sk) |t| {
++                const f = lblk[r * sk + t];
++                if (f == 0) continue;
++                for (target[r * sj ..][0..sj], ublk[t * sj ..][0..sj]) |*d, v| d.* -= f * v;
++            };
++            self.madds += si * sk * sj;
++            return;
++        }
++        // left (si x q) and right (sj x q), both row-major.
++        var q: usize = undefined;
++        var left: []const f64 = undefined;
++        var right: []const f64 = undefined;
++        if (lowRank(rl) and lowRank(ru)) {
++            const xi = lblk[0 .. si * rl];
++            const yi = lblk[si * rl ..][0 .. sk * rl];
++            const xj = ublk[0 .. sk * ru];
++            const yj = ublk[sk * ru ..][0 .. sj * ru];
++            // C = Yi^T Xj, rl x ru.
++            const c = self.cbuf[0 .. @as(usize, rl) * ru];
++            @memset(c, 0);
++            for (0..sk) |t| for (0..rl) |a| {
++                const f = yi[t * rl + a];
++                for (c[a * ru ..][0..ru], xj[t * ru ..][0..ru]) |*d, v| d.* += f * v;
++            };
++            self.madds += sk * @as(usize, rl) * ru;
++            if (rl <= ru) {
++                q = rl;
++                left = xi;
++                gemmNT(sj, ru, q, yj, c, self.right);
++                right = self.right[0 .. sj * q];
++            } else {
++                q = ru;
++                gemmNN(si, rl, q, xi, c, self.left);
++                left = self.left[0 .. si * q];
++                right = yj;
++            }
++            self.madds += (if (rl <= ru) sj else si) * @as(usize, rl) * ru;
++        } else if (lowRank(rl)) {
++            q = rl;
++            left = lblk[0 .. si * q];
++            const yi = lblk[si * q ..][0 .. sk * q];
++            // right = U_kj^T Yi: sj x q.
++            const out = self.right[0 .. sj * q];
++            @memset(out, 0);
++            for (0..sk) |t| for (0..sj) |cc| {
++                const f = ublk[t * sj + cc];
++                for (out[cc * q ..][0..q], yi[t * q ..][0..q]) |*d, v| d.* += f * v;
++            };
++            right = out;
++            self.madds += sk * sj * q;
++        } else {
++            q = ru;
++            // left = L_ik Xj: si x q.
++            gemmNN(si, sk, q, lblk, ublk[0 .. sk * q], self.left);
++            left = self.left[0 .. si * q];
++            right = ublk[sk * q ..][0 .. sj * q];
++            self.madds += si * sk * q;
++        }
++        if (q == 0) return;
++        if (i == j or !lowRank(tr)) {
++            for (0..si) |r| for (0..sj) |cc| {
++                var v: f64 = 0;
++                for (left[r * q ..][0..q], right[cc * q ..][0..q]) |l, rr| v += l * rr;
++                target[r * sj + cc] -= v;
++            };
++            self.madds += si * sj * q;
++            return;
++        }
++        // -left into dbuf (left may sit in the slot of L_ik or in `left`).
++        const neg = self.dbuf[0 .. si * q];
++        for (neg, left[0 .. si * q]) |*d, v| d.* = -v;
++        const s = lowrank.Scratch.init(self.sbuf, self.perm, self.b);
++        if (lowrank.recompress(si, sj, target, tr, neg, right, q, self.tol, cap(si, sj), s, &self.madds)) |nr| {
++            self.rank[i * p + j] = @intCast(nr);
++            return;
++        }
++        // Past the cap: target = X Y^T - left right^T, dense.
++        const x = target[0 .. si * tr];
++        const y = target[si * tr ..][0 .. sj * tr];
++        const d = self.cbuf[0 .. si * sj];
++        for (0..si) |r| for (0..sj) |cc| {
++            var v: f64 = 0;
++            for (x[r * tr ..][0..tr], y[cc * tr ..][0..tr]) |xa, ya| v += xa * ya;
++            for (neg[r * q ..][0..q], right[cc * q ..][0..q]) |xa, ya| v += xa * ya;
++            d[r * sj + cc] = v;
++        };
++        self.madds += si * sj * (tr + q);
++        @memcpy(target, d);
++        self.rank[i * p + j] = dense_dirty;
++    }
++
++    /// Expands low-rank block (i, j) to dense in place.
++    fn densify(self: *Blr, i: usize, j: usize) void {
++        const p: usize = self.p;
++        const tr: usize = self.rank[i * p + j];
++        assert(lowRank(self.rank[i * p + j]));
++        const si = self.len(i);
++        const sj = self.len(j);
++        const blk = self.block(i, j);
++        const d = self.dbuf[0 .. si * sj];
++        for (0..si) |r| for (0..sj) |c| {
++            var v: f64 = 0;
++            for (blk[r * tr ..][0..tr], blk[si * tr + c * tr ..][0..tr]) |xa, ya| v += xa * ya;
++            d[r * sj + c] = v;
++        };
++        self.madds += si * sj * tr;
++        @memcpy(blk, d);
++        self.rank[i * p + j] = dense_dirty;
++    }
++
++    /// out -= block(i, j) v, as X (Y^T v) when low-rank.
++    fn matvecSub(self: *Blr, i: usize, j: usize, v: []const f64, out: []f64) void {
++        const rows = self.len(i);
++        const cols = self.len(j);
++        assert(v.len == cols);
++        assert(out.len == rows);
++        const r = self.rank[i * self.p + j];
++        const blk = self.block(i, j);
++        if (!lowRank(r)) {
++            for (0..rows) |row| {
++                var s: f64 = 0;
++                for (blk[row * cols ..][0..cols], v) |a, b| s += a * b;
++                out[row] -= s;
++            }
++            return;
++        }
++        const w: usize = r;
++        const t = self.tmp[0..w];
++        @memset(t, 0);
++        const y = blk[rows * w ..][0 .. cols * w];
++        for (0..cols) |c| for (t, y[c * w ..][0..w]) |*d, e| {
++            d.* += e * v[c];
++        };
++        for (0..rows) |row| {
++            var s: f64 = 0;
++            for (blk[row * w ..][0..w], t) |a, b| s += a * b;
++            out[row] -= s;
++        }
++    }
++};
++
++// ---- private ----
++
++/// The largest rank whose X, Y fit a rows x cols slot.
++fn cap(rows: usize, cols: usize) usize {
++    assert(rows > 0);
++    assert(cols > 0);
++    return rows * cols / (rows + cols);
++}
++
++/// out (n x q) = a (n x kk) c (kk x q), all row-major.
++fn gemmNN(n: usize, kk: usize, q: usize, a: []const f64, c: []const f64, out: []f64) void {
++    assert(a.len >= n * kk);
++    assert(c.len >= kk * q);
++    @memset(out[0 .. n * q], 0);
++    for (0..n) |r| for (0..kk) |t| {
++        const f = a[r * kk + t];
++        for (out[r * q ..][0..q], c[t * q ..][0..q]) |*d, v| d.* += f * v;
++    };
++}
++
++/// out (n x q) = a (n x kk) c^T, c being q x kk, all row-major.
++fn gemmNT(n: usize, kk: usize, q: usize, a: []const f64, c: []const f64, out: []f64) void {
++    assert(a.len >= n * kk);
++    assert(c.len >= q * kk);
++    for (0..n) |r| for (0..q) |s| {
++        var v: f64 = 0;
++        for (a[r * kk ..][0..kk], c[s * kk ..][0..kk]) |x, y| v += x * y;
++        out[r * q + s] = v;
++    };
++}
++
++// ---- tests ----
++
++test {
++    _ = lowrank;
++    _ = refine_mod;
++    _ = @import("tests.zig");
++    _ = @import("measure.zig");
++}
+diff --git a/src/solver/blr/tests.zig b/src/solver/blr/tests.zig
+new file mode 100644
+index 0000000..532e01c
+--- /dev/null
++++ b/src/solver/blr/tests.zig
+@@ -0,0 +1,331 @@
++//! Oracles for the BLR kernel (`root.zig`), each named before its check:
++//! K1 the backward error ||P A - L U||_F / ||A||_F against Higham and
++//! Mary's bound (MIMS EPrint 2019.15, Theorem 4.6 with Table 4.1: xi_p =
++//! p^2 / sqrt(6) for a global threshold with recompressions, plus the
++//! rounding term gamma_c ||L|| ||U||, c = b + 2 b^1.5 + p); K2 at eps = 0
++//! the solve against `dense_lu.zig`'s, both certified by LAWN 41; K3 the
++//! refinement verdict against an independent recomputation of the scaled
++//! residual; K4's rank oracle, the exact off-diagonal rank of a
++//! block-diagonal plus rank-r0 matrix, which every Schur complement keeps.
++//! Every test name starts `blr:`.
++
++const std = @import("std");
++const testing = std.testing;
++const blr = @import("root.zig");
++const dense_lu = @import("../dense_lu.zig");
++const measure = @import("measure.zig");
++const Blr = blr.Blr;
++
++// ---- tests ----
++
++const u = std.math.floatEps(f64) / 2;
++const epss = [_]f64{ 1e-4, 1e-8, 1e-12 };
++
++/// One matrix family of K1.
++const Kind = enum { random, kernel, laplace, lowrank_plus, circuit };
++
++test "blr: K1 backward error within the Higham-Mary bound, 100 seeded matrices of every kind" {
++    const gpa = testing.allocator;
++    for (std.enums.values(Kind)) |kind| {
++        var worst: f64 = 0;
++        var compressed: u32 = 0;
++        for (0..100) |seed| {
++            var prng = std.Random.DefaultPrng.init(0xb100 + seed * 7 + @as(usize, @backingInt(kind)) * 1000);
++            const rnd = prng.random();
++            const m: u32 = 20 + rnd.uintLessThan(u32, 80);
++            const a = try gpa.alloc(f64, m * m);
++            defer gpa.free(a);
++            try fill(gpa, kind, m, a, rnd);
++            const b: u32 = ([_]u32{ 8, 12, 16, 24 })[seed % 4];
++            const eps = epss[seed % 3];
++            var f = try Blr.init(gpa, m, b);
++            defer f.deinit(gpa);
++            try f.factor(a, eps);
++            const be = try backwardError(gpa, &f, a);
++            const bound = boundOf(&f, eps, be.lu_norm);
++            if (!(be.err <= bound)) {
++                std.debug.print("blr K1 {s} seed {d}: m {d} b {d} eps {e}: {e} > {e}\n", .{ @tagName(kind), seed, m, b, eps, be.err, bound });
++                return error.TestUnexpectedResult;
++            }
++            worst = @max(worst, be.err / @max(eps, u));
++            if (f.census().bytes < f.census().dense_bytes) compressed += 1;
++        }
++        measure.report("blr K1 {s}: worst err/eps {e:.2}, {d}/100 compressed\n", .{ @tagName(kind), worst, compressed });
++        // Smooth kernels and Laplacian Schur complements must compress at
++        // all: a factor that never compresses passes K1 trivially.
++        if (kind == .kernel or kind == .laplace or kind == .lowrank_plus) try testing.expect(compressed >= 50);
++    }
++}
++
++test "blr: K2 at eps = 0 the solve agrees with dense_lu within 2 x 30 m eps kappa, both LAWN-certified" {
++    const gpa = testing.allocator;
++    for (std.enums.values(Kind)) |kind| for (0..20) |seed| {
++        var prng = std.Random.DefaultPrng.init(0xb200 + seed + @as(usize, @backingInt(kind)) * 100);
++        const rnd = prng.random();
++        const m: u32 = 16 + rnd.uintLessThan(u32, 64);
++        const buf = try gpa.alloc(f64, 3 * m * m + 4 * m);
++        defer gpa.free(buf);
++        const a = buf[0 .. m * m];
++        const lu = buf[m * m ..][0 .. m * m];
++        const inv = buf[2 * m * m ..][0 .. m * m];
++        const rhs = buf[3 * m * m ..][0..m];
++        const x = buf[3 * m * m + m ..][0..m];
++        const xr = buf[3 * m * m + 2 * m ..][0..m];
++        const e = buf[3 * m * m + 3 * m ..][0..m];
++        try fill(gpa, kind, m, a, rnd);
++        for (rhs) |*v| v.* = rnd.floatNorm(f64);
++        const piv = try gpa.alloc(u32, m);
++        defer gpa.free(piv);
++        @memcpy(lu, a);
++        try dense_lu.factorize(m, lu, piv);
++        dense_lu.solveFactored(m, lu, piv, rhs, xr);
++        var f = try Blr.init(gpa, m, ([_]u32{ 8, 16 })[seed % 2]);
++        defer f.deinit(gpa);
++        try f.factor(a, 0);
++        f.solve(rhs, x);
++        try testing.expect(lawn(m, a, x, rhs) <= 30);
++        try testing.expect(lawn(m, a, xr, rhs) <= 30);
++        // kappa_inf from the explicit inverse, column by column.
++        for (0..m) |c| {
++            @memset(e, 0);
++            e[c] = 1;
++            dense_lu.solveFactored(m, lu, piv, e, e);
++            for (0..m) |r| inv[r * m + c] = e[r];
++        }
++        const kappa = normInf(m, a) * normInf(m, inv);
++        var dmax: f64 = 0;
++        var xmax: f64 = 0;
++        for (x, xr) |p, q| {
++            dmax = @max(dmax, @abs(p - q));
++            xmax = @max(xmax, @abs(q));
++        }
++        // Each LAWN ratio <= 30 is a normwise backward error <= 30 m u;
++        // two such solutions differ by at most twice that times kappa.
++        try testing.expect(dmax <= 2 * 30 * @as(f64, @floatFromInt(m)) * 2 * u * kappa * xmax);
++    };
++}
++
++test "blr: K3 refinement certifies or says not compressible, and the verdict matches the residual" {
++    const gpa = testing.allocator;
++    var certified: u32 = 0;
++    var refused: u32 = 0;
++    for (std.enums.values(Kind)) |kind| for (0..20) |seed| {
++        var prng = std.Random.DefaultPrng.init(0xb300 + seed + @as(usize, @backingInt(kind)) * 100);
++        const rnd = prng.random();
++        const m: u32 = 24 + rnd.uintLessThan(u32, 72);
++        const buf = try gpa.alloc(f64, m * m + 3 * m);
++        defer gpa.free(buf);
++        const a = buf[0 .. m * m];
++        const rhs = buf[m * m ..][0..m];
++        const x = buf[m * m + m ..][0..m];
++        const r = buf[m * m + 2 * m ..][0..m];
++        try fill(gpa, kind, m, a, rnd);
++        for (rhs) |*v| v.* = rnd.floatNorm(f64);
++        var f = try Blr.init(gpa, m, 8);
++        defer f.deinit(gpa);
++        // Coarse thresholds too: 0.3 makes some factors useless, and the
++        // verdict must say so instead of returning a wrong x.
++        for ([_]f64{ 1e-4, 1e-8, 1e-12, 0.3 }) |eps| {
++            f.factor(a, eps) catch {
++                // A refused factor is an answer too, never a wrong x.
++                try testing.expect(eps > 1e-8);
++                refused += 1;
++                continue;
++            };
++            const out = f.refine(a, rhs, x, r, 40);
++            const ratio = lawn(m, a, x, rhs);
++            switch (out.verdict) {
++                .certified => {
++                    try testing.expect(ratio <= 30);
++                    certified += 1;
++                },
++                .not_compressible => {
++                    try testing.expect(!(ratio <= 30));
++                    refused += 1;
++                },
++            }
++            if (eps <= 1e-8) try testing.expect(out.verdict == .certified);
++        }
++    };
++    measure.report("blr K3: {d} certified, {d} not compressible\n", .{ certified, refused });
++}
++
++test "blr: K4 every stored rank stays at the exact off-diagonal rank r0 of block-diagonal plus rank r0" {
++    const gpa = testing.allocator;
++    for (0..30) |seed| {
++        var prng = std.Random.DefaultPrng.init(0xb400 + seed);
++        const rnd = prng.random();
++        const b: u32 = 16;
++        const m: u32 = b * (4 + rnd.uintLessThan(u32, 5));
++        const r0: usize = 1 + rnd.uintLessThan(usize, 3);
++        const a = try gpa.alloc(f64, m * m);
++        defer gpa.free(a);
++        lowRankPlus(m, b, r0, a, rnd);
++        var f = try Blr.init(gpa, m, b);
++        defer f.deinit(gpa);
++        try f.factor(a, 1e-12);
++        // Schur complements of D + U V^T keep every off-diagonal block
++        // inside span(U_i) x span(V_j): rank <= r0, in exact arithmetic.
++        for (0..f.p) |i| for (0..f.p) |j| {
++            if (i == j) continue;
++            const rk = f.rank[i * f.p + j];
++            if (!(Blr.lowRank(rk) and rk <= r0)) {
++                std.debug.print("blr K4 seed {d}: block ({d},{d}) rank {d} > r0 {d}\n", .{ seed, i, j, rk, r0 });
++                return error.TestUnexpectedResult;
++            }
++        };
++    }
++}
++
++/// Writes an m x m matrix of `kind` into `a`.
++fn fill(gpa: std.mem.Allocator, kind: Kind, m: u32, a: []f64, rnd: std.Random) !void {
++    switch (kind) {
++        // 2 I + R / sqrt(m), R uniform in [-1, 1]: kappa_2 below ~4, every
++        // block of full numerical rank; rows permuted inside blocks of 8
++        // so the restricted pivoting has work.
++        .random => {
++            const s = 1 / @sqrt(@as(f64, @floatFromInt(m)));
++            for (a, 0..) |*v, k| v.* = (if (k / m == k % m) @as(f64, 2) else 0) + s * (2 * rnd.float(f64) - 1);
++            var i: usize = 0;
++            while (i + 1 < m) : (i += 2) if (rnd.boolean()) for (0..m) |c| std.mem.swap(f64, &a[i * m + c], &a[(i + 1) * m + c]);
++        },
++        // 1 / (1 + s |x_i - x_j|) on sorted random points, plus a diagonal
++        // shift: smooth away from the diagonal, so low rank there.
++        .kernel => {
++            const pts = try gpa.alloc(f64, m);
++            defer gpa.free(pts);
++            for (pts) |*v| v.* = rnd.float(f64) * @as(f64, @floatFromInt(m));
++            std.mem.sort(f64, pts, {}, std.sort.asc(f64));
++            const s = 0.5 + rnd.float(f64);
++            for (0..m) |i| for (0..m) |j| {
++                a[i * m + j] = 1 / (1 + s * @abs(pts[i] - pts[j])) + (if (i == j) @as(f64, 1) else 0);
++            };
++        },
++        // Schur complement of a heterogeneous 2D Laplacian onto its
++        // middle column separator (a nested-dissection root).
++        .laplace => try measure.laplaceSeparator(gpa, m, a, rnd),
++        .lowrank_plus => lowRankPlus(m, 8, 1 + rnd.uintLessThan(usize, 3), a, rnd),
++        // The trailing block of a seeded RC mesh with supply pads and a
++        // rail, under the engine's ordering.
++        .circuit => try measure.seededCircuit(gpa, m, a, rnd),
++    }
++}
++
++/// D + U V^T: D block diagonal (blocks of b, each 2 I + noise), U, V
++/// Gaussian of rank r0 scaled to 1 / sqrt(m).
++fn lowRankPlus(m: u32, b: u32, r0: usize, a: []f64, rnd: std.Random) void {
++    var uu: [8 * 512]f64 = undefined;
++    var vv: [8 * 512]f64 = undefined;
++    std.debug.assert(r0 <= 8);
++    std.debug.assert(m <= 512);
++    const s = 1 / @sqrt(@as(f64, @floatFromInt(m)));
++    for (uu[0 .. m * r0], vv[0 .. m * r0]) |*x, *y| {
++        x.* = rnd.floatNorm(f64) * s;
++        y.* = rnd.floatNorm(f64);
++    }
++    for (0..m) |i| for (0..m) |j| {
++        var v: f64 = 0;
++        for (0..r0) |t| v += uu[i * r0 + t] * vv[j * r0 + t];
++        if (i / b == j / b) v += (if (i == j) @as(f64, 2) else 0) + 0.3 * s * (2 * rnd.float(f64) - 1);
++        a[i * m + j] = v;
++    };
++}
++
++const BackwardError = struct { err: f64, lu_norm: f64 };
++
++/// ||P A - L U||_F / ||A||_F and ||L||_F ||U||_F / ||A||_F from the
++/// expanded factor.
++fn backwardError(gpa: std.mem.Allocator, f: *const Blr, a: []const f64) !BackwardError {
++    const m: usize = f.m;
++    const l = try gpa.alloc(f64, 2 * m * m);
++    defer gpa.free(l);
++    const uf = l[m * m ..];
++    expand(f, l[0 .. m * m], uf);
++    var num: f64 = 0;
++    var den: f64 = 0;
++    var ln: f64 = 0;
++    var un: f64 = 0;
++    for (l[0 .. m * m], uf) |x, y| {
++        ln += x * x;
++        un += y * y;
++    }
++    // Row i of P A: the block swaps applied to row indices in order.
++    const rowmap = try gpa.alloc(usize, m);
++    defer gpa.free(rowmap);
++    for (rowmap, 0..) |*v, i| v.* = i;
++    for (0..f.p) |k| {
++        const s = f.start(k);
++        for (0..f.len(k)) |t| std.mem.swap(usize, &rowmap[s + t], &rowmap[s + f.piv[s + t]]);
++    }
++    for (0..m) |i| for (0..m) |j| {
++        var v: f64 = 0;
++        for (0..@min(i, j) + 1) |t| v += l[i * m + t] * uf[t * m + j];
++        const aij = a[rowmap[i] * m + j];
++        num += (aij - v) * (aij - v);
++        den += aij * aij;
++    };
++    return .{ .err = @sqrt(num / den), .lu_norm = @sqrt(ln * un / den) };
++}
++
++/// The theorem's bound: xi_p eps + gamma_c ||L|| ||U|| / ||A||.
++fn boundOf(f: *const Blr, eps: f64, lu_norm: f64) f64 {
++    const p: f64 = @floatFromInt(f.p);
++    const bf: f64 = @floatFromInt(f.b);
++    const xi = @max(1, p * p / @sqrt(6.0));
++    const c = bf + 2 * std.math.pow(f64, bf, 1.5) + p;
++    return xi * eps + c * u / (1 - c * u) * lu_norm;
++}
++
++/// Dense unit-lower L and upper U (row-major m x m) of the factor.
++fn expand(f: *const Blr, l: []f64, uf: []f64) void {
++    const m: usize = f.m;
++    @memset(l, 0);
++    @memset(uf, 0);
++    for (0..f.p) |i| for (0..f.p) |j| {
++        const rows = f.len(i);
++        const cols = f.len(j);
++        const blk = f.block(i, j);
++        const rk = f.rank[i * f.p + j];
++        const dst = if (i > j) l else uf;
++        for (0..rows) |r| for (0..cols) |c| {
++            const gi = f.start(i) + r;
++            const gj = f.start(j) + c;
++            var v: f64 = undefined;
++            if (i == j) {
++                v = blk[r * cols + c];
++                if (c < r) {
++                    l[gi * m + gj] = v;
++                    continue;
++                }
++                if (c == r) l[gi * m + gj] = 1;
++            } else if (Blr.lowRank(rk)) {
++                const w: usize = rk;
++                v = 0;
++                for (0..w) |t| v += blk[r * w + t] * blk[rows * w + c * w + t];
++            } else v = blk[r * cols + c];
++            dst[gi * m + gj] = v;
++        };
++    };
++}
++
++fn lawn(m: usize, a: []const f64, x: []const f64, b: []const f64) f64 {
++    var rmax: f64 = 0;
++    var xmax: f64 = 0;
++    for (0..m) |i| {
++        var r = b[i];
++        for (0..m) |j| r -= a[i * m + j] * x[j];
++        rmax = @max(rmax, @abs(r));
++        xmax = @max(xmax, @abs(x[i]));
++    }
++    return rmax / (normInf(m, a) * xmax * @as(f64, @floatFromInt(m)) * std.math.floatEps(f64));
++}
++
++fn normInf(m: usize, a: []const f64) f64 {
++    var best: f64 = 0;
++    for (0..m) |i| {
++        var s: f64 = 0;
++        for (a[i * m ..][0..m]) |v| s += @abs(v);
++        best = @max(best, s);
++    }
++    return best;
++}
+-- 
+2.43.0
+

@@ -1,0 +1,1027 @@
+From fc9508e802e73ec9473a92febcf39dc784953715 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 03:51:22 +0000
+Subject: [PATCH 2/5] solver: device LU run form of the destination map
+ (Dform.runs, runs16)
+
+The stored-order refactor's dmap held one slot per multiply-add (2-4 B per
+flop). The run form keeps each column's U and L blocks in row order and
+stores per U entry its runs of consecutive destination slots, so the tables
+grow with the factor's entries and runs: 5.3x smaller on a 200x200 RC mesh
+with 32 rails, 53x on a dense trailing block. Its own kernel entry points,
+chosen per epoch; the u16/u32 kernels' code is unchanged. Tab moves to
+lu_tab.zig; build reports past-u32 tables before reserving them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ src/solver/kernels/lu.zig        | 256 ++++++++++++++-----------------
+ src/solver/kernels/lu_host.zig   |  11 +-
+ src/solver/kernels/lu_runs.zig   | 106 +++++++++++++
+ src/solver/kernels/lu_tab.zig    | 117 ++++++++++++++
+ src/solver/kernels/lu_tables.zig | 162 ++++++++++++++-----
+ src/solver/lu_device.zig         |  21 ++-
+ 6 files changed, 484 insertions(+), 189 deletions(-)
+ create mode 100644 src/solver/kernels/lu_runs.zig
+ create mode 100644 src/solver/kernels/lu_tab.zig
+
+diff --git a/src/solver/kernels/lu.zig b/src/solver/kernels/lu.zig
+index 7582524..c1e0e4f 100644
+--- a/src/solver/kernels/lu.zig
++++ b/src/solver/kernels/lu.zig
+@@ -27,10 +27,10 @@
+ //! - `pub const panel = 64`
+ //! - `pub const tail_max = 5120`
+ //! - `pub const narrow_discard: u16 = 0xFFFF`
++//! - `pub const Dform = enum(u32)`
++//! - `pub const run_bit: u32 = 1 << 31`
+ //! - `pub const sync_header = 16`
+-//! - `pub const Tab = extern struct`
+-//!   - `pub fn syncLen(t: Tab) u32`
+-//!   - `pub fn panels(t: Tab) u32`
++//! - `pub const Tab = @import("lu_tab.zig").Tab`
+ //! - `pub const HostBufs = lu_host.HostBufs`
+ //! - `pub const runHost = lu_host.runHost`
+ //! - `pub const HostRefactor = lu_host.HostRefactor`
+@@ -38,11 +38,13 @@
+ //! - `pub const Options = lu_tables.Options`
+ //! - `pub const Tables = lu_tables.Tables`
+ //! - `pub const build = lu_tables.build`
++//! - `pub const slotU = lu_runs.slotU`
++//! - `pub const slotL = lu_runs.slotL`
+ //! - `pub fn Kernels(comptime Sy: type, comptime cap: u32, comptime lanes: u32) type`
+ //!     - `pub const Shared = struct`
+ //!     - `pub const SolveShared = struct`
+ //!     - `pub const PanelShared = struct`
+-//!     - `pub fn refactor(comptime D: type, t: Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32) bool`
++//!     - `pub fn refactor(comptime form: Dform, t: Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32) bool`
+ //!     - `pub fn lhead(t: Tab, x: P(u32), val: P(f64), rhs: P(f64), y: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32) bool`
+ //!     - `pub fn uhead(t: Tab, x: P(u32), val: P(f64), y: P(f64), dx: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32) bool`
+ //!     - `pub fn lpanel(t: Tab, x: P(u32), val: P(f64), y: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32) bool`
+@@ -52,6 +54,9 @@ const std = @import("std");
+ const assert = std.debug.assert;
+ const lu_host = @import("lu_host.zig");
+ const lu_tables = @import("lu_tables.zig");
++const lu_runs = @import("lu_runs.zig");
++/// See `lu_tab.Tab`: the table offsets every kernel takes by value.
++pub const Tab = @import("lu_tab.zig").Tab;
+ // `Tab.flags` bits, the encoding `LaneTab.flags` uses.
+ /// `Tab.flags` bit of a fabricated (void) pivot, `LaneTab`'s encoding.
+ pub const void_bit = @import("lane.zig").void_bit;
+@@ -82,9 +87,28 @@ pub const panel = 64;
+ /// Longest solve tail the cut search (`solveCost`) tries.
+ pub const tail_max = 5120;
+ 
+-/// A narrow `dmap` entry (`Tab.dmap16`) naming the discard slot.
++/// A narrow `dmap` entry (`Dform.narrow`) naming the discard slot.
+ pub const narrow_discard: u16 = 0xFFFF;
+ 
++/// How `dmap` names the stored-order columns' flop destinations
++/// (`Tab.dform`). `wide`: one u32 absolute slot per flop. `narrow`: one u16
++/// slot relative to the column's first per flop, `narrow_discard` for the
++/// discard slot. `runs`: the value layout keeps each column's U and L
++/// blocks in ascending row order (`Tables.rank`), so nested structure
++/// lands on consecutive slots; per U entry a header word, the column-
++/// relative slot of its U value, then either `ulen`
++/// absolute slots (header 0) or, with `run_bit` set, the header's low bits
++/// many (start slot, length) pairs that cover its L rows (ascending) in
++/// order, the slots of a pair consecutive; a pair starting at `discard`
++/// drops its flops (a void column's rows below its pivot). `runs16`, when
++/// every column has fewer than `narrow_discard` slots: per U entry one
++/// word (U slot << 16 | run count), then one word per run (column-relative
++/// start << 16 | length), start `narrow_discard` dropping its flops.
++pub const Dform = enum(u32) { wide = 0, narrow = 1, runs = 2, runs16 = 3 };
++
++/// The header bit of a `Dform.runs` update stored as runs.
++pub const run_bit: u32 = 1 << 31;
++
+ /// u32 words ahead of the done stamps in the sync buffer: the refactor
+ /// ticket, the fail word (`n - k` for the lowest failing pivot step k, 0
+ /// when every step passed), and the forward and back solves' head tickets,
+@@ -93,106 +117,6 @@ pub const narrow_discard: u16 = 0xFFFF;
+ /// `std.atomic.cache_line`: host and device must agree on it.
+ pub const sync_header = 16;
+ 
+-/// Offsets (in u32 words) of every table inside the one index buffer, plus
+-/// the scalars the kernels read. Passed to each kernel by value.
+-///
+-/// Values live column-contiguous in `val`: column k is `[U_k, d_k, L_k]`
+-/// at `coff[k]`, and the last slot (`discard`) absorbs the flops of a void
+-/// column's rows below its pivot.
+-pub const Tab = extern struct {
+-    n: u32,
+-    discard: u32,
+-    growth: f64,
+-    // Refactor.
+-    coff: u32,
+-    up: u32,
+-    lp: u32,
+-    ui: u32,
+-    /// Per U entry p (source column i = ui[p]): the first value slot of
+-    /// L[:,i] and its length.
+-    ul0: u32,
+-    ulen: u32,
+-    flags: u32,
+-    q: u32,
+-    col_ptr: u32,
+-    amap: u32,
+-    /// Narrow columns: `dmap[dcol[k]..dcol[k+1]]`, the destination slot of
+-    /// each flop, U entries in stored order.
+-    dcol: u32,
+-    dmap: u32,
+-    /// Wide columns (gather form): levels `wlev[k]..wlev[k+1]`, each a
+-    /// range of items `lev_ptr`; item i updates slot `g_slot[i]` with the
+-    /// contributions `g_l[c] * g_u[c]`, c in `g_cptr[i]..g_cptr[i+1]`, in
+-    /// the host's order. A narrow column has an empty level range.
+-    wlev: u32,
+-    lev_ptr: u32,
+-    g_slot: u32,
+-    g_cptr: u32,
+-    g_l: u32,
+-    g_u: u32,
+-    /// Solves: pivot steps from `t0` on are the tail, run in panels by
+-    /// rows (`tl_*`, `tu_*` below); tail row c (step t0 + c) has its pivot
+-    /// at slot `t_diag[c]`. The head runs level by
+-    /// level: `l_rows[l_lev[v]..l_lev[v+1]]` are the rows of forward level
+-    /// v (tail rows too, for their head part), `u_rows`/`u_lev` the head
+-    /// rows of the back solve. Row r's head L entries (k < t0, ascending)
+-    /// are `l_col`/`l_slot` over `l_ptr[r]..`; its U entries (k
+-    /// descending) `u_col`/`u_slot`. A head block takes the rows
+-    /// `l_rows[l_chunk[c]..l_chunk[c+1]]` (`u_rows`/`u_chunk` going back):
+-    /// at most `solve_block` of them, all of one level.
+-    t0: u32,
+-    l_levels: u32,
+-    u_levels: u32,
+-    l_chunks: u32,
+-    u_chunks: u32,
+-    l_chunk: u32,
+-    u_chunk: u32,
+-    li: u32,
+-    t_diag: u32,
+-    l_lev: u32,
+-    l_rows: u32,
+-    l_ptr: u32,
+-    l_col: u32,
+-    l_slot: u32,
+-    /// perm_in[r] = the original row pivoted at step r.
+-    perm_in: u32,
+-    u_lev: u32,
+-    u_rows: u32,
+-    u_ptr: u32,
+-    u_col: u32,
+-    u_slot: u32,
+-    /// Length of `val`, `discard` included.
+-    n_val: u32,
+-    /// Length of the index buffer.
+-    n_idx: u32,
+-    /// Tail rows for the panel solves, tail-relative: row i's L entries
+-    /// left of it (columns ascending) are `tl_col`/`tl_slot` over
+-    /// `tl_ptr[i]..tl_ptr[i+1]`; its U entries right of it (columns
+-    /// descending) `tu_col`/`tu_slot` over `tu_ptr`.
+-    tl_ptr: u32,
+-    tl_col: u32,
+-    tl_slot: u32,
+-    tu_ptr: u32,
+-    tu_col: u32,
+-    tu_slot: u32,
+-    /// Nonzero: `dmap` holds u16 slots relative to the column's first,
+-    /// `narrow_discard` for the discard slot (`refactor(u16, ...)`); zero:
+-    /// u32 absolute slots.
+-    dmap16: u32,
+-
+-    /// u32 words in the sync buffer: header plus three done stamps per
+-    /// pivot step (refactor, forward row, back row), then one per tail
+-    /// panel and direction. Zero it once per table upload.
+-    pub fn syncLen(t: Tab) u32 {
+-        return sync_header + 3 * t.n + 2 * panels(t);
+-    }
+-
+-    /// Panel blocks of each tail solve.
+-    pub fn panels(t: Tab) u32 {
+-        return (t.n - t.t0 + panel - 1) / panel;
+-    }
+-};
+-
+ /// See `lu_host.HostBufs`.
+ pub const HostBufs = lu_host.HostBufs;
+ 
+@@ -214,6 +138,12 @@ pub const Tables = lu_tables.Tables;
+ /// See `lu_tables.build`.
+ pub const build = lu_tables.build;
+ 
++/// See `lu_runs.slotU`.
++pub const slotU = lu_runs.slotU;
++
++/// See `lu_runs.slotL`.
++pub const slotL = lu_runs.slotL;
++
+ comptime {
+     assert(sync_header * @sizeOf(u32) == 64);
+     // The column-max reduction halves the lane count down to one.
+@@ -225,11 +155,6 @@ comptime {
+     assert(panel <= 64 and panel * (panel + 3) * @sizeOf(f64) <= 48 * 1024);
+ }
+ 
+-comptime {
+-    // Passed to every kernel by value: the layout is the device ABI.
+-    assert(@sizeOf(Tab) == 208);
+-}
+-
+ /// The kernel bodies over the pointer type `Sy.P` (a global pointer on the
+ /// device, a plain one on the host), `Sy.barrier`/`Sy.pause(spins)` and the
+ /// done stamps' `Sy.acquire`/`Sy.release`. `sh` is the block's shared
+@@ -255,18 +180,17 @@ pub fn Kernels(comptime Sy: type, comptime cap: u32, comptime lanes: u32) type {
+ 
+         /// Refactors the pivot step its ticket names: zero its slots, scatter
+         /// A's column, replay the flops, test and scale the pivot, publish.
+-        /// `D` is the `dmap` entry type, u16 when `t.dmap16` is set.
+-        /// Returns false once the tickets run out, so a host thread loops on
+-        /// it and a device block calls it once.
+-        pub fn refactor(comptime D: type, t: Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32) bool {
+-            comptime assert(D == u16 or D == u32);
++        /// `form` is `t.dform`'s, chosen per epoch so no flop branches
++        /// on it. Returns false once the tickets run out, so a host thread
++        /// loops on it and a device block calls it once.
++        pub fn refactor(comptime form: Dform, t: Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32) bool {
+             const k = takeTicket(sy, 0, sh, tid);
+             if (k >= t.n) return false;
+             const width = x[t.coff + k + 1] - x[t.coff + k];
+             const bad = if (width <= cap)
+-                column(D, true, &sh.w, t, x, val, a, sy, stamp, sh, tid, nt, k)
++                column(form, true, &sh.w, t, x, val, a, sy, stamp, sh, tid, nt, k)
+             else
+-                column(D, false, val, t, x, val, a, sy, stamp, sh, tid, nt, k);
++                column(form, false, val, t, x, val, a, sy, stamp, sh, tid, nt, k);
+             if (bad) _ = @atomicRmw(u32, &sy[1], .Max, t.n - k, .monotonic);
+             Sy.barrier();
+             if (tid == 0) Sy.release(&(sy + sync_header)[k], stamp);
+@@ -465,18 +389,67 @@ pub fn Kernels(comptime Sy: type, comptime cap: u32, comptime lanes: u32) type {
+         }
+ 
+         /// Flop i's destination: an absolute value slot or `t.discard`.
+-        inline fn slotAt(comptime D: type, x: P(u32), t: Tab, i: u32, base: u32) u32 {
+-            if (D == u32) return x[t.dmap + i];
++        inline fn slotAt(comptime form: Dform, x: P(u32), t: Tab, i: u32, base: u32) u32 {
++            comptime assert(form == .wide or form == .narrow);
++            if (form == .wide) return x[t.dmap + i];
+             // A narrow dmap starts the index buffer (`t.dmap` is 0).
+             const rel = @as(P(u16), @ptrCast(x))[i];
+             return if (rel == narrow_discard) t.discard else base + rel;
+         }
+ 
++        /// One U entry's flops under `Dform.runs`, or `runs16` when
++        /// `packed_` (L values from slot l0, `len` of them), its record at
++        /// `dmap[d]`; returns the next
++        /// record's index. A run is a coalesced load of L and of `w`, an
++        /// index list a gather; both subtract in the stored order, so each
++        /// slot sees what the wide form gives it. `w`, `o` and `local` as in
++        /// `column`; a run never holds the discard slot past its first.
++        inline fn runUpdate(comptime packed_: bool, comptime local: bool, w: anytype, o: u32, t: Tab, x: P(u32), val: P(f64), d0: u32, l0: u32, len: u32, base: u32, width: u32, tid: u32, nt: u32) u32 {
++            const h = x[t.dmap + d0];
++            const u = w[o + if (packed_) h >> 16 else x[t.dmap + d0 + 1]];
++            var d = d0 + if (packed_) 1 else 2;
++            if (!packed_ and h & run_bit == 0) {
++                var j = tid;
++                while (j < len) : (j += nt) {
++                    const dst = x[t.dmap + d + j];
++                    w[if (local) @min(dst -% base, width) else dst] -= val[l0 + j] * u;
++                }
++                return d + len;
++            }
++            var lo = l0;
++            var r = if (packed_) h & 0xFFFF else h & ~run_bit;
++            while (r > 0) : (r -= 1) {
++                const rw = x[t.dmap + d];
++                const s0 = if (packed_) rw >> 16 else rw;
++                const ln = if (packed_) rw & 0xFFFF else x[t.dmap + d + 1];
++                d += if (packed_) 1 else 2;
++                if (s0 != if (packed_) narrow_discard else t.discard) {
++                    // A packed start is column-relative.
++                    const w0 = if (packed_) (if (local) s0 else base + s0) else if (local) s0 - base else s0;
++                    // Four flops' loads before their stores, as the wide form.
++                    const U = 4;
++                    var j = tid;
++                    while (j + (U - 1) * nt < ln) : (j += U * nt) {
++                        var lv: [U]f64 = undefined;
++                        var wv: [U]f64 = undefined;
++                        inline for (0..U) |m| {
++                            lv[m] = val[lo + j + m * nt];
++                            wv[m] = w[w0 + j + m * nt];
++                        }
++                        inline for (0..U) |m| w[w0 + j + m * nt] = wv[m] - lv[m] * u;
++                    }
++                    while (j < ln) : (j += nt) w[w0 + j] -= val[lo + j] * u;
++                }
++                lo += ln;
++            }
++            return d;
++        }
++
+         /// Column k's replay on `w`: the block's scratch (`local`, indexed
+         /// from the column's first slot, discard slot last) or `val` itself.
+         /// Returns whether a pivot test failed or a slot this lane checked
+         /// holds a NaN or inf.
+-        inline fn column(comptime D: type, comptime local: bool, w: anytype, t: Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32, k: u32) bool {
++        inline fn column(comptime form: Dform, comptime local: bool, w: anytype, t: Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32, sh: anytype, tid: u32, nt: u32, k: u32) bool {
+             const done = sy + sync_header;
+             const base = x[t.coff + k];
+             const width = x[t.coff + k + 1] - base;
+@@ -519,30 +492,35 @@ pub fn Kernels(comptime Sy: type, comptime cap: u32, comptime lanes: u32) type {
+                 var l0 = if (up0 < up1) x[t.ul0 + up0] else 0;
+                 var len = if (up0 < up1) x[t.ulen + up0] else 0;
+                 while (p < up1) : (p += 1) {
+-                    const u = w[o + p - up0];
++                    // The run form keeps U in row order; its record names the slot.
++                    const u = if (form == .runs or form == .runs16) 0 else w[o + p - up0];
+                     const more = p + 1 < up1;
+                     const nl0 = if (more) x[t.ul0 + p + 1] else 0;
+                     const nlen = if (more) x[t.ulen + p + 1] else 0;
+-                    // Four flops' loads go out before their stores: the
+-                    // destinations are distinct, but only we know that.
+-                    const U = 4;
+-                    var j = tid;
+-                    while (j + (U - 1) * nt < len) : (j += U * nt) {
+-                        var dst: [U]u32 = undefined;
+-                        var lv: [U]f64 = undefined;
+-                        var wv: [U]f64 = undefined;
+-                        inline for (0..U) |m| {
+-                            dst[m] = S.at(slotAt(D, x, t, d + j + @as(u32, m) * nt, base), base, width);
+-                            lv[m] = val[l0 + j + m * nt];
++                    if (form == .runs or form == .runs16) {
++                        d = runUpdate(form == .runs16, local, w, o, t, x, val, d, l0, len, base, width, tid, nt);
++                    } else {
++                        // Four flops' loads go out before their stores: the
++                        // destinations are distinct, but only we know that.
++                        const U = 4;
++                        var j = tid;
++                        while (j + (U - 1) * nt < len) : (j += U * nt) {
++                            var dst: [U]u32 = undefined;
++                            var lv: [U]f64 = undefined;
++                            var wv: [U]f64 = undefined;
++                            inline for (0..U) |m| {
++                                dst[m] = S.at(slotAt(form, x, t, d + j + @as(u32, m) * nt, base), base, width);
++                                lv[m] = val[l0 + j + m * nt];
++                            }
++                            inline for (0..U) |m| wv[m] = w[dst[m]];
++                            inline for (0..U) |m| w[dst[m]] = wv[m] - lv[m] * u;
+                         }
+-                        inline for (0..U) |m| wv[m] = w[dst[m]];
+-                        inline for (0..U) |m| w[dst[m]] = wv[m] - lv[m] * u;
+-                    }
+-                    while (j < len) : (j += nt) {
+-                        const dst = S.at(slotAt(D, x, t, d + j, base), base, width);
+-                        w[dst] -= val[l0 + j] * u;
++                        while (j < len) : (j += nt) {
++                            const dst = S.at(slotAt(form, x, t, d + j, base), base, width);
++                            w[dst] -= val[l0 + j] * u;
++                        }
++                        d += len;
+                     }
+-                    d += len;
+                     const poll = more and p + 1 >= ready;
+                     if (poll) pollWindow(t, x, done, stamp, sh, par, p + 1, up1, tid);
+                     Sy.barrier();
+diff --git a/src/solver/kernels/lu_host.zig b/src/solver/kernels/lu_host.zig
+index 9c16fab..5325922 100644
+--- a/src/solver/kernels/lu_host.zig
++++ b/src/solver/kernels/lu_host.zig
+@@ -60,12 +60,15 @@ pub const HostRefactor = struct {
+     sync: []align(64) u32,
+     stamp: u32 = 0,
+ 
+-    /// Builds the tables for `lu`'s current factor (4 bytes per flop).
++    /// Builds the tables for `lu`'s current factor (2 or 4 bytes per flop:
++    /// `build`'s default form).
+     /// Caller owns the result; free with `deinit`.
+     pub fn init(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64) !HostRefactor {
+         // No solve runs from these tables: skip the tail cut search.
+         var tb = try lu_tables.build(gpa, lu, col_ptr, growth, .{ .tail = lu.n });
+         errdefer tb.deinit(gpa);
++        // `run` copies the factors back in stored order.
++        assert(tb.rank.len == 0);
+         const val = try gpa.alloc(f64, tb.tab.n_val);
+         errdefer gpa.free(val);
+         const sync = try gpa.alignedAlloc(u32, .@"64", tb.tab.syncLen());
+@@ -169,9 +172,9 @@ fn RefactorLoop(comptime cap: u32) type {
+         fn work(t: klu.Tab, x: [*]u32, val: [*]f64, av: [*]f64, sy: [*]u32, stamp: u32) void {
+             const H = klu.Kernels(HostSy, cap, 1);
+             var sh: H.Shared = undefined;
+-            if (t.dmap16 != 0) {
+-                while (H.refactor(u16, t, x, val, av, sy, stamp, &sh, 0, 1)) {}
+-            } else while (H.refactor(u32, t, x, val, av, sy, stamp, &sh, 0, 1)) {}
++            switch (@as(klu.Dform, @enumFromInt(t.dform))) {
++                inline else => |form| while (H.refactor(form, t, x, val, av, sy, stamp, &sh, 0, 1)) {},
++            }
+         }
+     };
+ }
+diff --git a/src/solver/kernels/lu_runs.zig b/src/solver/kernels/lu_runs.zig
+new file mode 100644
+index 0000000..f5d9a77
+--- /dev/null
++++ b/src/solver/kernels/lu_runs.zig
+@@ -0,0 +1,106 @@
++//! The run forms of the device LU's destination map (`Dform.runs`,
++//! `runs16`): each
++//! column's U and L blocks in ascending row order (`rankBlocks`), and per U
++//! entry a record of its U value's slot and its flops' destinations as runs
++//! of consecutive slots or, where runs would cost more, as slots
++//! (`emitRuns`); `slotU`/`slotL` map a stored L or U entry to its value
++//! slot either way. The tables then grow with the factor's entries and its
++//! runs, not with its flops.
++//! Cites: dev/research/gpu-lu-memory.md.
++//!
++//! Contents:
++//! - `pub fn slotU(rank: []const u32, base: u32, p: usize, up_k: u32) u32`
++//! - `pub fn slotL(rank: []const u32, nu: usize, base: u32, nuk: u32, q: usize, lp_k: u32) u32`
++//! - `pub fn emitRuns(gpa: std.mem.Allocator, dmap: *std.ArrayList(u32), ar: std.mem.Allocator, pairs: *std.ArrayList(u32), packed_: bool, base: u32, uslot: u32, rows: []const u32, pos: []const u32, cut: u32, discard: u32) !void`
++//! - `pub fn rankBlocks(ar: std.mem.Allocator, n: u32, ptr: []const u32, rows: []const u32, rank: []u32, sorted: bool) !void`
++
++const std = @import("std");
++const assert = std.debug.assert;
++const klu = @import("lu.zig");
++
++/// Value slot of U entry p of the column whose slots start at `base`
++/// (`up_k` its first U entry), under tables with `rank` (`Tables.rank`).
++pub fn slotU(rank: []const u32, base: u32, p: usize, up_k: u32) u32 {
++    return base + if (rank.len == 0) @as(u32, @intCast(p)) - up_k else rank[p];
++}
++
++/// Value slot of L entry q of a column (`nuk` U entries, `lp_k` its first L
++/// entry), as `slotU`; `nu` is the factor's U entry count.
++pub fn slotL(rank: []const u32, nu: usize, base: u32, nuk: u32, q: usize, lp_k: u32) u32 {
++    return base + nuk + 1 + if (rank.len == 0) @as(u32, @intCast(q)) - lp_k else rank[nu + q];
++}
++
++/// Appends one U entry's run-form record: its U value's column-relative
++/// slot `uslot`, and the destinations of L rows `rows` (`pos[r]`, or
++/// `discard` for rows past `cut`) as maximal runs of consecutive slots,
++/// each discard run its own. `Dform.runs16` (`packed_`, slots relative to
++/// `base`): one word a run, never more than a slot list of u32, so always
++/// runs. `Dform.runs`: two words a run, so runs when they come to at most
++/// one word a flop, else the slots themselves; ties go to the runs, whose
++/// loads coalesce. `pairs` is scratch, reused across calls.
++pub fn emitRuns(gpa: std.mem.Allocator, dmap: *std.ArrayList(u32), ar: std.mem.Allocator, pairs: *std.ArrayList(u32), packed_: bool, base: u32, uslot: u32, rows: []const u32, pos: []const u32, cut: u32, discard: u32) !void {
++    assert(rows.len < klu.run_bit);
++    pairs.clearRetainingCapacity();
++    try pairs.ensureTotalCapacity(ar, 2 * rows.len);
++    var prev: u32 = 0;
++    for (rows, 0..) |r, j| {
++        const s = if (r > cut) discard else pos[r];
++        const joins = if (prev == discard) s == discard else s != discard and s == prev +% 1;
++        if (j != 0 and joins) {
++            pairs.items[pairs.items.len - 1] += 1;
++        } else {
++            pairs.appendAssumeCapacity(s);
++            pairs.appendAssumeCapacity(1);
++        }
++        prev = s;
++    }
++    const nr: u32 = @intCast(pairs.items.len / 2);
++    assert(nr <= rows.len);
++    if (packed_) {
++        // Column-relative starts and lengths below `narrow_discard`.
++        assert(uslot < klu.narrow_discard and nr < klu.narrow_discard);
++        try dmap.ensureUnusedCapacity(gpa, 1 + nr);
++        dmap.appendAssumeCapacity(uslot << 16 | nr);
++        for (0..nr) |i| {
++            const s = pairs.items[2 * i];
++            const rel: u32 = if (s == discard) klu.narrow_discard else s - base;
++            assert(rel <= klu.narrow_discard and pairs.items[2 * i + 1] < klu.narrow_discard);
++            dmap.appendAssumeCapacity(rel << 16 | pairs.items[2 * i + 1]);
++        }
++    } else if (pairs.items.len <= rows.len) {
++        try dmap.ensureUnusedCapacity(gpa, 2 + pairs.items.len);
++        dmap.appendAssumeCapacity(klu.run_bit | nr);
++        dmap.appendAssumeCapacity(uslot);
++        dmap.appendSliceAssumeCapacity(pairs.items);
++    } else {
++        try dmap.ensureUnusedCapacity(gpa, 2 + rows.len);
++        dmap.appendAssumeCapacity(0);
++        dmap.appendAssumeCapacity(uslot);
++        for (rows) |r| dmap.appendAssumeCapacity(if (r > cut) discard else pos[r]);
++    }
++}
++
++/// Each entry's place in its column's block (`ptr`/`rows`, CSC over pivot
++/// steps) into `rank`: stored order, or by ascending row when `sorted`.
++pub fn rankBlocks(ar: std.mem.Allocator, n: u32, ptr: []const u32, rows: []const u32, rank: []u32, sorted: bool) !void {
++    assert(rank.len == rows.len);
++    assert(ptr[n] == rows.len);
++    var order: std.ArrayList(u32) = .empty;
++    for (0..n) |k| {
++        const len = ptr[k + 1] - ptr[k];
++        if (!sorted) {
++            for (0..len) |t| rank[ptr[k] + t] = @intCast(t);
++            continue;
++        }
++        order.clearRetainingCapacity();
++        try order.ensureTotalCapacity(ar, len);
++        for (0..len) |t| order.appendAssumeCapacity(@intCast(t));
++        const col = rows[ptr[k]..ptr[k + 1]];
++        std.mem.sort(u32, order.items, col, struct {
++            fn lt(c: []const u32, a: u32, b: u32) bool {
++                return c[a] < c[b];
++            }
++        }.lt);
++        for (order.items, 0..) |t, r| rank[ptr[k] + t] = @intCast(r);
++    }
++}
+diff --git a/src/solver/kernels/lu_tab.zig b/src/solver/kernels/lu_tab.zig
+new file mode 100644
+index 0000000..04c0c37
+--- /dev/null
++++ b/src/solver/kernels/lu_tab.zig
+@@ -0,0 +1,117 @@
++//! The device LU's ABI table (`kernels/lu.zig`): where each table sits in
++//! the one index buffer and the scalars every kernel reads, passed to each
++//! kernel by value. Built by `lu_tables.build`, read by the kernel bodies.
++//! std only: the kernel root compiles it for NVPTX and AMDGCN.
++//!
++//! Contents:
++//! - `pub const Tab = extern struct`
++//!   - `pub fn syncLen(t: Tab) u32`
++//!   - `pub fn panels(t: Tab) u32`
++
++const std = @import("std");
++const klu = @import("lu.zig");
++
++/// Offsets (in u32 words) of every table inside the one index buffer, plus
++/// the scalars the kernels read. Passed to each kernel by value.
++///
++/// Values live column-contiguous in `val`: column k is `[U_k, d_k, L_k]`
++/// at `coff[k]`, and the last slot (`discard`) absorbs the flops of a void
++/// column's rows below its pivot.
++pub const Tab = extern struct {
++    n: u32,
++    discard: u32,
++    growth: f64,
++    // Refactor.
++    coff: u32,
++    up: u32,
++    lp: u32,
++    ui: u32,
++    /// Per U entry p (source column i = ui[p]): the first value slot of
++    /// L[:,i] and its length.
++    ul0: u32,
++    ulen: u32,
++    flags: u32,
++    q: u32,
++    col_ptr: u32,
++    amap: u32,
++    /// Narrow columns: `dmap[dcol[k]..dcol[k+1]]`, the destination slot of
++    /// each flop, U entries in stored order (entries of the `dform` type;
++    /// under `Dform.runs`, each U entry's header and payload).
++    dcol: u32,
++    dmap: u32,
++    /// Wide columns (gather form): levels `wlev[k]..wlev[k+1]`, each a
++    /// range of items `lev_ptr`; item i updates slot `g_slot[i]` with the
++    /// contributions `g_l[c] * g_u[c]`, c in `g_cptr[i]..g_cptr[i+1]`, in
++    /// the host's order. A narrow column has an empty level range.
++    wlev: u32,
++    lev_ptr: u32,
++    g_slot: u32,
++    g_cptr: u32,
++    g_l: u32,
++    g_u: u32,
++    /// Solves: pivot steps from `t0` on are the tail, run in panels by
++    /// rows (`tl_*`, `tu_*` below); tail row c (step t0 + c) has its pivot
++    /// at slot `t_diag[c]`. The head runs level by
++    /// level: `l_rows[l_lev[v]..l_lev[v+1]]` are the rows of forward level
++    /// v (tail rows too, for their head part), `u_rows`/`u_lev` the head
++    /// rows of the back solve. Row r's head L entries (k < t0, ascending)
++    /// are `l_col`/`l_slot` over `l_ptr[r]..`; its U entries (k
++    /// descending) `u_col`/`u_slot`. A head block takes the rows
++    /// `l_rows[l_chunk[c]..l_chunk[c+1]]` (`u_rows`/`u_chunk` going back):
++    /// at most `solve_block` of them, all of one level.
++    t0: u32,
++    l_levels: u32,
++    u_levels: u32,
++    l_chunks: u32,
++    u_chunks: u32,
++    l_chunk: u32,
++    u_chunk: u32,
++    li: u32,
++    t_diag: u32,
++    l_lev: u32,
++    l_rows: u32,
++    l_ptr: u32,
++    l_col: u32,
++    l_slot: u32,
++    /// perm_in[r] = the original row pivoted at step r.
++    perm_in: u32,
++    u_lev: u32,
++    u_rows: u32,
++    u_ptr: u32,
++    u_col: u32,
++    u_slot: u32,
++    /// Length of `val`, `discard` included.
++    n_val: u32,
++    /// Length of the index buffer.
++    n_idx: u32,
++    /// Tail rows for the panel solves, tail-relative: row i's L entries
++    /// left of it (columns ascending) are `tl_col`/`tl_slot` over
++    /// `tl_ptr[i]..tl_ptr[i+1]`; its U entries right of it (columns
++    /// descending) `tu_col`/`tu_slot` over `tu_ptr`.
++    tl_ptr: u32,
++    tl_col: u32,
++    tl_slot: u32,
++    tu_ptr: u32,
++    tu_col: u32,
++    tu_slot: u32,
++    /// `@intFromEnum` of the `Dform` that `dmap` holds; `refactor` runs
++    /// with that `form`.
++    dform: u32,
++
++    /// u32 words in the sync buffer: header plus three done stamps per
++    /// pivot step (refactor, forward row, back row), then one per tail
++    /// panel and direction. Zero it once per table upload.
++    pub fn syncLen(t: Tab) u32 {
++        return klu.sync_header + 3 * t.n + 2 * panels(t);
++    }
++
++    /// Panel blocks of each tail solve.
++    pub fn panels(t: Tab) u32 {
++        return (t.n - t.t0 + klu.panel - 1) / klu.panel;
++    }
++};
++
++comptime {
++    // Passed to every kernel by value: the layout is the device ABI.
++    std.debug.assert(@sizeOf(Tab) == 208);
++}
+diff --git a/src/solver/kernels/lu_tables.zig b/src/solver/kernels/lu_tables.zig
+index b7aaf29..1d80e3c 100644
+--- a/src/solver/kernels/lu_tables.zig
++++ b/src/solver/kernels/lu_tables.zig
+@@ -2,11 +2,15 @@
+ //! its L/U pattern, pivot sequence and the source CSC in, one u32 index
+ //! buffer with every table the kernels read (`Tab` offsets) out. Picks per
+ //! column between the stored-order and gather forms and the solves' tail
+-//! cut by a cost model over the factor's structure.
+-//! Cites: dev/solvers/gpu-lu.md §4 (the tables, the tail panels, E2).
++//! cut by a cost model over the factor's structure; on request
++//! (`Options.runs`) stores the stored-order destinations as runs of
++//! consecutive slots, so the tables scale with the factor, not the flops.
++//! Cites: dev/solvers/gpu-lu.md §4 (the tables, the tail panels, E2),
++//! dev/research/gpu-lu-memory.md (the run form).
+ //!
+ //! Contents:
+ //! - `pub const Options = struct`
++//! - `pub const table_names = [_][]const u8{`
+ //! - `pub const Tables = struct`
+ //!   - `pub fn deinit(self: *Tables, gpa: std.mem.Allocator) void`
+ //! - `pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Options) !Tables`
+@@ -14,9 +18,11 @@
+ const std = @import("std");
+ const assert = std.debug.assert;
+ const klu = @import("lu.zig");
++const lu_runs = @import("lu_runs.zig");
+ const SparseLu = @import("../sparse_lu.zig").SparseLu;
+ 
+-/// Overrides of `build`'s own choices, for tests and E2 calibration.
++/// Overrides of `build`'s own choices, for tests, E2 calibration and the
++/// device LU's fallback when the default tables do not fit.
+ pub const Options = struct {
+     /// The solves' tail cut t0.
+     tail: ?u32 = null,
+@@ -24,6 +30,25 @@ pub const Options = struct {
+     gather: bool = true,
+     /// False keeps `dmap` at u32 even where u16 fits.
+     dmap16: bool = true,
++    /// `Dform.runs`: `dmap` scales with the U entries and their runs, not
++    /// with the flops. Implies `gather = false`, whose tables are two
++    /// words per flop.
++    runs: bool = false,
++    /// Count only: `Tables.lens` holds every table's length in the default
++    /// forms, `idx` is empty, and no per-flop table is written (O(nnz(L+U))
++    /// plus the gather analysis); `tab`'s offsets wrap past u32. Not with
++    /// `runs`.
++    dry: bool = false,
++};
++
++/// The tables in the index buffer, in buffer order: each a `Tab` field
++/// holding its offset; a table ends where the next starts, the last at
++/// `n_idx`.
++pub const table_names = [_][]const u8{
++    "dmap",   "coff",    "up",     "lp",     "ui",     "ul0",     "ulen",    "flags",   "q",       "col_ptr",
++    "amap",   "dcol",    "wlev",   "lev_ptr", "g_slot", "g_cptr",  "g_l",     "g_u",     "li",      "t_diag",
++    "l_lev",  "l_rows",  "l_ptr",  "l_col",  "l_slot", "perm_in", "u_lev",   "u_rows",  "u_ptr",   "u_col",
++    "u_slot", "l_chunk", "u_chunk", "tl_ptr", "tl_col", "tl_slot", "tu_ptr",  "tu_col",  "tu_slot",
+ };
+ 
+ /// The device tables of one pivot epoch.
+@@ -31,10 +56,18 @@ pub const Tables = struct {
+     tab: klu.Tab,
+     /// Every u32 table, at the offsets in `tab`. Owned; free with `deinit`.
+     idx: []u32,
++    /// Each table's length in words, in `table_names` order.
++    lens: [table_names.len]u64,
++    /// `Dform.runs` only (else empty): each U entry's slot in its column's
++    /// U block, then each L entry's in its L block (the blocks in ascending
++    /// row order); `lu_runs.slotU`/`slotL` read it. Host memory, never uploaded.
++    /// Owned.
++    rank: []u32,
+ 
+-    /// Frees `idx`; `self` is undefined afterwards.
++    /// Frees `idx` and `rank`; `self` is undefined afterwards.
+     pub fn deinit(self: *Tables, gpa: std.mem.Allocator) void {
+         gpa.free(self.idx);
++        gpa.free(self.rank);
+         self.* = undefined;
+     }
+ };
+@@ -65,14 +98,19 @@ const tail_step_cost = 1;
+ 
+ /// Builds the tables for `lu`'s current factor. O(F + nnz(L+U)) time; the
+ /// narrow columns' `dmap` is 2 bytes per flop when every column has fewer
+-/// than 65,535 slots, else 4. Asserts a successful
+-/// `factor` and a tail of at most `tail_max` steps. `OutOfMemory` also
+-/// means the tables passed u32 offsets. Caller owns the result; free with
+-/// `Tables.deinit`. A later `factor` of `lu` (new `pattern_epoch`) makes
+-/// them stale.
++/// than 65,535 slots, else 4; under `opt.runs` (`lu_runs.emitRuns`) one
++/// word per U entry and per run when every column fits u16 slots
++/// (`Dform.runs16`), else two words per U entry plus the smaller of its
++/// runs (two words each) and its slots (one word per flop). Asserts a successful `factor` and a tail of at most
++/// `tail_max` steps. `OutOfMemory` also means the tables passed u32
++/// offsets. Caller owns the result; free with `Tables.deinit`. A later
++/// `factor` of `lu` (new `pattern_epoch`) makes them stale.
+ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32, growth: f64, opt: Options) !Tables {
+     const lanes = klu.refactor_block;
+     assert(lu.factored);
++    assert(!(opt.runs and opt.dry));
++    // Run slots and lengths share a word with `run_bit`.
++    assert(lu.n < klu.run_bit);
+     assert(col_ptr.len == @as(usize, lu.n) + 1);
+     const n = lu.n;
+     const lp = lu.lp;
+@@ -86,6 +124,8 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+     defer arena_state.deinit();
+     const ar = arena_state.allocator();
+ 
++    // Every value slot, and the discard slot past them, has a u32 index.
++    if (@as(u64, up[n]) + lp[n] + n >= std.math.maxInt(u32)) return error.OutOfMemory;
+     const coff = try ar.alloc(u32, n + 1);
+     for (0..n + 1) |k| coff[k] = up[k] + lp[k] + @as(u32, @intCast(k));
+     const n_val = coff[n] + 1;
+@@ -116,10 +156,18 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+     // columns into a u16 and a u32 list if such a deck ever has a thick factor.
+     var widest: u32 = 0;
+     for (0..n) |k| widest = @max(widest, coff[k + 1] - coff[k]);
+-    const dmap16 = opt.dmap16 and widest < klu.narrow_discard;
++    const narrow = opt.dmap16 and widest < klu.narrow_discard;
++    const form: klu.Dform = if (opt.runs) (if (narrow) .runs16 else .runs) else if (narrow) .narrow else .wide;
++    const run_form = form == .runs or form == .runs16;
++    const dmap16 = form == .narrow;
+     var dmap: std.ArrayList(u32) = .empty;
+     errdefer dmap.deinit(gpa);
+-    try dmap.ensureTotalCapacityPrecise(gpa, if (dmap16) (flops + 1) / 2 else flops);
++    // The run form grows as it goes: its size is what it is for.
++    // Every flop costs today's forms half a word or one at least (a
++    // gathered flop two): past u32 they cannot fit, so say so before
++    // reserving them (`GpuLu.upload` then takes the run form).
++    if (!run_form and !opt.dry and (if (dmap16) flops / 2 else flops) > std.math.maxInt(u32)) return error.OutOfMemory;
++    if (!run_form and !opt.dry) try dmap.ensureTotalCapacityPrecise(gpa, if (dmap16) (flops + 1) / 2 else flops);
+     // Entries written; the words behind them are `dmap`'s capacity.
+     var nd: usize = 0;
+     const d16: [*]u16 = @ptrCast(dmap.items.ptr);
+@@ -131,6 +179,22 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+     try g_cptr.append(ar, 0);
+     var g_l: std.ArrayList(u32) = .empty;
+     var g_u: std.ArrayList(u32) = .empty;
++    var run_scratch: std.ArrayList(u32) = .empty;
++    // Each entry's place in its column's U or L block: stored order, or
++    // ascending rows under the run form, so that an update's L rows land
++    // on consecutive slots wherever the structure nests (a dense block,
++    // a supernode, a rail's rows at the end). `lsorted` lists each L
++    // column's rows in that order.
++    const rank = try ar.alloc(u32, nu + li.len);
++    try lu_runs.rankBlocks(ar, n, up, ui, rank[0..nu], run_form);
++    try lu_runs.rankBlocks(ar, n, lp, li, rank[nu..], run_form);
++    const lsorted: []const u32 = if (run_form) blk: {
++        const ls = try ar.alloc(u32, li.len);
++        for (0..n) |k| for (lp[k]..lp[k + 1]) |q| {
++            ls[lp[k] + rank[nu + q]] = li[q];
++        };
++        break :blk ls;
++    } else li;
+     // Gather scratch, per column slot (relative to coff[k]).
+     const lvl = try ar.alloc(u32, n_val);
+     const cnt = try ar.alloc(u32, n_val);
+@@ -139,15 +203,16 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+         const void_k = lu.void_col[k];
+         const base = coff[k];
+         const nuk = up[k + 1] - up[k];
+-        for (up[k]..up[k + 1]) |p| pos[ui[p]] = base + @as(u32, @intCast(p)) - up[k];
++        for (up[k]..up[k + 1]) |p| pos[ui[p]] = base + rank[p];
+         pos[k] = base + nuk;
+-        for (lp[k]..lp[k + 1]) |q| pos[li[q]] = base + nuk + 1 + @as(u32, @intCast(q)) - lp[k];
++        for (lp[k]..lp[k + 1]) |q| pos[li[q]] = base + nuk + 1 + rank[nu + q];
+         const c = lu.q[k];
+         for (col_ptr[c]..col_ptr[c + 1]) |e| {
+             const r = lu.prow[e];
+             amap[e] = if (void_k and r > k) discard else pos[r];
+         }
+-        dcol[k] = @intCast(nd);
++        // Past u32, the kernels cannot index `dmap`: the tables do not fit.
++        dcol[k] = std.math.cast(u32, nd) orelse if (opt.dry) @truncate(nd) else return error.OutOfMemory;
+         wlev[k] = @intCast(lev_ptr.items.len - 1);
+ 
+         var col_flops: u64 = 0;
+@@ -163,8 +228,13 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+         // lanes idle): the analysis walks every flop of the column again,
+         // which on a dense tail (logic_bsim4_10k) doubled the table build.
+         const sparse_steps = col_flops * 2 < @as(u64, nuk) * lanes;
+-        const gathered = opt.gather and nuk >= gather_min_u and sparse_steps and try gatherColumn(ar, lu, k, base, coff[k + 1] - base, pos, lvl, cnt, pseq, &lev_ptr, &g_slot, &g_cptr, &g_l, &g_u);
+-        if (!gathered) {
++        const gathered = opt.gather and !opt.runs and nuk >= gather_min_u and sparse_steps and try gatherColumn(ar, lu, k, base, coff[k + 1] - base, pos, lvl, cnt, pseq, &lev_ptr, &g_slot, &g_cptr, &g_l, &g_u);
++        if (!gathered and run_form) {
++            for (up[k]..up[k + 1]) |p| try lu_runs.emitRuns(gpa, &dmap, ar, &run_scratch, form == .runs16, base, rank[p], lsorted[lp[ui[p]]..lp[ui[p] + 1]], pos, if (void_k) k else lu.n, discard);
++            nd = dmap.items.len;
++        } else if (!gathered and opt.dry) {
++            nd += col_flops;
++        } else if (!gathered) {
+             assert(nd + col_flops <= flops);
+             for (up[k]..up[k + 1]) |p| {
+                 const i = ui[p];
+@@ -178,13 +248,13 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+             }
+         }
+     }
+-    dcol[n] = @intCast(nd);
++    dcol[n] = std.math.cast(u32, nd) orelse if (opt.dry) @truncate(nd) else return error.OutOfMemory;
+     wlev[n] = @intCast(lev_ptr.items.len - 1);
+     // An odd u16 count leaves half a word: zero it, so the tables are a
+     // function of the factor.
+-    if (dmap16 and nd % 2 == 1) d16[nd] = 0;
++    if (dmap16 and nd % 2 == 1 and !opt.dry) d16[nd] = 0;
+     const dwords = if (dmap16) (nd + 1) / 2 else nd;
+-    dmap.items.len = dwords;
++    if (!opt.dry) dmap.items.len = dwords;
+ 
+     // Solve row lists: L by rows with k ascending, U by rows with k
+     // descending (the host's per-row orders).
+@@ -205,7 +275,7 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+             const at = u_ptr[i] + pos[i];
+             pos[i] += 1;
+             u_col[at] = kd;
+-            u_slot[at] = coff[kd] + @as(u32, @intCast(p - up[kd]));
++            u_slot[at] = coff[kd] + rank[p];
+         }
+     }
+ 
+@@ -252,7 +322,7 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+         const at = l_ptr[r] + pos[r];
+         pos[r] += 1;
+         l_col[at] = @intCast(k);
+-        l_slot[at] = coff[k] + up[k + 1] - up[k] + 1 + @as(u32, @intCast(q - lp[k]));
++        l_slot[at] = coff[k] + up[k + 1] - up[k] + 1 + rank[nu + q];
+     };
+     const tn = n - t0;
+     const t_diag = try ar.alloc(u32, tn);
+@@ -284,7 +354,7 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+         const at = tl_ptr[r] + len[r];
+         len[r] += 1;
+         tl_col[at] = @intCast(k - t0);
+-        tl_slot[at] = coff[k] + up[k + 1] - up[k] + 1 + @as(u32, @intCast(q - lp[k]));
++        tl_slot[at] = coff[k] + up[k + 1] - up[k] + 1 + rank[nu + q];
+     };
+     @memset(len[0..tn], 0);
+     var kt = n;
+@@ -297,23 +367,24 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+             const at = tu_ptr[r] + len[r];
+             len[r] += 1;
+             tu_col[at] = kt - t0;
+-            tu_slot[at] = coff[kt] + @as(u32, @intCast(p - up[kt]));
++            tu_slot[at] = coff[kt] + rank[p];
+         }
+     }
+ 
+     // Concatenate, each table at the Tab field of its name.
+     const parts = .{
+-        .{ "dmap", dmap.items[0..dwords] }, .{ "coff", coff },                   .{ "up", up },               .{ "lp", lp },
+-        .{ "ui", ui },                      .{ "ul0", ul0 },                     .{ "ulen", ulen },           .{ "flags", flags },
+-        .{ "q", lu.q },                     .{ "col_ptr", col_ptr[0 .. n + 1] }, .{ "amap", amap },           .{ "dcol", dcol },
+-        .{ "wlev", wlev },                  .{ "lev_ptr", lev_ptr.items },       .{ "g_slot", g_slot.items }, .{ "g_cptr", g_cptr.items },
+-        .{ "g_l", g_l.items },              .{ "g_u", g_u.items },               .{ "li", li },               .{ "t_diag", t_diag },
+-        .{ "l_lev", l_sched.lev },          .{ "l_rows", l_sched.rows },         .{ "l_ptr", l_ptr },         .{ "l_col", l_col },
+-        .{ "l_slot", l_slot },              .{ "perm_in", perm_in },             .{ "u_lev", u_sched.lev },   .{ "u_rows", u_sched.rows },
+-        .{ "u_ptr", u_ptr },                .{ "u_col", u_col },                 .{ "u_slot", u_slot },       .{ "l_chunk", l_chunk },
+-        .{ "u_chunk", u_chunk },            .{ "tl_ptr", tl_ptr },               .{ "tl_col", tl_col },       .{ "tl_slot", tl_slot },
+-        .{ "tu_ptr", tu_ptr },              .{ "tu_col", tu_col },               .{ "tu_slot", tu_slot },
++        .dmap = dmap.items.ptr[0..dwords], .coff = coff,                 .up = up,               .lp = lp,
++        .ui = ui,                          .ul0 = ul0,                   .ulen = ulen,           .flags = flags,
++        .q = lu.q,                         .col_ptr = col_ptr[0 .. n + 1], .amap = amap,         .dcol = dcol,
++        .wlev = wlev,                      .lev_ptr = lev_ptr.items,     .g_slot = g_slot.items, .g_cptr = g_cptr.items,
++        .g_l = g_l.items,                  .g_u = g_u.items,             .li = li,               .t_diag = t_diag,
++        .l_lev = l_sched.lev,              .l_rows = l_sched.rows,       .l_ptr = l_ptr,         .l_col = l_col,
++        .l_slot = l_slot,                  .perm_in = perm_in,           .u_lev = u_sched.lev,   .u_rows = u_sched.rows,
++        .u_ptr = u_ptr,                    .u_col = u_col,               .u_slot = u_slot,       .l_chunk = l_chunk,
++        .u_chunk = u_chunk,                .tl_ptr = tl_ptr,             .tl_col = tl_col,       .tl_slot = tl_slot,
++        .tu_ptr = tu_ptr,                  .tu_col = tu_col,             .tu_slot = tu_slot,
+     };
++    comptime assert(std.meta.fieldNames(@TypeOf(parts)).len == table_names.len);
+     var tab: klu.Tab = undefined;
+     tab.n = n;
+     tab.discard = discard;
+@@ -324,23 +395,32 @@ pub fn build(gpa: std.mem.Allocator, lu: *const SparseLu, col_ptr: []const u32,
+     tab.l_chunks = @intCast(l_chunk.len - 1);
+     tab.u_chunks = @intCast(u_chunk.len - 1);
+     tab.n_val = n_val;
+-    tab.dmap16 = @intFromBool(dmap16);
++    tab.dform = @intFromEnum(form);
+     var total: usize = 0;
+-    inline for (parts) |part| {
+-        @field(tab, part[0]) = std.math.cast(u32, total) orelse return error.OutOfMemory;
+-        total += part[1].len;
++    var lens: [table_names.len]u64 = undefined;
++    inline for (table_names, &lens) |name, *ln| {
++        @field(tab, name) = std.math.cast(u32, total) orelse if (opt.dry) @truncate(total) else return error.OutOfMemory;
++        ln.* = @field(parts, name).len;
++        total += ln.*;
+     }
+-    tab.n_idx = std.math.cast(u32, total) orelse return error.OutOfMemory;
++    tab.n_idx = std.math.cast(u32, total) orelse if (opt.dry) @truncate(total) else return error.OutOfMemory;
+     assert(tab.dmap == 0);
++    if (opt.dry) {
++        assert(dmap.capacity == 0);
++        return .{ .idx = &.{}, .tab = tab, .lens = lens, .rank = &.{} };
++    }
++    const rank_out: []u32 = if (run_form) try gpa.dupe(u32, rank) else &.{};
++    errdefer gpa.free(rank_out);
+     try dmap.ensureTotalCapacityPrecise(gpa, total);
+     dmap.items.len = total;
+-    inline for (parts, 0..) |part, i| {
+-        if (i != 0) @memcpy(dmap.items[@field(tab, part[0])..][0..part[1].len], part[1]);
++    inline for (table_names[1..]) |name| {
++        const part = @field(parts, name);
++        @memcpy(dmap.items[@field(tab, name)..][0..part.len], part);
+     }
+     const idx = try dmap.toOwnedSlice(gpa);
+     assert(idx.len == tab.n_idx);
+     assert(tab.coff == dwords);
+-    return .{ .idx = idx, .tab = tab };
++    return .{ .idx = idx, .tab = tab, .lens = lens, .rank = rank_out };
+ }
+ 
+ // ---- private ----
+diff --git a/src/solver/lu_device.zig b/src/solver/lu_device.zig
+index 1b6f660..34c5aad 100644
+--- a/src/solver/lu_device.zig
++++ b/src/solver/lu_device.zig
+@@ -3,8 +3,9 @@
+ //!
+ //! Exports `arp_lu_refactor` (one block per pivot step, any grid size:
+ //! blocks take their step by ticket, so a block that starts late never holds
+-//! a step an earlier one waits on) and `arp_lu_refactor16` (the same over a
+-//! u16 `dmap`, `Tab.dmap16`), the solves' heads `arp_lu_lhead`/`arp_lu_uhead`
++//! a step an earlier one waits on), `arp_lu_refactor16`,
++//! `arp_lu_refactor_runs` and `arp_lu_refactor_runs16` (the same over each
++//! other `Tab.dform`), the solves' heads `arp_lu_lhead`/`arp_lu_uhead`
+ //! (one block per run of rows, by ticket the same way) and their tails
+ //! `arp_lu_lpanel`/`arp_lu_upanel` (one block of `panel` lanes per panel, by
+ //! ticket in solve order), plus the resident Newton matrix's
+@@ -14,7 +15,7 @@
+ //! root: no host module imports it.
+ //! Cites: dev/solvers/gpu-lu.md.
+ //!
+-//! Contents: the nine `arp_*` kernel symbols above, and the private `Sy`
++//! Contents: the eleven `arp_*` kernel symbols above, and the private `Sy`
+ //! synchronization interface `kernels/lu.zig` checks by `@hasDecl`:
+ //! - `pub const P = gompute.GlobalPtr`
+ //! - `pub inline fn barrier() void`
+@@ -65,6 +66,8 @@ comptime {
+         gompute.exportRaw("arp_gc_scatter", &gcScatter);
+         gompute.exportRaw("arp_lu_refactor", &refactor);
+         gompute.exportRaw("arp_lu_refactor16", &refactor16);
++        gompute.exportRaw("arp_lu_refactor_runs", &refactorRuns);
++        gompute.exportRaw("arp_lu_refactor_runs16", &refactorRuns16);
+         gompute.exportRaw("arp_lu_lhead", &lhead);
+         gompute.exportRaw("arp_lu_uhead", &uhead);
+         gompute.exportRaw("arp_lu_lpanel", &lpanel);
+@@ -75,11 +78,19 @@ comptime {
+ // ---- private ----
+ 
+ fn refactor(t: lu.Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32) callconv(gompute.kernel_callconv) void {
+-    _ = K.refactor(u32, t, x, val, a, sy, stamp, &sh, gompute.builtins.localIdX(), lu.refactor_block);
++    _ = K.refactor(.wide, t, x, val, a, sy, stamp, &sh, gompute.builtins.localIdX(), lu.refactor_block);
+ }
+ 
+ fn refactor16(t: lu.Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32) callconv(gompute.kernel_callconv) void {
+-    _ = K.refactor(u16, t, x, val, a, sy, stamp, &sh, gompute.builtins.localIdX(), lu.refactor_block);
++    _ = K.refactor(.narrow, t, x, val, a, sy, stamp, &sh, gompute.builtins.localIdX(), lu.refactor_block);
++}
++
++fn refactorRuns(t: lu.Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32) callconv(gompute.kernel_callconv) void {
++    _ = K.refactor(.runs, t, x, val, a, sy, stamp, &sh, gompute.builtins.localIdX(), lu.refactor_block);
++}
++
++fn refactorRuns16(t: lu.Tab, x: P(u32), val: P(f64), a: P(f64), sy: P(u32), stamp: u32) callconv(gompute.kernel_callconv) void {
++    _ = K.refactor(.runs16, t, x, val, a, sy, stamp, &sh, gompute.builtins.localIdX(), lu.refactor_block);
+ }
+ 
+ fn lhead(t: lu.Tab, x: P(u32), val: P(f64), rhs: P(f64), y: P(f64), sy: P(u32), stamp: u32) callconv(gompute.kernel_callconv) void {
+-- 
+2.43.0
+

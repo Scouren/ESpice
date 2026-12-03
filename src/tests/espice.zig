@@ -564,6 +564,10 @@ test {
     _ = @import("free_names.zig");
     _ = @import("lang_deck.zig");
     _ = @import("x_actuals.zig");
+    _ = @import("rcreduce.zig");
+    _ = @import("periodic_digital.zig");
+    _ = @import("stepmachine.zig");
+    _ = @import("matex_nl.zig");
 }
 
 test "Problem: .lin format=touchstone writes <deck>.s2p beside the output file, not the deck, with the noise block" {

@@ -155,10 +155,14 @@ test "regress: every source corner's echo is a time point, late periods included
     }
 }
 
-test "regress: MATEX refuses a nonlinear circuit and still runs the linear one" {
+test "regress: MATEX takes a nonlinear circuit off the linear march and still runs the linear one" {
     // Oracle: MATEX's stated precondition, a linear circuit, and ngspice
     // 44.2 on the deck form of this clamp (`ngspice -b`, `.tran 1u 200u`):
     // v(out) settles at 0.6929 V where the linear march reached 5.000 V.
+    // The linear march must never see the diode: it goes to the exponential
+    // Rosenbrock path (`exprb.zig`), whose factorizations per step the
+    // linear march's two cannot match. (Its numbers are checked against
+    // `.tran` in the I, L, E, G test below and in src/tests/matex_nl.zig.)
     // The control is the same V, R, C without the diode at its operating
     // point v = 1, which a march must accept and leave at 1.
     const testing = std.testing;
@@ -195,7 +199,12 @@ test "regress: MATEX refuses a nonlinear circuit and still runs the linear one" 
             .scratch_allocator = gpa,
         };
         if (diode) {
-            try testing.expectError(error.MatexNonlinearCircuit, matex.run(&ctx, .{ .t_stop = 2e-6, .max_points = 64 }));
+            // Started off its operating point, the clamp may fail to
+            // converge; any answer it gives comes from the nonlinear path.
+            var counts: matex.test_access.Counts = .{};
+            if (matex.test_access.runCounted(&ctx, .{ .t_stop = 2e-6, .max_points = 64 }, &counts)) |_| {
+                try testing.expect(counts.factorizations > 2);
+            } else |err| try testing.expect(err == error.MatexDidNotConverge or err == error.Singular);
         } else {
             const res = try matex.run(&ctx, .{ .t_stop = 2e-6, .max_points = 64 });
             const last = res.data[(res.npoints - 1) * res.varnames.len + 1];
@@ -365,7 +374,8 @@ test "regress: MATEX runs a linear circuit with I, L, E and G as .tran does" {
     // integrator independent of the matrix exponential) on the same
     // circuit, to its own accuracy: reltol 1e-3 of each probe's peak. The
     // predicate must accept an I source, an inductor and constant-gain E
-    // and G sources, and still refuse the same circuit with a diode added.
+    // and G sources; the same circuit with a diode added goes to the
+    // exponential Rosenbrock path (`exprb.zig`), held to the same oracle.
     const testing = std.testing;
     const gpa = testing.allocator;
     const models = @import("models");
@@ -409,10 +419,6 @@ test "regress: MATEX runs a linear circuit with I, L, E and G as .tran does" {
             .scratch_allocator = gpa,
         };
         const opts: @import("matex.zig").Options = .{ .t_stop = t_stop, .max_points = 4096 };
-        if (diode) {
-            try testing.expectError(error.MatexNonlinearCircuit, @import("matex.zig").run(&ctx, opts));
-            continue;
-        }
         const res = try @import("matex.zig").run(&ctx, opts);
         var ref_ckt = try root.Circuit.instantiate(&prepared, gpa);
         defer ref_ckt.deinit();

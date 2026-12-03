@@ -20,9 +20,9 @@ pub const Options = pac.Options;
 /// Contract entry: output at `opts.out_node`. Point-major complex rows
 /// (frequency, pxf_h{m}(node) for every sideband then node), (re, im) each.
 /// An unconverged PSS says so in the plot name and in a warning rather than
-/// failing.
+/// failing. A digital device type logs `circuit_life.digital_linearized`.
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
-    try ctx.circuit.refuseDigital("pxf");
+    _ = ctx.circuit.warnDigitalLinearized("pxf");
     const scratch = ctx.scratch_allocator;
     const lin = try pac.settle(ctx.circuit, ctx.x_op, opts, scratch);
     defer lin.deinit(scratch);

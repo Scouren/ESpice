@@ -95,9 +95,11 @@ Error: bad_source.sp: AnalysisSourceNotFound
 | `TimestepTooSmall` | the transient step fell below its minimum without converging: a discontinuity too sharp for the tolerances, or a model misbehaving |
 | `OpDidNotConverge` | the operating point failed even after gmin and source stepping |
 | `HbDidNotConverge`, `QpssDidNotConverge`, `PzDidNotConverge`, `EnvelopeDidNotConverge`, `PacDidNotConverge` | the named analysis did not converge |
-| `MatexDidNotConverge` | a `.matex` step needed a Krylov space larger than its limit, or came out non-finite (stiffness beyond the exponential integrator), or the march ended short of the stop time; run `.tran` instead |
-| `MatexNonlinearCircuit` | `.matex` on a circuit with a device whose stamp moves with the solution (a diode, a transistor), that keeps a delay history or that runs a digital engine: MATEX integrates a linear circuit only; run `.tran` instead |
-| `DigitalDeviceUnsupported` | a device type with a digital engine in an analysis that rewinds time or linearizes about an orbit (`.pss`, `.qpss`, `.hb`, `.envelope` and the periodic small-signal analyses); the warning before it names the type |
+| `MatexDidNotConverge` | a `.matex` step needed a Krylov space larger than its limit, or came out non-finite (stiffness beyond the exponential integrator), or the march ended short of the stop time; on a nonlinear circuit, a step stayed rejected 64 times or shrank below 1e-30 s; run `.tran` instead |
+| `MatexNonlinearCharge` | a nonlinear `.matex` met a charge that is nonlinear in the voltages (a diode `CJO`, MOSFET capacitances); run `.tran` instead |
+| `MatexUnsupportedDevice` | a nonlinear `.matex` met a delay line, a digital or VPI model, a device with Newton history, or one whose accepted-point state changes its currents; run `.tran` instead |
+| `DigitalDeviceUnsupported` | a device type with a digital engine in an analysis that cannot advance it in time order (`.qpss`, `.hb` and its small-signal analyses, `.phasenoise`, an autonomous `.pss`); the warning before it names the type and the reason. A driven `.pss`, `.envelope`, `.pac`, `.pxf` and `.pnoise` accept one |
+| `DigitalStateNotPeriodic` | a driven `.pss` with a digital device converged, but one more period from its end state did not repeat it: the digital state is not periodic at `f0` |
 | `EmirNeedsCpu` | `--emir` (or `Options.point.emir`) with an explicitly requested GPU backend: terminal currents are read on the CPU |
 | `OscillatorDidNotStart` | an autonomous `.pss` or `.hb` found no oscillation |
 | `NoPeriodicSteadyState` | an autonomous `.pss` or `.hb` started oscillating but its shooting found no periodic orbit. The line before it gives the residual and the swing's factor per period over the start-up: below 1, the oscillation decays to its operating point and has no steady state to publish |

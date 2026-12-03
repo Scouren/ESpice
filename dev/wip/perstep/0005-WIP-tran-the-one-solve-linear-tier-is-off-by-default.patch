@@ -1,0 +1,42 @@
+From ca67fed19179fe1a71b4df20c4e7b53d593f8e52 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 04:23:00 +0000
+Subject: [PATCH 5/5] WIP: tran: the one-solve linear tier is off by default
+
+The full `-- --filter op/` run (roots core,device,solver,frontend,analysis,
+corpus,espice) aborted six floor-retry tests in the Debug check of the
+linear tier: the skipped second iterate scored 1.5e3 and 91 (a source across
+a capacitor stepped at a 1e-22 s floor), so accepting x1 is not bitwise the
+two-iteration result there. `oneSolveOf` now returns `linear = false`.
+UNTESTED after this change: not built. The perstep tests that assert the
+linear tier ("a linear ladder takes one Newton solve...", "the one-solve
+predicate admits the plain conductance") will fail until the tier returns
+behind a conditioning bound; the floor-retry tests should pass again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ src/analysis/tran/sim_init.zig | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/analysis/tran/sim_init.zig b/src/analysis/tran/sim_init.zig
+index dae07a8..e0f63a9 100644
+--- a/src/analysis/tran/sim_init.zig
++++ b/src/analysis/tran/sim_init.zig
+@@ -349,7 +349,12 @@ fn oneSolveOf(ckt: *const root.Circuit, options: Options) converger.OneSolve {
+             h.commit_state != null or h.state_ctl != null or h.bound_step != null or h.accept_q != null;
+         if (b.digital or !affine or stateful or h.set_bypass != null) linear = false;
+     }
+-    return .{ .linear = linear, .eta = options.tol.iter1tol };
++    // Off: the Debug check found linear solves whose second iterate scores
++    // 91 and 1522 (a source across a capacitor at a 1e-22 s floor step,
++    // floor-retry tests), so x1 is not always what two iterations publish.
++    // ponytail: re-enable behind a conditioning bound or as an option.
++    _ = linear;
++    return .{ .linear = false, .eta = options.tol.iter1tol };
+ }
+ 
+ /// The t = 0 row: `x` itself after an operating point. Under uic no
+-- 
+2.43.0
+

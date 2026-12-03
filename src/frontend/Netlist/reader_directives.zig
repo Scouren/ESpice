@@ -129,6 +129,7 @@ pub fn readDirective(r: *Reader, card_in: F) Error!void {
     r.diag.card = line;
     var f = card_in;
     const card = cardOf(f.field().?[1..]);
+    if (card != null and (card.? == .meas or card.? == .ignored)) try r.deck.request_lines.append(r.arena, line);
     // Read after the walk (`readMeasures`).
     if (card != null and card.? == .meas) return r.deck.meas_lines.append(r.arena, line);
     const c = card orelse return reader_diag.unsupported(r, line, "unsupported card");

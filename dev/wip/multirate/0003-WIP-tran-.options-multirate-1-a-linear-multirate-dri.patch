@@ -1,0 +1,1620 @@
+From 47ff96b01f090855916d9ed2215cdf892bf29c1a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 04:18:16 +0000
+Subject: [PATCH 3/3] WIP: tran: .options multirate=1, a linear multirate
+ driver (ladder oracle red)
+
+Untested state: the last edit (slab-end movement regrowth, slab_ratio 16)
+was never built. The build before it type-checked and ran the multirate:
+tests: probe identity, refusal, two-timescale oracle and the hold
+negative control pass; the rc_ladder_1000 oracle fails (0.385 V error,
+interface gap 1.19e-14 C > chgtol). multirate.zig is 633 lines (over
+500). Default behaviour (option off) not re-verified after the
+Circuit.bp_hidden change: no tran/rc or op/dev corpus run at this commit.
+dev/research/multirate.md holds the Gate 1 table and the measurements.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ dev/research/multirate.md         | 203 ++++++++++
+ src/analysis/Circuit.zig          |   8 +-
+ src/analysis/circuit_devices.zig  |  18 +-
+ src/analysis/knobs.zig            |  34 +-
+ src/analysis/root.zig             |   2 +
+ src/analysis/tran/fastset.zig     |  22 +-
+ src/analysis/tran/multirate.zig   | 633 ++++++++++++++++++++++++++++++
+ src/analysis/tran/subsystem.zig   | 158 ++++++++
+ src/analysis/tran/tran.zig        |  25 +-
+ src/core/query/transient.zig      |   4 +
+ src/espice/config.zig             |   2 +
+ src/frontend/analysis_options.zig |  12 +-
+ src/tests/espice.zig              |   1 +
+ src/tests/multirate.zig           | 196 +++++++++
+ 14 files changed, 1292 insertions(+), 26 deletions(-)
+ create mode 100644 dev/research/multirate.md
+ create mode 100644 src/analysis/tran/multirate.zig
+ create mode 100644 src/analysis/tran/subsystem.zig
+ create mode 100644 src/tests/multirate.zig
+
+diff --git a/dev/research/multirate.md b/dev/research/multirate.md
+new file mode 100644
+index 0000000..06791d0
+--- /dev/null
++++ b/dev/research/multirate.md
+@@ -0,0 +1,203 @@
++# Multirate transient: measured potential and a linear prototype
++
++Scope: whether ESpice's transient would gain from multirate stepping, and
++what an opt-in prototype (`.options multirate=1`) costs and guarantees today.
++Every number below was measured on this branch (`wp/multirate`) with a
++Debug build (`-Doptimize=Debug -Dgpu=false`), from counts the code prints;
++no wall-clock time is claimed.
++
++Sources opened: V. Savcenco, W. Hundsdorfer, J. G. Verwer, "A multirate
++time stepping strategy for stiff ordinary differential equations", BIT 47
++(2007) 137-155 (CWI copy, ir.cwi.nl/pub/11555), Sec. 1, 2.3, 3.1.1-3.1.4,
++3.2, Lemma 3.1, eqs. (3.1)-(3.15). Gear and Wells (1984) and Verhoeven et
++al. (2008) were not opened; anything said about them here is unverified.
++
++## 0. What the source prescribes (Savcenco et al. 2007)
++
++- Sec. 3.1.1: take one step of the time slab for all components; the
++  components whose local error estimate exceeds the tolerance form J1 and
++  are recomputed with two steps of half the size; J2 (still failing at
++  either sub-point) with four; and so on until the estimator passes. The
++  values of non-refined components at intermediate times come from
++  interpolation of the slab's ends (linear and quadratic both tried; "nearly
++  identical results"). With an order-p method, interpolation of order p-1
++  "often produces an order of accuracy equal to p".
++- Eq. (3.5): work per unit time of a slab with refinement sets of sizes
++  m_0 = m, m_1, ..., m_s is C = (m_0 + 2 m_1 + ... + 2^s m_s) / dt_n,
++  work for m components taken proportional to m^r with r = 1 for banded
++  solves.
++- Lemma 3.1: refining is worth it only while m_l > rho m, rho = (1/2)^(1/r).
++- Sec. 3.1.2: the next slab is 2^s tau*, tau* the single-rate step estimate.
++- The paper does not correct the slow components after a refinement, and
++  says nothing about conservation at the interface.
++
++## 1. Stage 1: the probe (`ESPICE_MULTIRATE_PROBE`)
++
++Implementation: `src/analysis/tran/fastset.zig`. `fastset.drive` is
++`Sim.drive` with its numerics routed through `ProbeOps`, which calls
++`HostOps` for every answer and, at the acceptance bound of each attempt
++(the `bound` call whose method is the attempt's own), classifies every
++unknown by its own CKTterr bound (`fastset.stateBound`, the per-state
++replay `integrator.diagnoseBound` uses). The tally is kept only once the
++step commits. Reporting only: the test "multirate: the probe leaves the
++waveform bit for bit" compares the result bytes with the plain run.
++
++Definitions (per accepted step that ran an LTE, weighted by steps):
++
++- fast set: unknowns (rows), LTE charge states (the device charge tape when
++  live) and device instances whose bound is under 2x the step taken
++  (`fastset.level` == 0). A chargeless row (source branch, resistive node)
++  takes the level of its fastest neighbour in the pattern (one hop); an
++  instance takes its fastest row's.
++- level L of a component: floor(log2(bound/dt)) capped at 6, and capped
++  again at the level the step ceiling `effective_dt_max` allows (nothing
++  steps past the ceiling under any driver).
++- work model: W = I + F per single-rate step, I device instances, F refactor
++  multiply-adds (the sparse LU's sum over U entries of the L column each
++  updates, `direct.parWorthIt`'s count), a level's share of F in
++  proportion to its unknowns. `ideal` steps each component at its own rate
++  (2^-L of the steps). `recursive` is Savcenco's eq. (3.5) with M = 6
++  levels: a level-L component is computed at every refinement level from 0
++  to M - L, i.e. (2^(1-L) - 2^-M) of the steps. Saving = W_single / W_mr.
++
++### 1.1 Gate 1: measured fast-set fractions and estimated savings
++
++Command, per deck (no `.hdl`: plain; the mixed deck through `erun`):
++`ESPICE_MULTIRATE_PROBE=1 zig-out/bin/espice <deck>.sp`, the probe line
++from stderr. "default" is the deck as written (ngspice's ceiling
++min(tstep, span/50)); "duration" appends `.options tran_ceiling=duration`
++(ceiling span/10), so the LTE rather than the ceiling sets the steps.
++
++| Deck | ceiling | steps | n | inst | F | fast rows | fast states | fast inst | fast-row hist (0, <=1, <=5, <=10 %) | save ideal | save recursive |
++|---|---|---|---|---|---|---|---|---|---|---|---|
++| mixed_tff_ladder (`.v` TFF on 50 fF + 400-cell RC ladder) | default 1 ns | 966 | 406 | 805 | 403 | 0.005 % | 0.005 % | 0.008 % | 946, 20, 0, 0 | 4.02x | 2.07x |
++| mixed_tff_ladder | duration | 926 | 406 | 805 | 403 | 0.003 % | 0.003 % | 0.004 % | 916, 10, 0, 0 | 39.06x | 28.10x |
++| tran/device_mos6_inverter (4-stage chain) | default | 313 | 45 | 98 | 327 | 0.227 % | 0.071 % | 0.179 % | 290, 0, 20, 3 | 1.03x | 0.52x |
++| tran/device_mos6_inverter | duration | 76 | 45 | 98 | 327 | 3.363 % | 1.665 % | 5.263 % | 29, 0, 31, 8 (+8 in <=25 %) | 4.24x | 2.19x |
++| stress/scaling_inverter_chain_256 | default | 1045 | 261 | 770 | 1286 | 2.867 % | 0.364 % | 32.93 % | 80, 4, 936, 25 | 1.34x | 0.67x |
++| stress/scaling_inverter_chain_256 | duration | 1045 | 261 | 770 | 1286 | 2.867 % | 0.364 % | 32.93 % | 80, 4, 936, 25 | 5.87x | 3.08x |
++| tran/device_mesa_oscillator_fast (ring, tmax 20 ps) | deck's 20 ps | 319 | 148 | 57 | 1230 | 0 % | 0 % | 0 % | 319, 0, 0, 0 | 1.06x | 0.53x |
++| rc_ladder_1000 (driven at one end) | default 0.4 ns | 103 | 1003 | 2001 | 1002 | 0.349 % | 0.338 % | 0.360 % | 70, 21, 12, 0 | 1.90x | 0.96x |
++| rc_ladder_1000 | duration | 79 | 1003 | 2001 | 1002 | 0.981 % | 0.967 % | 1.003 % | 34, 21, 24, 0 | 4.97x | 2.59x |
++| two_timescale_1000 (1 fast cell + 1000 slow) | default 4 ns | 606 | 1006 | 2004 | 2004 | 0.078 % | 0.039 % | 0.059 % | 368, 238, 0, 0 | 7.44x | 3.95x |
++| two_timescale_1000 | duration | 606 | 1006 | 2004 | 2004 | 0.078 % | 0.039 % | 0.059 % | 368, 238, 0, 0 | 29.51x | 19.17x |
++
++The decks of this work are in `src/tests/multirate.assets/` (generated by
++the script recorded in this note's history; each names its parameters in
++its header).
++
++Arithmetic, two_timescale_1000 at the duration ceiling (the probe prints
++the sums): F/n = 2004/1006 = 1.992. rows_by_level = {476, 120, 200, 19318,
++160680, 63330, 365512}, inst_by_level = {714, 180, 300, 38382, 320220,
++126189, 728439}. Level work w_L = inst_L + 1.992 rows_L = {1662, 419, 698,
++76864, 640301, 252346, 1456560}. Recursive weights 2^(1-L) - 2^-6 =
++{1.984, 0.984, 0.484, 0.234, 0.109, 0.047, 0.016}, so W_rec = 3298 + 412 +
++338 + 18015 + 70033 + 11829 + 22759 = 126684 (printed 1.2668e5).
++W_single = steps (I + F) = 606 x (2004 + 2004) = 2428848. Saving
++2428848 / 126684 = 19.17x.
++
++What the table says:
++
++- Gate 1 passes: five decks show a recursive (Savcenco eq. 3.5) saving
++  above 2x: two_timescale_1000 (3.95x at its own ceiling, 19.2x at
++  duration), mixed_tff_ladder (2.07x, 28.1x), rc_ladder_1000 (2.59x at
++  duration), the 256-stage inverter chain (3.08x at duration) and the
++  4-stage mos6 chain (2.19x at duration).
++- The fast set as the brief defines it (bound under 2x the step) is tiny
++  everywhere: under 3 % of the unknowns on the mean step, and 0 % on the
++  ring oscillator, whose 20 ps tmax sets every step. The saving comes from
++  the slow end: most components could step 8 to 64 times longer.
++- The step ceiling decides most of it. At ngspice's default ceiling
++  (min(tstep, span/50)) every deck but two_timescale and the mixed deck
++  is at or below 1x recursive: the steps are pinned by the ceiling, not by
++  any component's error, and no driver can lift a component past it.
++- The mixed deck's steps are set by the digital block's breakpoints (966
++  steps for 20 clock edges), not by the LTE. The estimate assumes a
++  breakpoint limits only the components it drives; under the prototype's
++  driver (one breakpoint list, macro steps land on every breakpoint) that
++  saving is not reachable. Local events are a precondition (section 5).
++- The 256-stage chain's 33 % fast instances is the one-hop closure of the
++  chargeless supply rail: vdd takes its fastest neighbour's level and
++  every PMOS touches vdd. A source-held rail should not join the fast set;
++  the estimate for that deck is therefore pessimistic.
++
++## 2. Stage 2: the linear prototype (`.options multirate=1`)
++
++Status: WIP. Committed as a `WIP:` commit; type-checks (`zig build check`
++exit 0 before the last two edits); the two-timescale test passes, the RC
++ladder test fails its accuracy oracle. The last edit (slab-end movement
++regrowth, `slab_ratio = 16`) was never built.
++
++Implementation (`src/analysis/tran/multirate.zig`, `subsystem.zig`):
++
++- `drive` is `Sim.drive` with numerics through `MrOps` (every call is
++  `HostOps`' except `bound` and `advance`). `admit` refuses (error
++  `MultirateUnsupported`) GPU, VPI, stateful charge, delay lines, gear,
++  tangents, `--emir`, digital devices and any batch without a constant
++  Jacobian other than vsource/isource. Lanes and GPU lanes run each query
++  alone under the option (`tran.runLanes`, `tran.runGpuLanes`).
++- Acceptance (`Mr.acceptBound`): per-row CKTterr bound; rows failing
++  0.9 dt are the fast set F, closed over chargeless rows; |F| > n/2
++  rejects as single-rate (Lemma 3.1, r = 1).
++- `Mr.fine`: F alone re-integrated over the slab with its own LTE, slow
++  columns linearly interpolated (trap) or held at the end value (BE), on a
++  sub-system LU of F's rows (`Subsystem`), landing on device breakpoints.
++- `Mr.refine`: the slow set re-solved at the slab end with the fine-grid
++  integral of the F->S coupling replacing the macro endpoint rule
++  (corr = ag0 (J - E)), alternated with `fine` until the interface charge
++  gap is under chgtol (at most 8 passes).
++- Slab size (`slabBound`): the bound after the n/16 smallest, at most
++  `slab_ratio` x the smallest (Savcenco Sec. 3.1.2 in spirit).
++- Local events: `Circuit.bp_hidden` hides device breakpoints from
++  `Sim.end` while the driver runs; substeps land on them
++  (`Circuit.nextDeviceBreakpoint`, `src/analysis/circuit_devices.zig`).
++
++Measured (test binary of `zig build test -Dtest-roots=analysis,espice
++-Dtest-filter=multirate:`, decks with `.options tran_ceiling=duration`,
++reference = single-rate at reltol 1e-4, abstol 1e-13, vntol 1e-7,
++chgtol 1e-15; unknowns solved = n per full Newton solve + set size per
++sub-system solve):
++
++| Deck | run | steps | unknowns solved | max node error vs reference | interface gap |
++|---|---|---|---|---|---|
++| two_timescale_1000 | single-rate | 607 | 1,342,004 | 1.152e-2 V | - |
++| two_timescale_1000 | multirate | 21 macro, 76 substeps | 54,792 (24.5x fewer) | 2.112e-2 V (tol 2.305e-2) | 0 (no interface) |
++| rc_ladder_1000 | single-rate | 80 | 160,480 | 9.043e-3 V | - |
++| rc_ladder_1000 | multirate (LTE regrowth build) | 22 macro, 141 substeps | 118,728 | 3.852e-1 V: FAILS | 1.19e-14 C (chgtol 1e-14): FAILS |
++| rc_ladder_1000 | multirate, hold (negative control) | 21 macro, 493 substeps | 297,108 | 9.162e-1 V | 1.98e-12 C |
++
++The negative control is red as required (hold: 0.92 V error, gap 2e-12 C).
++The ladder's own oracle is red: a macro trap step of several ns over a
++1 ps-per-section diffusion leaves slow nodes ahead of the front wrong
++(0.39 V at n15, t = 12.05 ns) while their macro-grid LTE passes (trap is
++not L-stable; Savcenco uses L-stable ROS2, Sec. 2.2).
++
++## 3. Accuracy contract with the option on
++
++With the option on today: only the two-timescale deck meets the oracle,
++at a tolerance of 2x the larger of the deck tolerance and the single-rate
++run's own global error (1.83x observed). The waveform holds macro points
++only (substeps are not recorded), and `.meas` sees only macro points. No
++contract is claimed for coupled diffusive circuits (the ladder fails).
++
++## 4. What the driver costs today, and why
++
++Per refined slab: one full Newton solve (2 x n unknowns), per relaxation
++pass the fast substeps (2 x |F| each) and a slow re-solve (2 x |S|), plus
++O(n) device evaluation per substep (every device is still evaluated;
++Stage 3 was not started), an O(n log n) sort per acceptance
++(`slabBound`), and a fresh symbolic LU per fast-set change
++(`Subsystem.build`).
++
++## 5. Next steps, with expected gain
++
++1. Build and run the last edit (`Mr.acceptBound`: slow unknowns that move
++   past their Newton tolerance from the macro solution join F;
++   `slab_ratio` 16) on rc_ladder_1000. If still red: macro step under BE
++   (L-stable) or a buffer of graph hops around F.
++2. Split `multirate.zig` (633 lines) below 500: move `Mr` to its own file.
++3. Record substeps in the waveform.
++4. Stage 3: evaluate only instances touching F in substeps.
++5. Expected gain where events are local and the ceiling is not binding:
++   the Gate 1 recursive estimates (2-28x); measured 24.5x fewer unknowns
++   solved on two_timescale_1000.
+diff --git a/src/analysis/Circuit.zig b/src/analysis/Circuit.zig
+index 525dbc1..a7b2b6b 100644
+--- a/src/analysis/Circuit.zig
++++ b/src/analysis/Circuit.zig
+@@ -27,7 +27,7 @@
+ //!   `seedNodesets`, `seedJunctions`, `clearLimits`, `beginSolve`,
+ //!   `advanceIteration`, `predictFirstIterate`, `checkConvergence`,
+ //!   `updateStates`, `commitStates`, `stateCtl`, `minDelay`, `boundStep`,
+-//!   `nextBreakpoint`, `setCircuitTemp`, `setHomotopy`, `paramsMoved`,
++//!   `nextBreakpoint`, `nextDeviceBreakpoint`, `setCircuitTemp`, `setHomotopy`, `paramsMoved`,
+ //!   `setBypass`, `setSimState`, `recompute`, `recomputeType`,
+ //!   `collectNoiseSources`, `collectParams`, `setParams`, `isolatedParams`,
+ //!   `paramAt`, `typeName`, `certifyReserve`, `certifyPoint`, `deviceSolve`, `workspace`,
+@@ -223,6 +223,11 @@ pub const Circuit = struct {
+     /// `land_rejects`, or null. The transient clears it before an attempt
+     /// that may fail without staging any.
+     reject_at: ?f64 = null,
++    /// The multirate driver's local events (`tran/multirate.zig`): while
++    /// set, `nextBreakpoint` reports no device breakpoint, so a macro step
++    /// is not cut at a source corner; the driver lands the refined
++    /// unknowns on them through `nextDeviceBreakpoint`.
++    bp_hidden: bool = false,
+     /// `q_vec` and the q tapes hold the charges at the x the last
+     /// `updateStates` staged, which computed them on the way. Cleared by
+     /// every plane reset.
+@@ -282,6 +287,7 @@ pub const Circuit = struct {
+     pub const minDelay = circuit_devices.minDelay;
+     pub const boundStep = circuit_devices.boundStep;
+     pub const nextBreakpoint = circuit_devices.nextBreakpoint;
++    pub const nextDeviceBreakpoint = circuit_devices.nextDeviceBreakpoint;
+     pub const setCircuitTemp = circuit_devices.setCircuitTemp;
+     pub const setHomotopy = circuit_devices.setHomotopy;
+     pub const paramsMoved = circuit_devices.paramsMoved;
+diff --git a/src/analysis/circuit_devices.zig b/src/analysis/circuit_devices.zig
+index 39087e0..3e1f827 100644
+--- a/src/analysis/circuit_devices.zig
++++ b/src/analysis/circuit_devices.zig
+@@ -21,7 +21,7 @@
+ //! - `pub fn updateStates(self: *Circuit, x: []const f64) ?f64`
+ //! - `pub fn commitStates(self: *const Circuit, x: []const f64) ?f64`
+ //! - `pub fn stateCtl(self: *Circuit, sop: StateCtlOp) bool`
+-//! - `pub fn minDelay`, `pub fn boundStep`, `pub fn nextBreakpoint`
++//! - `pub fn minDelay`, `pub fn boundStep`, `pub fn nextBreakpoint`, `pub fn nextDeviceBreakpoint`
+ //! - `pub fn setCircuitTemp(self: *Circuit, temp_c: f32) void`
+ //! - `pub fn setHomotopy(self: *Circuit, gmin: f64, source_scale: f64) void`
+ //! - `pub fn paramsMoved(self: *Circuit) void`
+@@ -197,15 +197,23 @@ pub fn boundStep(self: *const Circuit) ?f64 {
+ }
+ 
+ /// Returns the earliest device breakpoint or VPI forced time (LRM 12.31.3
+-/// acbAbsTime/acbElapsedTime) after `t`, or null.
++/// acbAbsTime/acbElapsedTime) after `t`, or null. Under `bp_hidden` the
++/// device breakpoints are left out.
+ pub fn nextBreakpoint(self: *const Circuit, t: f64) ?f64 {
++    var best = if (self.bp_hidden) std.math.inf(f64) else nextDeviceBreakpoint(self, t) orelse std.math.inf(f64);
++    if (self.vpi) |v| if (v.next_forced(v.ctx, t)) |f| {
++        best = @min(best, f);
++    };
++    return if (best == std.math.inf(f64)) null else best;
++}
++
++/// Returns the earliest device breakpoint after `t`, or null, whatever
++/// `bp_hidden` says.
++pub fn nextDeviceBreakpoint(self: *const Circuit, t: f64) ?f64 {
+     var best = std.math.inf(f64);
+     for (self.batches) |b| if (b.hooks.next_breakpoint) |f| {
+         if (f(b.ctx, t)) |bp| best = @min(best, bp);
+     };
+-    if (self.vpi) |v| if (v.next_forced(v.ctx, t)) |f| {
+-        best = @min(best, f);
+-    };
+     return if (best == std.math.inf(f64)) null else best;
+ }
+ 
+diff --git a/src/analysis/knobs.zig b/src/analysis/knobs.zig
+index b68ecc4..7416356 100644
+--- a/src/analysis/knobs.zig
++++ b/src/analysis/knobs.zig
+@@ -6,7 +6,7 @@
+ //! Cites no outside source.
+ //!
+ //! Contents:
+-//! - `pub const Knobs = struct` (`instrument`, `parseBlock`)
++//! - `pub const Knobs = struct` (`MultirateCounts`, `instrument`, `parseBlock`)
+ 
+ const std = @import("std");
+ const assert = std.debug.assert;
+@@ -41,6 +41,13 @@ pub const Knobs = struct {
+     /// and prints the multirate work estimate (`tran/fastset.zig`).
+     /// Reporting only: the waveform is unchanged.
+     multirate_probe: bool = false,
++    /// Test seams of `.option multirate=1` (`tran/multirate.zig`), set only
++    /// through `ExecutionConfig.knobs` by a caller: the counts the driver
++    /// adds its work into, and `multirate_hold`, which holds the slow
++    /// unknowns at the slab's start instead of interpolating them, the
++    /// negative control of the multirate oracle.
++    multirate_counts: ?*MultirateCounts = null,
++    multirate_hold: bool = false,
+     /// `ZP_NO_TANGENTS`: an optimization takes every Jacobian by finite
+     /// differences, not from `.dc`/`.tran` tangents, for A/B runs.
+     no_tangents: bool = false,
+@@ -77,6 +84,31 @@ pub const Knobs = struct {
+     xdg_cache_home: ?[]const u8 = null,
+     home: ?[]const u8 = null,
+ 
++    /// What a transient's Newton solves cost, in unknowns: every scalar
++    /// transient adds to it when `multirate_counts` points here, and the
++    /// multirate driver adds its refinements too. Counts only.
++    pub const MultirateCounts = struct {
++        /// Unknowns solved, summed over every linear solve: n per full
++        /// solve, the set's size per sub-system solve.
++        unknowns_solved: u64 = 0,
++        full_solves: u64 = 0,
++        sub_solves: u64 = 0,
++        /// Accepted steps (macro steps under multirate) and those refined.
++        steps: u64 = 0,
++        refined: u64 = 0,
++        substeps: u64 = 0,
++        sub_rejects: u64 = 0,
++        /// Refinements abandoned for the plain LTE rejection.
++        fallbacks: u64 = 0,
++        /// Slow re-solves, one per relaxation pass.
++        relax_passes: u64 = 0,
++        /// Refinements redone because a slow unknown failed its bound on
++        /// the refined slab.
++        regrown: u64 = 0,
++        /// The largest interface charge gap of any refined step, in C.
++        max_charge_gap: f64 = 0,
++    };
++
+     /// `-Dlu-instrument`: `lu.stats`, `gpu_lu_bench` and `gpu_lu_threads`
+     /// are read; otherwise the facade leaves them unset.
+     pub const instrument = direct.instrument;
+diff --git a/src/analysis/root.zig b/src/analysis/root.zig
+index 3ba862d..d1dd6bd 100644
+--- a/src/analysis/root.zig
++++ b/src/analysis/root.zig
+@@ -57,6 +57,8 @@ test {
+     _ = @import("tests/sweep.zig");
+     _ = @import("tests/transient.zig");
+     _ = @import("tran/fastset.zig");
++    _ = @import("tran/subsystem.zig");
++    _ = @import("tran/multirate.zig");
+     _ = @import("tests/integration.zig");
+     _ = @import("tests/jacobian.zig");
+     _ = @import("tests/certify.zig");
+diff --git a/src/analysis/tran/fastset.zig b/src/analysis/tran/fastset.zig
+index 024c477..7794e33 100644
+--- a/src/analysis/tran/fastset.zig
++++ b/src/analysis/tran/fastset.zig
+@@ -17,7 +17,7 @@
+ //! - `pub const Tally = struct` (`print`)
+ //! - `pub fn drive(s: *Sim) !bool`
+ //! - `pub fn level(del: f64, dt: f64) u8`
+-//! - `pub fn stateBound(method: Method, q: []const []const f64, i_prev: []const f64, g: []const f64, c: integrator.Coeffs, lte: integrator.LteIn, dts: []const f64, j: usize) f64`
++//! - `pub fn stateBound(method: Method, cur_method: Method, q: []const []const f64, i_prev: []const f64, g: []const f64, c: integrator.Coeffs, lte: integrator.LteIn, dts: []const f64, j: usize) f64`
+ 
+ const std = @import("std");
+ const assert = std.debug.assert;
+@@ -134,20 +134,20 @@ pub fn level(del: f64, dt: f64) u8 {
+     return out;
+ }
+ 
+-/// Returns state `j`'s own CKTterr bound in seconds after a step at
+-/// `method`: `integrator.stepBound` (or `stepBoundGear` above order 2) over
++/// Returns state `j`'s own CKTterr bound in seconds at `method`'s order
++/// after a step integrated at `cur_method`: `integrator.stepBound` (or `stepBoundGear` above order 2) over
+ /// that one state's history, as `integrator.diagnoseBound` replays it.
+ /// `q` is the history [cur, prev, ...], `dts` the steps [dt, ...], `g` the
+ /// gear-3..6 history term (empty below order 3). Asserts `j` in range.
+-pub fn stateBound(method: Method, q: []const []const f64, i_prev: []const f64, g: []const f64, c: integrator.Coeffs, lte: integrator.LteIn, dts: []const f64, j: usize) f64 {
++pub fn stateBound(method: Method, cur_method: Method, q: []const []const f64, i_prev: []const f64, g: []const f64, c: integrator.Coeffs, lte: integrator.LteIn, dts: []const f64, j: usize) f64 {
+     assert(j < i_prev.len);
+     assert(q.len >= 4 and q.len <= 8);
+     // SAFETY: the first q.len slots are written here and only they are read.
+     var one: [8][]const f64 = undefined;
+     for (q, 0..) |h, k| one[k] = h[j..][0..1];
+-    if (integrator.order(method) > 2)
+-        return integrator.stepBoundGear(method, method, one[0..q.len], i_prev[j..][0..1], g[j..][0..1], c, lte, dts);
+-    return integrator.stepBound(1, method, method, one[0..4].*, i_prev[j..][0..1], c, lte);
++    if (integrator.order(method) > 2 or integrator.order(cur_method) > 2)
++        return integrator.stepBoundGear(method, cur_method, one[0..q.len], i_prev[j..][0..1], g[j..][0..1], c, lte, dts);
++    return integrator.stepBound(1, method, cur_method, one[0..4].*, i_prev[j..][0..1], c, lte);
+ }
+ 
+ // ---- private ----
+@@ -191,7 +191,7 @@ const Probe = struct {
+         const g: []const f64 = if (a.gear_hi) s.g_row else &.{};
+         var pend: Tally = .{ .steps = 1 };
+         for (0..n) |j| {
+-            const del = stateBound(a.method, q, s.i_prev, g, a.c, lte, &a.dts, j);
++            const del = stateBound(a.method, a.method, q, s.i_prev, g, a.c, lte, &a.dts, j);
+             p.own[j] = level(del, dt);
+         }
+         // A row with no charge (a source branch, a resistive node) moves at
+@@ -214,7 +214,7 @@ const Probe = struct {
+             const qt = s.lteHist();
+             const gt: []const f64 = if (a.gear_hi) s.lteG() else &.{};
+             for (0..qt[0].len) |j| {
+-                if (level(stateBound(a.method, qt, s.lteIp(), gt, a.c, lte, &a.dts, j), dt) == 0) pend.fast_states += 1;
++                if (level(stateBound(a.method, a.method, qt, s.lteIp(), gt, a.c, lte, &a.dts, j), dt) == 0) pend.fast_states += 1;
+             }
+         } else pend.fast_states = pend.fast_rows;
+         for (ckt.batches) |b| {
+@@ -366,11 +366,11 @@ test "multirate: stateBound of q = t^2 on a uniform grid is the hand-derived ckt
+     const lte: integrator.LteIn = .{ .dt = h, .dt1 = h, .dt2 = h, .reltol = 1e-3, .abstol = 1e-12, .chgtol = 1e-20, .trtol = 7 };
+     const c = integrator.coeffs(.backward_euler, h, h, 0.5);
+     const dts = [_]f64{ h, h, h, h, h, h, h };
+-    const del = stateBound(.backward_euler, &q, &ip, &.{}, c, lte, &dts, 0);
++    const del = stateBound(.backward_euler, .backward_euler, &q, &ip, &.{}, c, lte, &dts, 0);
+     try std.testing.expectApproxEqRel(1.26e-10, del, 1e-12);
+     try std.testing.expectEqual(@as(u8, 0), level(del, h));
+     // The constant row: tol = max(abstol, reltol*5/h) = 5e6, del = 7*5e6/1e-12.
+-    const flat = stateBound(.backward_euler, &q, &ip, &.{}, c, lte, &dts, 1);
++    const flat = stateBound(.backward_euler, .backward_euler, &q, &ip, &.{}, c, lte, &dts, 1);
+     try std.testing.expectApproxEqRel(7 * 5e6 / 1e-12, flat, 1e-12);
+     try std.testing.expectEqual(max_level, level(flat, h));
+ }
+diff --git a/src/analysis/tran/multirate.zig b/src/analysis/tran/multirate.zig
+new file mode 100644
+index 0000000..4e3d5a4
+--- /dev/null
++++ b/src/analysis/tran/multirate.zig
+@@ -0,0 +1,633 @@
++//! `.options multirate=1`: self-adjusting multirate stepping for linear
++//! circuits on the scalar host path. A `Sim` ready to drive in; its
++//! waveform at every accepted macro step and `Sim.finish`'s value out.
++//! Each macro step is the ordinary step: `Sim.begin`, one Newton solve of
++//! the whole circuit, `Sim.end`. Its LTE runs per unknown (rows); the
++//! unknowns whose own bound would reject the step are the fast set F
++//! (closed over the chargeless rows they couple to). Instead of rejecting,
++//! F alone is re-integrated over the same slab with its own LTE-controlled
++//! substeps, the slow unknowns S read from the macro step by linear
++//! interpolation (the end value under backward Euler, the method's own
++//! view of a step). Then S is solved again at the slab's end with the
++//! fine-grid integral of the F-to-S coupling in place of the macro
++//! endpoint rule, and the two alternate until the charge the interface
++//! moves agrees on both sides within chgtol. The slab is accepted on the
++//! slow unknowns' bound, so it grows at the rate S allows.
++//! Cites: Savcenco, Hundsdorfer and Verwer, BIT 47 (2007) 137-155,
++//! Sec. 3.1.1 (refine the components whose error estimate fails, others by
++//! interpolation) and eq. (3.5) (the work model); ngspice cktterr.c (the
++//! per-unknown bound).
++//!
++//! Contents:
++//! - `pub const Refusal = error{MultirateUnsupported}`
++//! - `pub fn drive(s: *Sim) !bool`
++
++const std = @import("std");
++const assert = std.debug.assert;
++const converger = @import("solver").converger;
++const root = @import("../types.zig");
++const integrator = @import("integrator.zig");
++const host_ops = @import("host_ops.zig");
++const fastset = @import("fastset.zig");
++const Sim = @import("Sim.zig");
++const Subsystem = @import("subsystem.zig").Subsystem;
++const Method = @import("types.zig").Method;
++const Counts = root.Knobs.MultirateCounts;
++
++const Allocator = std.mem.Allocator;
++const Attempt = Sim.Attempt;
++const HostOps = host_ops.HostOps;
++const TranHook = Sim.TranHook;
++
++/// The one operating error a multirate transient adds: the circuit or the
++/// query needs something the prototype does not do (`admit` logs which).
++pub const Refusal = error{MultirateUnsupported};
++
++/// Bounds: Newton passes per sub-system solve, substep attempts per slab,
++/// and interface relaxation passes per slab.
++const max_newton = 8;
++const max_substeps = 100_000;
++const max_relax = 8;
++/// Times a slab's fast set may grow after a refinement before the slab is
++/// rejected instead.
++const max_regrow = 32;
++/// The slab skips the bounds of the fastest n / slab_fast unknowns, and
++/// is at most slab_ratio times the fastest bound.
++const slab_fast = 16;
++const slab_ratio = 16;
++
++/// `Sim.drive` under multirate. Refuses (`error.MultirateUnsupported`) a
++/// circuit with a nonlinear, digital, VPI or stateful-charge device, a
++/// GPU context, gear above order 2, tangents or `--emir`. A circuit with
++/// no charge has one rate and runs `Sim.drive`.
++pub fn drive(s: *Sim) !bool {
++    try admit(s);
++    if (!s.has_charge) return s.drive();
++    var local: Counts = .{};
++    const counts = s.ckt.knobs.multirate_counts orelse &local;
++    var m = try Mr.init(s.allocator, s.ckt, counts);
++    defer m.deinit();
++    // Events are local: a source corner cuts the substeps of the unknowns
++    // it moves (`Mr.fine`), not the slab.
++    s.ckt.bp_hidden = true;
++    defer s.ckt.bp_hidden = false;
++    const ops: MrOps = .{ .m = &m };
++    const n: u64 = s.n;
++    const ok = loop: while (try s.begin(ops)) |a| {
++        const nr = converger.run(s.ckt, s.ws, s.trial, a.t_dev, a.nr_opts, a.hook) catch |err| switch (err) {
++            error.QueryCancelled, error.OutOfMemory => return err,
++            else => converger.Result{ .converged = false, .iterations = 0 }, // else: a numerical failure retries the step
++        };
++        counts.full_solves += nr.iterations;
++        counts.unknowns_solved += n * nr.iterations;
++        switch (try s.end(&a, nr, ops)) {
++            .go => {},
++            .stop => break :loop true,
++            .underflow => break :loop false,
++        }
++    } else true;
++    if (s.stats_on) std.debug.print("multirate: steps={d} refined={d} substeps={d} sub_rejects={d} fallbacks={d} relax_passes={d} regrown={d} full_solves={d} sub_solves={d} unknowns_solved={d} max_charge_gap={e:.3}\n", .{ counts.steps, counts.refined, counts.substeps, counts.sub_rejects, counts.fallbacks, counts.relax_passes, counts.regrown, counts.full_solves, counts.sub_solves, counts.unknowns_solved, counts.max_charge_gap });
++    if (!ok) return false;
++    return s.finish();
++}
++
++// ---- private ----
++
++/// Refuses what the prototype cannot re-step soundly, naming it.
++fn admit(s: *Sim) Refusal!void {
++    const ckt = s.ckt;
++    const o = s.options;
++    const why: ?[]const u8 = blk: {
++        if (ckt.gpuContext() != null) break :blk "the GPU path (multirate runs on the host)";
++        if (ckt.vpi != null) break :blk "a VPI callback";
++        if (ckt.has_state_q) break :blk "a device with stateful charge";
++        if (ckt.minDelay() != null) break :blk "a delay line";
++        if (o.method != .trapezoidal and o.method != .backward_euler) break :blk "gear (trap and Euler only)";
++        if (o.tangents.len > 0) break :blk "optimizer tangents";
++        if (o.point.emir) break :blk "--emir";
++        for (ckt.batches) |b| {
++            if (b.digital) break :blk "a digital (.v) device";
++            // The independent sources stamp constant +-1 branch entries but
++            // declare no `constant` (their waveforms read $abstime).
++            const source = std.mem.eql(u8, b.type_name, "vsource") or std.mem.eql(u8, b.type_name, "isource");
++            if (!b.has_const_jacobian and !source) break :blk "a nonlinear device (linear circuits only)";
++        }
++        break :blk null;
++    };
++    const reason = why orelse return;
++    if (!@import("builtin").is_test) std.log.err("multirate: refused: {s}", .{reason});
++    return error.MultirateUnsupported;
++}
++
++/// The driver's per-run tables, each sized once from the circuit.
++const Mr = struct {
++    gpa: Allocator,
++    ckt: *root.Circuit,
++    counts: *Counts,
++    /// Per unknown: its own bound at the acceptance call, and whether it is
++    /// in this slab's fast set (and in the set `fast_sub` was built for).
++    del: []f64,
++    fast: []bool,
++    built: []bool,
++    has_built: bool = false,
++    fast_sub: Subsystem,
++    slow_sub: Subsystem,
++    /// Interface entries of the pattern: `sf` in a slow row and a fast
++    /// column (the coupling the slow side integrates), `fs` the reverse;
++    /// `cols` the slow columns the fast rows read, once each.
++    sf: []u32,
++    n_sf: usize = 0,
++    fs: []u32,
++    n_fs: usize = 0,
++    cols: []u32,
++    n_cols: usize = 0,
++    /// The substep state over the fast rows, n long: x, the charge ring
++    /// [new, cur, prev, prev2], the dynamic current, x at the substep's
++    /// start; the slow end value the substeps read; the fine-grid integrals
++    /// `j_int` (per slow row) and `u_int` (per slow column); the slow
++    /// rows' correction `corr`; the fast rows' current at the slab end.
++    x: []f64,
++    qh: [4][]f64,
++    ip: []f64,
++    xb: []f64,
++    x_end: []f64,
++    j_int: []f64,
++    u_int: []f64,
++    corr: []f64,
++    i_fast: []f64,
++    /// Scratch for `slabBound`'s order statistic.
++    sorted: []f64,
++    /// The macro step's own solution, which a slow unknown must stay
++    /// within its Newton tolerance of once the slab is refined.
++    x_mac: []f64,
++    /// This attempt was refined; `advance` and `commit` read it.
++    refined: bool = false,
++
++    fn init(gpa: Allocator, ckt: *root.Circuit, counts: *Counts) !Mr {
++        const n: usize = ckt.n;
++        const nnz: usize = ckt.col_ptr[n];
++        var arena: std.ArrayList([]f64) = .empty;
++        defer arena.deinit(gpa);
++        errdefer for (arena.items) |b| gpa.free(b);
++        for (0..15) |_| {
++            const b = try gpa.alloc(f64, n);
++            @memset(b, 0);
++            try arena.append(gpa, b);
++        }
++        const fl = try gpa.alloc(bool, 2 * n);
++        errdefer gpa.free(fl);
++        @memset(fl, false);
++        const ent = try gpa.alloc(u32, 2 * nnz + n);
++        errdefer gpa.free(ent);
++        var fast_sub = try Subsystem.init(gpa, n, nnz);
++        errdefer fast_sub.deinit();
++        var slow_sub = try Subsystem.init(gpa, n, nnz);
++        errdefer slow_sub.deinit();
++        const b = arena.items;
++        return .{
++            .gpa = gpa,                     .ckt = ckt,           .counts = counts,
++            .del = b[0],                    .fast = fl[0..n],     .built = fl[n..],
++            .fast_sub = fast_sub,           .slow_sub = slow_sub, .sf = ent[0..nnz],
++            .fs = ent[nnz .. 2 * nnz],      .cols = ent[2 * nnz ..],
++            .x = b[1],                      .qh = .{ b[2], b[3], b[4], b[5] },
++            .ip = b[6],                     .xb = b[7],           .x_end = b[8],
++            .j_int = b[9],                  .u_int = b[10],       .corr = b[11],
++            .i_fast = b[12],                .sorted = b[13],      .x_mac = b[14],
++        };
++    }
++
++    fn deinit(m: *Mr) void {
++        const gpa = m.gpa;
++        m.fast_sub.deinit();
++        m.slow_sub.deinit();
++        for ([_][]f64{ m.del, m.x, m.qh[0], m.qh[1], m.qh[2], m.qh[3], m.ip, m.xb, m.x_end, m.j_int, m.u_int, m.corr, m.i_fast, m.sorted, m.x_mac }) |b| gpa.free(b);
++        gpa.free(m.fast.ptr[0 .. 2 * m.fast.len]);
++        gpa.free(m.sf.ptr[0 .. 2 * m.sf.len + m.fast.len]);
++        m.* = undefined;
++    }
++
++    /// The acceptance bound of the attempt `a` just solved: the plain
++    /// minimum when no unknown fails it or too many do, else the slow
++    /// unknowns' minimum after refining the fast set (or the plain minimum
++    /// again when the refinement fails, which rejects the step as before).
++    fn acceptBound(m: *Mr, s: *Sim, a: *const Attempt, lte: integrator.LteIn) f64 {
++        const n = s.n;
++        const dt = lte.dt;
++        const q = s.qHist();
++        m.refined = false;
++        var d_min = std.math.inf(f64);
++        for (0..n) |j| {
++            const d = fastset.stateBound(a.method, a.method, q, s.i_prev, &.{}, a.c, lte, &a.dts, j);
++            if (std.math.isNan(d)) return d;
++            m.del[j] = d;
++            d_min = @min(d_min, d);
++        }
++        if (d_min >= 0.9 * dt) return m.slabBound(m.del, d_min);
++        var n_fast: usize = 0;
++        for (m.fast, m.del) |*f, d| {
++            f.* = d < 0.9 * dt;
++            n_fast += @intFromBool(f.*);
++        }
++        n_fast += m.closeOverChargeless(q);
++        // Savcenco's rho = (1/2)^(1/r) at r = 1 (Lemma 3.1): refining more
++        // than half the unknowns costs more than the single-rate retry.
++        // A rejection retries at the bound, or at a device breakpoint
++        // inside the slab, which the macro steps no longer land on.
++        const retry = if (breakpointAfter(s)) |bp| (if (bp < s.t + dt) @min(d_min, bp - s.t) else d_min) else d_min;
++        // Refine, then judge the slow unknowns again on the slab's final
++        // state: one the refinement moved by more than its Newton tolerance
++        // from the macro solution, or past its LTE bound, was not slow; it
++        // joins the fast set and the slab is refined again.
++        const tol = s.options.tol;
++        @memcpy(m.x_mac, s.trial[0..n]);
++        var round: usize = 0;
++        while (true) : (round += 1) {
++            if (2 * n_fast > n or round == max_regrow) {
++                m.counts.fallbacks += 1;
++                return retry;
++            }
++            m.refine(s, a, lte) catch {
++                m.counts.fallbacks += 1;
++                return retry;
++            };
++            var grew = false;
++            for (0..n) |j| {
++                if (m.fast[j]) continue;
++                const d = fastset.stateBound(a.method, a.method, q, s.i_prev, &.{}, a.c, lte, &a.dts, j);
++                if (std.math.isNan(d)) return d;
++                m.del[j] = d;
++                const scale = tol.reltol * @max(@abs(s.trial[j]), @abs(m.x_mac[j])) + if (m.ckt.current_row[j]) tol.abstol else tol.vntol;
++                if (d < 0.9 * dt or !(@abs(s.trial[j] - m.x_mac[j]) <= scale)) {
++                    m.fast[j] = true;
++                    n_fast += 1;
++                    grew = true;
++                }
++            }
++            if (!grew) break;
++            m.counts.regrown += 1;
++            n_fast += m.closeOverChargeless(q);
++        }
++        m.refined = true;
++        return @max(m.slowMin(), m.slabBound(m.del, d_min));
++    }
++
++    /// Adds to the fast set every chargeless row coupled to it, to a fixed
++    /// point: a source branch or resistive node moves with what it drives.
++    /// Returns how many joined.
++    fn closeOverChargeless(m: *Mr, q: []const []const f64) usize {
++        const ckt = m.ckt;
++        const n = m.fast.len;
++        var added: usize = 0;
++        for (0..n) |_| {
++            var grew = false;
++            for (0..n) |col| for (ckt.col_ptr[col]..ckt.col_ptr[col + 1]) |e| {
++                const r = ckt.row_idx[e];
++                if (r >= n or m.fast[r] or !m.fast[col] or !chargeless(q, r)) continue;
++                m.fast[r] = true;
++                added += 1;
++                grew = true;
++            };
++            if (!grew) break;
++        }
++        return added;
++    }
++
++    /// The next slab's bound (Savcenco Sec. 3.1.2: the slab is sized for
++    /// the slow components, the fast ones refined inside it): the bound of
++    /// `del` after its `n / slab_fast` smallest, at most `slab_ratio`
++    /// times the smallest `d_min`. Those few fastest unknowns then fail the next
++    /// slab's acceptance and are refined.
++    fn slabBound(m: *Mr, del: []const f64, d_min: f64) f64 {
++        const n = del.len;
++        const k = n / slab_fast;
++        if (k == 0) return d_min;
++        const v = m.sorted[0..n];
++        @memcpy(v, del);
++        std.mem.sort(f64, v, {}, std.sort.asc(f64));
++        const out = @min(v[k], slab_ratio * d_min);
++        assert(out >= d_min);
++        return out;
++    }
++
++    fn slowMin(m: *const Mr) f64 {
++        var d_min = std.math.inf(f64);
++        for (m.del, m.fast) |d, f| {
++            if (!f) d_min = @min(d_min, d);
++        }
++        return d_min;
++    }
++
++    /// Re-integrates the fast set over [t, t + dt] and re-solves the slow
++    /// set at t + dt, alternating until the interface charge agrees, then
++    /// writes the slab's end state into `s.trial` and the charge ring.
++    fn refine(m: *Mr, s: *Sim, a: *const Attempt, lte: integrator.LteIn) !void {
++        const ckt = m.ckt;
++        const n = s.n;
++        try m.buildSets();
++        const h_slab = lte.dt;
++        // The macro rule's weights on the slab's two ends (trap's xmu).
++        const w = weights(a.method, h_slab, s.options.xmu);
++        for (m.x_end, s.trial) |*e, v| e.* = v;
++        const q_hist = s.qHist();
++        var pass: usize = 0;
++        while (pass < max_relax) : (pass += 1) {
++            try m.fine(s, a, lte);
++            for (m.fast_sub.rows()) |r| s.trial[r] = m.x[r];
++            // The slow rows take the fine-grid integral of the coupling in
++            // place of the macro rule's: corr = ag0 * (J - E).
++            @memset(m.corr, 0);
++            for (m.sf[0..m.n_sf]) |p| {
++                const r, const c = entry(ckt, p);
++                const g = ckt.g_vals[p];
++                m.corr[r] -= g * (w[0] * s.cur[c] + w[1] * m.x[c]);
++            }
++            for (0..n) |r| m.corr[r] = a.c.ag0 * (m.corr[r] + m.j_int[r]);
++            ckt.setSimState(.{ .t = a.t_dev, .dt = h_slab, .kind = .tran, .initial_step = false, .final_step = a.t_dev >= s.options.t_stop });
++            const hook: TranHook = .{ .method = a.method, .c = a.c, .q_prev = q_hist[1], .i_prev = s.i_prev, .q_prev2 = q_hist[2], .q_cur = {}, .a_vals = s.a_vals, .has_charge = true };
++            if (m.slow_sub.len > 0) _ = try m.solveSet(&m.slow_sub, s.trial, a.t_dev, hook, m.corr, s);
++            m.counts.relax_passes += 1;
++            // The charge the interface moved, fast side against slow side.
++            var gap: f64 = 0;
++            for (m.fs[0..m.n_fs]) |p| {
++                _, const c = entry(ckt, p);
++                const rule = w[0] * s.cur[c] + w[1] * s.trial[c];
++                gap += @abs(ckt.g_vals[p]) * @abs(m.u_int[c] - rule) + @abs(ckt.c_vals[p]) * @abs(s.trial[c] - m.x_end[c]);
++            }
++            for (m.slow_sub.rows()) |r| m.x_end[r] = s.trial[r];
++            if (gap <= s.options.tol.chgtol or pass + 1 == max_relax) {
++                m.counts.max_charge_gap = @max(m.counts.max_charge_gap, gap);
++                break;
++            }
++        }
++        // The slab's end: q at the published point (the last assemble was
++        // at it), the fast rows' own current, the step's macro sim state.
++        @memcpy(q_hist[0], ckt.q_vec[0..n]);
++        for (m.fast_sub.rows()) |r| m.i_fast[r] = m.ip[r];
++        ckt.setSimState(.{ .t = a.t_dev, .dt = h_slab, .kind = .tran, .initial_step = false, .final_step = a.t_dev >= s.options.t_stop });
++    }
++
++    /// Builds the fast and slow sub-systems and the interface lists for
++    /// `fast`, unless they were built for the same set.
++    fn buildSets(m: *Mr) !void {
++        if (m.has_built and std.mem.eql(bool, m.built, m.fast)) return;
++        const ckt = m.ckt;
++        const n = m.fast.len;
++        m.has_built = false;
++        try m.fast_sub.build(ckt.col_ptr, ckt.row_idx, m.fast, true);
++        try m.slow_sub.build(ckt.col_ptr, ckt.row_idx, m.fast, false);
++        m.n_sf = 0;
++        m.n_fs = 0;
++        m.n_cols = 0;
++        @memset(m.built, false);
++        for (0..n) |col| for (ckt.col_ptr[col]..ckt.col_ptr[col + 1]) |p| {
++            const r = ckt.row_idx[p];
++            if (r >= n or m.fast[r] == m.fast[col]) continue;
++            if (m.fast[col]) {
++                m.sf[m.n_sf] = @intCast(p);
++                m.n_sf += 1;
++            } else {
++                m.fs[m.n_fs] = @intCast(p);
++                m.n_fs += 1;
++                // `built` doubles as the seen mark until the copy below.
++                if (!m.built[col]) {
++                    m.built[col] = true;
++                    m.cols[m.n_cols] = @intCast(col);
++                    m.n_cols += 1;
++                }
++            }
++        };
++        @memcpy(m.built, m.fast);
++        m.has_built = true;
++    }
++
++    /// The fast set's substeps over the slab: from the accepted point and
++    /// its history to t + dt, each a sub-system solve with the slow
++    /// columns at their interpolated values, its own LTE over the fast
++    /// rows, growth capped at 2x and the last step landing on the slab end.
++    fn fine(m: *Mr, s: *Sim, a: *const Attempt, lte: integrator.LteIn) !void {
++        const ckt = m.ckt;
++        const n = s.n;
++        const q_hist = s.qHist();
++        const t0 = s.t;
++        const h_slab = lte.dt;
++        const t1 = t0 + h_slab;
++        const method = a.method;
++        const hold = ckt.knobs.multirate_hold;
++        @memcpy(m.x, s.cur[0..n]);
++        for (1..4) |k| @memcpy(m.qh[k], q_hist[k]);
++        @memcpy(m.ip, s.i_prev[0..n]);
++        @memset(m.j_int, 0);
++        @memset(m.u_int, 0);
++        const rows = m.fast_sub.rows();
++        var h1 = s.dt_old[0];
++        var h2 = s.dt_old[1];
++        var d_fast = std.math.inf(f64);
++        for (rows) |r| d_fast = @min(d_fast, m.del[r]);
++        var tc = t0;
++        var h = fit(@min(d_fast, h_slab), t1 - tc);
++        var tries: usize = 0;
++        while (tries < max_substeps) : (tries += 1) {
++            // Land on a device breakpoint inside the slab.
++            if (ckt.nextDeviceBreakpoint(tc + s.min_break)) |bp| {
++                if (bp < t1 - s.min_break and bp < tc + h) h = bp - tc;
++            }
++            const last = h >= (t1 - tc) * (1 - 1e-12);
++            const tn = if (last) t1 else tc + h;
++            const alpha = (tn - t0) / h_slab;
++            for (m.cols[0..m.n_cols]) |c| m.xb[c] = m.x[c];
++            for (m.cols[0..m.n_cols]) |c| m.x[c] = if (hold) s.cur[c] else if (method == .trapezoidal) s.cur[c] + alpha * (m.x_end[c] - s.cur[c]) else m.x_end[c];
++            for (rows) |r| m.xb[r] = m.x[r];
++            const c = integrator.coeffs(method, h, h1, s.options.xmu);
++            const hook: TranHook = .{ .method = method, .c = c, .q_prev = m.qh[1], .i_prev = m.ip, .q_prev2 = m.qh[2], .q_cur = {}, .a_vals = s.a_vals, .has_charge = true };
++            ckt.setSimState(.{ .t = tn, .dt = h, .kind = .tran, .initial_step = false, .final_step = tn >= s.options.t_stop });
++            _ = try m.solveSet(&m.fast_sub, m.x, tn, hook, null, s);
++            for (rows) |r| m.qh[0][r] = ckt.q_vec[r];
++            const sub_lte: integrator.LteIn = .{ .dt = h, .dt1 = h1, .dt2 = h2, .reltol = lte.reltol, .abstol = lte.abstol, .chgtol = lte.chgtol, .trtol = lte.trtol };
++            const dts = [_]f64{ h, h1, h2, h2, h2, h2, h2 };
++            var del = std.math.inf(f64);
++            for (rows) |r| del = @min(del, fastset.stateBound(method, method, &m.qh, m.ip, &.{}, c, sub_lte, &dts, r));
++            if (std.math.isNan(del)) return error.SubstepFailed;
++            if (del < 0.9 * h) {
++                m.counts.sub_rejects += 1;
++                for (rows) |r| m.x[r] = m.xb[r];
++                for (m.cols[0..m.n_cols]) |col| m.x[col] = m.xb[col];
++                h = fit(del, t1 - tc);
++                if (h < s.options.dt_min) return error.SubstepFailed;
++                continue;
++            }
++            // Accepted: the coupling integrals, the current, the ring.
++            const w0, const w1 = weights(method, h, s.options.xmu);
++            for (m.sf[0..m.n_sf]) |p| {
++                const r, const col = entry(ckt, p);
++                m.j_int[r] += ckt.g_vals[p] * (w0 * m.xb[col] + w1 * m.x[col]);
++            }
++            for (m.cols[0..m.n_cols]) |col| m.u_int[col] += w0 * m.xb[col] + w1 * m.x[col];
++            for (rows) |r| {
++                const d = c.ag0 * (m.qh[0][r] - m.qh[1][r]);
++                m.ip[r] = if (method == .trapezoidal) d - c.ag1 * m.ip[r] else d;
++            }
++            std.mem.rotate([]f64, &m.qh, 3);
++            m.counts.substeps += 1;
++            h2 = h1;
++            h1 = h;
++            tc = tn;
++            if (last) return;
++            h = fit(@min(2 * h, del), t1 - tc);
++        }
++        return error.SubstepFailed;
++    }
++
++    /// Solves the companion system on `sub`'s rows at `t`, every other
++    /// unknown of `x` held, `extra` added to the residual. Linear, so the
++    /// second pass confirms the first; like the converger, the iterate the
++    /// last assemble saw is published, so `q_vec` matches `x`. Returns the
++    /// passes taken.
++    fn solveSet(m: *Mr, sub: *Subsystem, x: []f64, t: f64, hook: TranHook, extra: ?[]const f64, s: *const Sim) !u32 {
++        const ckt = m.ckt;
++        const tol = s.options.tol;
++        ckt.beginSolve();
++        var it: u32 = 0;
++        while (it < max_newton) : (it += 1) {
++            hook.assemble(ckt, x, t);
++            const dx = try sub.solveNeg(hook.vals(ckt), ckt.rhs, extra);
++            m.counts.sub_solves += 1;
++            m.counts.unknowns_solved += sub.len;
++            var ok = true;
++            for (sub.rows(), dx) |r, d| {
++                const scale = tol.reltol * @abs(x[r]) + if (ckt.current_row[r]) tol.abstol else tol.vntol;
++                if (!(@abs(d) <= scale)) ok = false;
++            }
++            if (ok and it > 0) return it + 1;
++            for (sub.rows(), dx) |r, d| x[r] += d;
++        }
++        return error.SubstepFailed;
++    }
++};
++
++/// The first device breakpoint after the accepted point.
++fn breakpointAfter(s: *const Sim) ?f64 {
++    return s.ckt.nextDeviceBreakpoint(s.t + s.min_break);
++}
++
++/// The step that covers `rem` in whole steps of at most `h`, so the last
++/// substep lands on the slab end instead of leaving a sliver.
++fn fit(h: f64, rem: f64) f64 {
++    assert(rem > 0);
++    if (!(h > 0)) return rem;
++    const k = @ceil(rem / h);
++    return if (k <= 1) rem else rem / k;
++}
++
++/// The weights a step of `h` under `method` puts on x at its start and
++/// end when it integrates a static current: trap's (xmu h, (1 - xmu) h),
++/// backward Euler's (0, h).
++fn weights(method: Method, h: f64, xmu: f64) [2]f64 {
++    assert(method == .trapezoidal or method == .backward_euler);
++    return if (method == .trapezoidal) .{ xmu * h, (1 - xmu) * h } else .{ 0, h };
++}
++
++/// Row and column of pattern entry `p`.
++fn entry(ckt: *const root.Circuit, p: u32) struct { u32, u32 } {
++    const r = ckt.row_idx[p];
++    // The column is the one whose range holds p.
++    var lo: usize = 0;
++    var hi: usize = ckt.n;
++    while (hi - lo > 1) {
++        const mid = (lo + hi) / 2;
++        if (ckt.col_ptr[mid] <= p) lo = mid else hi = mid;
++    }
++    assert(ckt.col_ptr[lo] <= p and p < ckt.col_ptr[lo + 1]);
++    return .{ r, @intCast(lo) };
++}
++
++/// Whether row `r` held no charge at any history point the LTE reads.
++fn chargeless(q: []const []const f64, r: usize) bool {
++    for (q[0..4]) |h| if (h[r] != 0) return false;
++    return true;
++}
++
++/// `HostOps`, with the acceptance bound refining the fast set
++/// (`Mr.acceptBound`), the promotion probe over the slow set, and the
++/// refined currents written after `advance`.
++const MrOps = struct {
++    m: *Mr,
++
++    /// `HostOps.attempt`.
++    pub inline fn attempt(_: MrOps, s: *Sim, a: *Attempt) void {
++        HostOps.attempt(.{}, s, a);
++    }
++    /// `HostOps.revert`, dropping the refinement.
++    pub inline fn revert(o: MrOps, s: *Sim) void {
++        o.m.refined = false;
++        HostOps.revert(.{}, s);
++    }
++    /// `HostOps.rejectAt`.
++    pub inline fn rejectAt(_: MrOps, s: *Sim) ?f64 {
++        return HostOps.rejectAt(.{}, s);
++    }
++    /// `HostOps.flipped`.
++    pub inline fn flipped(_: MrOps, s: *Sim, a: *const Attempt, ask: bool) bool {
++        return HostOps.flipped(.{}, s, a, ask);
++    }
++    /// `HostOps.boundStep`.
++    pub inline fn boundStep(_: MrOps, s: *Sim) ?f64 {
++        return HostOps.boundStep(.{}, s);
++    }
++    /// `HostOps.charges`.
++    pub inline fn charges(_: MrOps, s: *Sim, a: *const Attempt) void {
++        HostOps.charges(.{}, s, a);
++    }
++    /// The acceptance bound (`Mr.acceptBound`), or a promotion probe's
++    /// bound over the unknowns outside this slab's fast set.
++    pub inline fn bound(o: MrOps, s: *Sim, a: *const Attempt, method: Method, lte: integrator.LteIn) f64 {
++        if (method == a.method) return o.m.acceptBound(s, a, lte);
++        // The promotion probe: the same slab rule over the probed bounds,
++        // the refined rows' (on the slab grid, not their own) left out.
++        const m = o.m;
++        var d_min = std.math.inf(f64);
++        var d_slow = std.math.inf(f64);
++        for (0..s.n) |j| {
++            const d = fastset.stateBound(method, a.method, s.qHist(), s.i_prev, &.{}, a.c, lte, &a.dts, j);
++            if (std.math.isNan(d)) return d;
++            m.xb[j] = d;
++            d_min = @min(d_min, d);
++            if (!(m.refined and m.fast[j])) d_slow = @min(d_slow, d);
++        }
++        const slab = m.slabBound(m.xb[0..s.n], d_min);
++        return if (m.refined) @max(d_slow, slab) else slab;
++    }
++    /// Unreachable: `admit` refuses gear above order 2.
++    pub inline fn boundGear(_: MrOps, _: *Sim, _: *const Attempt, _: Method, _: integrator.LteIn) f64 {
++        unreachable;
++    }
++    /// `HostOps.advance`, then the fast rows' own current and the slow
++    /// rows' correction, so each holds the dynamic current of the point.
++    pub inline fn advance(o: MrOps, s: *Sim, a: *const Attempt) void {
++        HostOps.advance(.{}, s, a);
++        if (!o.m.refined) return;
++        for (o.m.fast_sub.rows()) |r| s.i_prev[r] = o.m.i_fast[r];
++        for (o.m.slow_sub.rows()) |r| s.i_prev[r] += o.m.corr[r];
++    }
++    /// `HostOps.commit`, counting the macro step.
++    pub inline fn commit(o: MrOps, s: *Sim) void {
++        o.m.counts.steps += 1;
++        if (o.m.refined) o.m.counts.refined += 1;
++        HostOps.commit(.{}, s);
++    }
++    /// `HostOps.rebase` (a no-op: `admit` refuses stateful charge).
++    pub inline fn rebase(_: MrOps, s: *Sim, a: *const Attempt) void {
++        HostOps.rebase(.{}, s, a);
++    }
++    /// `HostOps.accepted`.
++    pub inline fn accepted(_: MrOps, s: *Sim) []const f64 {
++        return HostOps.accepted(.{}, s);
++    }
++};
++
++// ---- tests ----
++
++test "multirate: fit lands the last substep on the slab end" {
++    try std.testing.expectEqual(@as(f64, 1), fit(2, 1));
++    try std.testing.expectEqual(@as(f64, 0.25), fit(0.3, 1));
++    try std.testing.expectEqual(@as(f64, 1), fit(std.math.nan(f64), 1));
++}
+diff --git a/src/analysis/tran/subsystem.zig b/src/analysis/tran/subsystem.zig
+new file mode 100644
+index 0000000..97a755d
+--- /dev/null
++++ b/src/analysis/tran/subsystem.zig
+@@ -0,0 +1,158 @@
++//! One set of a circuit's unknowns solved alone: the rows in the set and
++//! the matrix entries among them, as their own sparse pattern with its own
++//! LU, while every unknown outside the set keeps the value the caller gave
++//! it. In: the circuit's pattern, a membership mask, and per solve the full
++//! matrix values and residual. Out: the Newton step of the set's unknowns,
++//! dx = -A_SS^-1 (F_S + extra_S). The multirate driver solves its fast set
++//! and its slow complement this way (`multirate.zig`).
++//! Cites: Savcenco, Hundsdorfer and Verwer, BIT 47 (2007), Sec. 3.1.1 (a
++//! refinement solves only the refined components).
++//!
++//! Contents:
++//! - `pub const Subsystem = struct`
++//! - `Subsystem.init(gpa: Allocator, n: usize, nnz: usize) Allocator.Error!Subsystem`
++//! - `Subsystem.deinit(self: *Subsystem) void`
++//! - `Subsystem.build(self: *Subsystem, col_ptr: []const u32, row_idx: []const u32, member: []const bool, want: bool) direct.InitError!void`
++//! - `Subsystem.rows(self: *const Subsystem) []const u32`
++//! - `Subsystem.solveNeg(self: *Subsystem, vals: []const f64, rhs: []const f64, extra: ?[]const f64) direct.FactorError![]const f64`
++
++const std = @import("std");
++const assert = std.debug.assert;
++const direct = @import("solver").direct;
++
++const Allocator = std.mem.Allocator;
++
++/// The set's pattern and solver. Every table is sized once from the full
++/// circuit (`n` rows, `nnz` entries), so `build` never allocates its tables;
++/// only the LU it rebuilds does.
++pub const Subsystem = struct {
++    gpa: Allocator,
++    /// The set's rows ascending (`len` live), and each full row's place in
++    /// it (`none` outside).
++    idx: []u32,
++    len: usize = 0,
++    pos: []u32,
++    /// The set's CSC pattern over its own indices; `slot[e]` is entry e's
++    /// index in the full pattern.
++    col_ptr: []u32,
++    row_idx: []u32,
++    slot: []u32,
++    vals: []f64,
++    rhs: []f64,
++    dx: []f64,
++    slv: ?direct.Solver = null,
++
++    const none = std.math.maxInt(u32);
++
++    /// Returns an empty set over a circuit of `n` unknowns and `nnz`
++    /// pattern entries. Caller deinits.
++    pub fn init(gpa: Allocator, n: usize, nnz: usize) Allocator.Error!Subsystem {
++        assert(n < none);
++        const idx = try gpa.alloc(u32, n);
++        errdefer gpa.free(idx);
++        const pos = try gpa.alloc(u32, n);
++        errdefer gpa.free(pos);
++        const col_ptr = try gpa.alloc(u32, n + 1);
++        errdefer gpa.free(col_ptr);
++        const row_idx = try gpa.alloc(u32, nnz);
++        errdefer gpa.free(row_idx);
++        const slot = try gpa.alloc(u32, nnz);
++        errdefer gpa.free(slot);
++        const vals = try gpa.alloc(f64, nnz);
++        errdefer gpa.free(vals);
++        const rhs = try gpa.alloc(f64, n);
++        errdefer gpa.free(rhs);
++        const dx = try gpa.alloc(f64, n);
++        @memset(pos, none);
++        return .{ .gpa = gpa, .idx = idx, .pos = pos, .col_ptr = col_ptr, .row_idx = row_idx, .slot = slot, .vals = vals, .rhs = rhs, .dx = dx };
++    }
++
++    /// Frees the tables and the LU.
++    pub fn deinit(self: *Subsystem) void {
++        if (self.slv) |*s| s.deinit();
++        const gpa = self.gpa;
++        for ([_][]u32{ self.idx, self.pos, self.col_ptr, self.row_idx, self.slot }) |t| gpa.free(t);
++        for ([_][]f64{ self.vals, self.rhs, self.dx }) |t| gpa.free(t);
++        self.* = undefined;
++    }
++
++    /// Makes the set the rows `j` with `member[j] == want`, keeping the
++    /// entries of the full pattern (`col_ptr`, `row_idx`, ground excluded:
++    /// rows at or past n) that lie in the set's rows and columns, and
++    /// analyzes a fresh LU for them. An empty set has no LU.
++    pub fn build(self: *Subsystem, col_ptr: []const u32, row_idx: []const u32, member: []const bool, want: bool) direct.InitError!void {
++        const n = member.len;
++        assert(col_ptr.len == n + 1);
++        if (self.slv) |*s| s.deinit();
++        self.slv = null;
++        var m: u32 = 0;
++        for (member, 0..) |in, j| {
++            if (in == want) {
++                self.idx[m] = @intCast(j);
++                self.pos[j] = m;
++                m += 1;
++            } else self.pos[j] = none;
++        }
++        self.len = m;
++        var e: u32 = 0;
++        self.col_ptr[0] = 0;
++        for (self.idx[0..m], 0..) |c, k| {
++            for (col_ptr[c]..col_ptr[c + 1]) |p| {
++                const r = row_idx[p];
++                if (r >= n or self.pos[r] == none) continue;
++                self.row_idx[e] = self.pos[r];
++                self.slot[e] = @intCast(p);
++                e += 1;
++            }
++            self.col_ptr[k + 1] = e;
++        }
++        assert(e <= self.row_idx.len);
++        if (m == 0) return;
++        self.slv = try direct.Solver.init(self.gpa, m, self.col_ptr[0 .. m + 1], self.row_idx[0..e], null, .{});
++    }
++
++    /// Returns the set's rows, ascending.
++    pub fn rows(self: *const Subsystem) []const u32 {
++        return self.idx[0..self.len];
++    }
++
++    /// Returns the set's Newton step, dx_k for row `rows()[k]`: the full
++    /// matrix `vals` restricted to the set, factored, against the full
++    /// residual `rhs` plus `extra` (both n long) on the set's rows. Asserts
++    /// a nonempty set.
++    pub fn solveNeg(self: *Subsystem, vals: []const f64, rhs: []const f64, extra: ?[]const f64) direct.FactorError![]const f64 {
++        assert(self.len > 0);
++        const m = self.len;
++        const nnz = self.col_ptr[m];
++        for (self.vals[0..nnz], self.slot[0..nnz]) |*v, p| v.* = vals[p];
++        for (self.rhs[0..m], self.idx[0..m]) |*b, r| b.* = rhs[r] + if (extra) |x| x[r] else 0;
++        const slv = &self.slv.?;
++        try slv.factor(self.vals[0..nnz], .{});
++        slv.solveNeg(self.rhs[0..m], self.dx[0..m]);
++        return self.dx[0..m];
++    }
++};
++
++// ---- tests ----
++
++test "multirate: a subsystem solve equals the dense solve of the restricted system" {
++    // A = [[4,1,0],[1,3,1],[0,1,2]] in CSC; the set {0, 2} drops row and
++    // column 1: A_SS = diag(4, 2), so dx = -(rhs_S + extra_S) ./ (4, 2).
++    const col_ptr = [_]u32{ 0, 2, 5, 7 };
++    const row_idx = [_]u32{ 0, 1, 0, 1, 2, 1, 2 };
++    const vals = [_]f64{ 4, 1, 1, 3, 1, 1, 2 };
++    var sub = try Subsystem.init(std.testing.allocator, 3, row_idx.len);
++    defer sub.deinit();
++    const member = [_]bool{ true, false, true };
++    try sub.build(&col_ptr, &row_idx, &member, true);
++    try std.testing.expectEqualSlices(u32, &.{ 0, 2 }, sub.rows());
++    const rhs = [_]f64{ 8, 100, 3 };
++    const extra = [_]f64{ 0, 0, 1 };
++    const dx = try sub.solveNeg(&vals, &rhs, &extra);
++    try std.testing.expectApproxEqRel(-2.0, dx[0], 1e-15);
++    try std.testing.expectApproxEqRel(-2.0, dx[1], 1e-15);
++    // The complement is row 1 alone: dx = -100/3.
++    try sub.build(&col_ptr, &row_idx, &member, false);
++    const dx1 = try sub.solveNeg(&vals, &rhs, null);
++    try std.testing.expectApproxEqRel(-100.0 / 3.0, dx1[0], 1e-15);
++}
+diff --git a/src/analysis/tran/tran.zig b/src/analysis/tran/tran.zig
+index bab3676..9a62a63 100644
+--- a/src/analysis/tran/tran.zig
++++ b/src/analysis/tran/tran.zig
+@@ -14,7 +14,7 @@
+ //! - `pub const Options = types.Options`, `pub const Waveform = types.Waveform`,
+ //!   `pub const Column = types.Column`, `pub const initialCapacity = types.initialCapacity`
+ //! - `pub const LaneError = root.ErrorOf(run)`, `pub const LaneOutcome = LaneError!root.Result`
+-//! - `pub const runGpuLanes = gpu_drive.runGpuLanes`
++//! - `pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void`
+ //! - `pub const test_access`
+ //! - `pub fn simulate(ckt: *root.Circuit, x: []f64, probes: []const u32, waveform: *Waveform, options: Options, allocator: std.mem.Allocator) !bool`
+ //! - `pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result`
+@@ -28,6 +28,7 @@ const Stream = @import("measure").Stream;
+ const root = @import("../types.zig");
+ const fastset = @import("fastset.zig");
+ const gpu_drive = @import("gpu_drive.zig");
++const multirate = @import("multirate.zig");
+ const host_ops = @import("host_ops.zig");
+ const integrator = @import("integrator.zig");
+ const Run = @import("Run.zig");
+@@ -55,8 +56,13 @@ pub const initialCapacity = tran_types.initialCapacity;
+ pub const LaneError = root.ErrorOf(run);
+ /// One lane's `run` outcome.
+ pub const LaneOutcome = LaneError!root.Result;
+-/// `runLanes` on the GPU (`gpu_drive.zig`).
+-pub const runGpuLanes = gpu_drive.runGpuLanes;
++/// `runLanes` on the GPU (`gpu_drive.zig`); under `.options multirate=1`
++/// each lane runs alone (`runEach`), where the multirate driver refuses a
++/// GPU circuit.
++pub fn runGpuLanes(ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void {
++    if (opts.multirate) return runEach(ctxs, opts, out);
++    gpu_drive.runGpuLanes(ctxs, opts, out);
++}
+ 
+ /// Private implementation access for the analysis test suite.
+ pub const test_access = if (@import("builtin").is_test) .{
+@@ -114,6 +120,8 @@ pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
+ /// A JFNK pin, `-Dcertify` or a VPI application runs every lane's `run`.
+ /// Asserts 1 <= `ctxs.len` <= `width`.
+ pub fn runLanes(comptime width: usize, ctxs: []const root.RunCtx, opts: Options, out: []LaneOutcome) void {
++    // The multirate driver is scalar: each lane runs alone.
++    if (opts.multirate) return runEach(ctxs, opts, out);
+     const g = ctxs.len;
+     std.debug.assert(g >= 1 and g <= width and out.len == g);
+     const c0 = ctxs[0].circuit;
+@@ -276,8 +284,17 @@ fn simulateWith(
+     return driveScalar(&s);
+ }
+ 
+-/// `Sim.drive`, or the multirate probe's copy of it when the knob asks.
++/// `Sim.drive`, the multirate driver under `.options multirate=1`, or the
++/// multirate probe's copy of `drive` when the knob asks. A caller's
++/// `multirate_counts` also gets the single-rate run's solves.
+ fn driveScalar(s: *Sim) !bool {
++    if (s.options.multirate) return multirate.drive(s);
+     if (s.ckt.knobs.multirate_probe) return fastset.drive(s);
++    const counts = s.ckt.knobs.multirate_counts orelse return s.drive();
++    defer {
++        counts.full_solves += s.st.nr_iters;
++        counts.unknowns_solved += @as(u64, s.n) * s.st.nr_iters;
++        counts.steps += s.steps;
++    }
+     return s.drive();
+ }
+diff --git a/src/core/query/transient.zig b/src/core/query/transient.zig
+index da3ceba..0686c1f 100644
+--- a/src/core/query/transient.zig
++++ b/src/core/query/transient.zig
+@@ -65,6 +65,10 @@ pub const Tran = struct {
+     tangents: []const u32 = &.{},
+     /// What `Problem.append_points` asked of this point.
+     point: PointOptions = .{},
++    /// `.options multirate=1`: the self-adjusting multirate driver
++    /// (analysis/tran/multirate.zig) for linear circuits on the scalar
++    /// host path; off, the transient is the single-rate one.
++    multirate: bool = false,
+ 
+     /// The output-window span sets the implicit ceiling even though
+     /// integration starts at zero. Deck compatibility additionally caps
+diff --git a/src/espice/config.zig b/src/espice/config.zig
+index d2514a8..d50aff8 100644
+--- a/src/espice/config.zig
++++ b/src/espice/config.zig
+@@ -132,6 +132,8 @@ pub fn execution(options: Options, prepared: *const frontend.Prepared, shared: S
+     // A test whose oracle is the plain scalar run turns the bypass off.
+     config.knobs.bypass = options.backend.knobs.bypass;
+     config.knobs.multirate_probe = config.knobs.multirate_probe or options.backend.knobs.multirate_probe;
++    config.knobs.multirate_counts = options.backend.knobs.multirate_counts;
++    config.knobs.multirate_hold = options.backend.knobs.multirate_hold;
+     config.gpu_driver = shared.gpu_driver;
+     config.threads = shared.threads;
+     config.ws_pool = shared.ws_pool;
+diff --git a/src/frontend/analysis_options.zig b/src/frontend/analysis_options.zig
+index c52aeb1..a222415 100644
+--- a/src/frontend/analysis_options.zig
++++ b/src/frontend/analysis_options.zig
+@@ -66,6 +66,8 @@ pub const DeckOptions = struct {
+     /// `.options em_recovery`, as EM_AVG reads it (`measureOption`), for
+     /// `--emir` (#237).
+     em_recovery: f64 = 1,
++    /// `.options multirate=1`: every `.tran` runs the multirate driver.
++    multirate: bool = false,
+ };
+ 
+ /// `trtol` at HSPICE RUNLVL 1..6 [CR .OPTION RUNLVL]. HSPICE scales its
+@@ -108,6 +110,7 @@ pub fn applyDeckOptions(job: *Job, o: DeckOptions) void {
+         const t = &job.tran;
+         if (o.method) |m| t.method = m;
+         if (o.xmu) |x| t.xmu = x;
++        t.multirate = o.multirate;
+         // RUNLVL overrides TRTOL wherever it sits [CR .OPTION RUNLVL].
+         if (o.trtol) |trtol| t.tol.trtol = trtol;
+         // ngspice's default tmax, min(tstep, (tstop - tstart) / 50)
+@@ -173,15 +176,16 @@ fn foldOptions(config: []const netlist.Config, dialect: netlist.Dialect, line: *
+                 i += 1;
+                 continue;
+             }
+-            // RUNLVL alone is level 3; ACCURATE, FAST, SOA and ngspice's
+-            // WARN are flags with an optional 0|1.
++            // RUNLVL alone is level 3; ACCURATE, FAST, SOA, MULTIRATE and
++            // ngspice's WARN are flags with an optional 0|1.
+             const soa = std.ascii.eqlIgnoreCase(key, "soa") or std.ascii.eqlIgnoreCase(key, "warn");
+-            const preset = soa or std.ascii.eqlIgnoreCase(key, "runlvl") or std.ascii.eqlIgnoreCase(key, "accurate") or std.ascii.eqlIgnoreCase(key, "fast");
++            const multirate = std.ascii.eqlIgnoreCase(key, "multirate");
++            const preset = soa or multirate or std.ascii.eqlIgnoreCase(key, "runlvl") or std.ascii.eqlIgnoreCase(key, "accurate") or std.ascii.eqlIgnoreCase(key, "fast");
+             if (preset) {
+                 const given = numberAt(args, i + 1);
+                 if (given != null) i += 1;
+                 const on = (given orelse 1) != 0;
+-                if (soa) o.soa = on else if (std.ascii.eqlIgnoreCase(key, "accurate")) accurate = on else if (std.ascii.eqlIgnoreCase(key, "fast")) fast = on else {
++                if (multirate) o.multirate = on else if (soa) o.soa = on else if (std.ascii.eqlIgnoreCase(key, "accurate")) accurate = on else if (std.ascii.eqlIgnoreCase(key, "fast")) fast = on else {
+                     const level = @floor(0.5 + (given orelse 3));
+                     // Negated so a NaN level fails here, not in @intFromFloat.
+                     if (!(level >= 0 and level <= 6)) return error.InvalidAnalysisArguments;
+diff --git a/src/tests/espice.zig b/src/tests/espice.zig
+index 8344888..f8bec45 100644
+--- a/src/tests/espice.zig
++++ b/src/tests/espice.zig
+@@ -474,6 +474,7 @@ test "Problem: an .sp written as Touchstone records each port's reference impeda
+ 
+ test {
+     _ = @import("analyses.zig");
++    _ = @import("multirate.zig");
+ }
+ 
+ test "Problem: .lin format=touchstone writes <deck>.s2p beside the deck with the noise block" {
+diff --git a/src/tests/multirate.zig b/src/tests/multirate.zig
+new file mode 100644
+index 0000000..b36e97d
+--- /dev/null
++++ b/src/tests/multirate.zig
+@@ -0,0 +1,196 @@
++//! Multirate transient (`.options multirate=1`) and its probe
++//! (`ESPICE_MULTIRATE_PROBE`), end to end through the Problem API.
++//! Oracles: the single-rate transient at tolerances 10x tighter, a
++//! reference implementation, against which every accepted macro point of
++//! the multirate run must sit within the deck's own tolerance on every node
++//! voltage; the interface charge gap the driver certifies against chgtol;
++//! the probe's run bit for bit against the plain run (it is reporting
++//! only); and holding the slow unknowns instead of interpolating them, the
++//! negative control, which the same oracle must reject.
++
++const std = @import("std");
++const api = @import("espice");
++const Knobs = @import("analysis").Knobs;
++const Counts = Knobs.MultirateCounts;
++const t = std.testing;
++
++test "multirate: the probe leaves the waveform bit for bit" {
++    const deck =
++        \\probe identity
++        \\Vf f 0 PULSE(0 1 1n 0.2n 0.2n 4.8n 10n)
++        \\Rf f fo 1k
++        \\Cf fo 0 1p
++        \\Vs s 0 SIN(0 1 100k)
++        \\Rs1 s s1 1k
++        \\Cs1 s1 0 1n
++        \\Rs2 s s2 1k
++        \\Cs2 s2 0 1n
++        \\.tran 1n 40n
++        \\.end
++        \\
++    ;
++    const plain = try runDeck(deck, .{});
++    defer plain.p.deinit();
++    const probed = try runDeck(deck, .{ .multirate_probe = true });
++    defer probed.p.deinit();
++    try t.expectEqual(plain.r.npoints, probed.r.npoints);
++    try t.expect(plain.r.npoints > 10);
++    try t.expectEqualSlices(u8, std.mem.sliceAsBytes(plain.r.data), std.mem.sliceAsBytes(probed.r.data));
++}
++
++test "multirate: a 1000-section RC ladder matches the tighter single-rate run and solves fewer unknowns" {
++    const o = try oracle("src/tests/multirate.assets/rc_ladder_1000.sp", false);
++    try o.expectPass("rc_ladder_1000");
++}
++
++test "multirate: a fast RC cell beside 1000 slow ones matches the tighter single-rate run and solves fewer unknowns" {
++    const o = try oracle("src/tests/multirate.assets/two_timescale_1000.sp", false);
++    try o.expectPass("two_timescale_1000");
++}
++
++test "multirate: holding the slow unknowns instead of interpolating them fails the oracle" {
++    // The negative control: the same oracle as above, the interpolation
++    // replaced by the slab's start value.
++    // The ladder, where the fast set reads its slow neighbours (the two
++    // timescale deck's cells share no interface).
++    const o = try oracle("src/tests/multirate.assets/rc_ladder_1000.sp", true);
++    o.print("rc_ladder_1000 hold");
++    try t.expect(o.mr.refined > 0);
++    try t.expect(!(o.err <= o.tol) or !(o.mr.max_charge_gap <= o.chgtol));
++}
++
++test "multirate: a nonlinear circuit is refused, not stepped single-rate" {
++    const deck =
++        \\refused
++        \\V1 a 0 PULSE(0 1 1n 0.1n 0.1n 5n 10n)
++        \\R1 a b 1k
++        \\D1 b 0 dmod
++        \\C1 b 0 1p
++        \\.model dmod D
++        \\.options multirate=1
++        \\.tran 1n 20n
++        \\.end
++        \\
++    ;
++    const p = try api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = deck, .origin = "refused.cir" } } });
++    defer p.deinit();
++    if (p.run_all()) |_| return error.TestUnexpectedResult else |err| try t.expectEqual(error.MultirateUnsupported, err);
++}
++
++// ---- private ----
++
++const Ran = struct { p: *api.Problem, r: api.Result };
++
++/// Runs `source` under `knobs` and returns the transient's result; the
++/// caller deinits `p`.
++fn runDeck(source: []const u8, knobs: Knobs) !Ran {
++    const p = try api.Problem.init(t.allocator, t.io, .{
++        .source = .{ .bytes = .{ .data = source, .origin = "multirate.cir" } },
++        .backend = .{ .knobs = knobs },
++    });
++    errdefer p.deinit();
++    try p.run_all();
++    for (0..p.query_count()) |i| {
++        const id: api.QueryId = @fromBackingInt(@intCast(i));
++        const info = try p.query_info(id);
++        if (info.requested and info.kind == .tran) return .{ .p = p, .r = try p.result(id) };
++    }
++    return error.MissingTransient;
++}
++
++/// The multirate run of the deck at `path` against the reference, and the
++/// work both runs counted.
++const Oracle = struct {
++    /// Largest node-voltage error of a macro point, and the tolerance for
++    /// it: twice the larger of reltol times the largest |v| plus vntol and
++    /// the default single-rate run's own error against the same reference.
++    /// The LTE bounds local error only, so the deck's tolerance is the
++    /// global error its own controller reaches (1.2e-2 V on these 1 V
++    /// decks, 12x reltol); 2x leaves a second grid's share of it.
++    err: f64,
++    tol: f64,
++    err_single: f64,
++    chgtol: f64,
++    sr: Counts,
++    mr: Counts,
++
++    fn print(o: Oracle, name: []const u8) void {
++        std.debug.print("multirate oracle {s}: err={e:.3} tol={e:.3} err_single={e:.3} gap={e:.3} chgtol={e:.1} single[steps={d} solves={d} unknowns={d}] multirate[steps={d} refined={d} substeps={d} sub_rejects={d} fallbacks={d} relax={d} regrown={d} full={d} sub={d} unknowns={d}]\n", .{ name, o.err, o.tol, o.err_single, o.mr.max_charge_gap, o.chgtol, o.sr.steps, o.sr.full_solves, o.sr.unknowns_solved, o.mr.steps, o.mr.refined, o.mr.substeps, o.mr.sub_rejects, o.mr.fallbacks, o.mr.relax_passes, o.mr.regrown, o.mr.full_solves, o.mr.sub_solves, o.mr.unknowns_solved });
++    }
++
++    fn expectPass(o: Oracle, name: []const u8) !void {
++        o.print(name);
++        try t.expect(o.mr.refined > 0);
++        try t.expect(o.err <= o.tol);
++        try t.expect(o.mr.max_charge_gap <= o.chgtol);
++        try t.expect(o.mr.unknowns_solved < o.sr.unknowns_solved);
++    }
++};
++
++/// Runs the deck at `path` three times with the step ceiling at a tenth of
++/// the run (`tran_ceiling=duration`, so the LTE, not the ceiling, sets the
++/// steps): the reference at reltol, abstol, vntol and chgtol 10x tighter,
++/// the default single-rate run, and the multirate run (`hold` its negative
++/// control). Compares the multirate run's every point with the reference
++/// interpolated linearly to its time.
++fn oracle(path: []const u8, hold: bool) !Oracle {
++    const base = try std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .unlimited);
++    defer t.allocator.free(base);
++    const body = base[0 .. std.mem.lastIndexOf(u8, base, ".end").?];
++    const ceiling = ".options tran_ceiling=duration\n";
++    const tight = try std.mem.concat(t.allocator, u8, &.{ body, ceiling, ".options reltol=1e-4 abstol=1e-13 vntol=1e-7 chgtol=1e-15\n.end\n" });
++    defer t.allocator.free(tight);
++    const single = try std.mem.concat(t.allocator, u8, &.{ body, ceiling, ".end\n" });
++    defer t.allocator.free(single);
++    const multi = try std.mem.concat(t.allocator, u8, &.{ body, ceiling, ".options multirate=1\n.end\n" });
++    defer t.allocator.free(multi);
++    var o: Oracle = .{ .err = 0, .tol = 0, .err_single = 0, .chgtol = 1e-14, .sr = .{}, .mr = .{} };
++    const ref = try runDeck(tight, .{});
++    defer ref.p.deinit();
++    const sr = try runDeck(single, .{ .multirate_counts = &o.sr });
++    defer sr.p.deinit();
++    const mr = try runDeck(multi, .{ .multirate_counts = &o.mr, .multirate_hold = hold });
++    defer mr.p.deinit();
++    const vmax = maxVoltage(ref.r);
++    o.err_single = maxError(sr.r, ref.r);
++    o.err = maxError(mr.r, ref.r);
++    o.tol = 2 * @max(1e-3 * vmax + 1e-6, o.err_single);
++    return o;
++}
++
++fn maxVoltage(r: api.Result) f64 {
++    const w = r.varnames.len;
++    var v: f64 = 0;
++    for (0..r.npoints) |k| for (r.varnames, 0..) |name, c| {
++        if (std.mem.startsWith(u8, name, "v(")) v = @max(v, @abs(r.data[k * w + c]));
++    };
++    return v;
++}
++
++/// The largest |v - v_ref| over every point of `r` and every node voltage,
++/// `v_ref` the reference interpolated linearly to the point's time.
++fn maxError(r: api.Result, ref: api.Result) f64 {
++    const w = r.varnames.len;
++    std.debug.assert(w == ref.varnames.len);
++    var worst: f64 = 0;
++    var at: [2]usize = .{ 0, 0 };
++    var j: usize = 0;
++    for (0..r.npoints) |k| {
++        const time = r.data[k * w];
++        while (j + 2 < ref.npoints and ref.data[(j + 1) * w] < time) j += 1;
++        const t0 = ref.data[j * w];
++        const t1 = ref.data[(j + 1) * w];
++        const a = if (t1 > t0) std.math.clamp((time - t0) / (t1 - t0), 0, 1) else 0;
++        for (r.varnames, 0..) |name, c| {
++            if (!std.mem.startsWith(u8, name, "v(")) continue;
++            const v_ref = ref.data[j * w + c] + a * (ref.data[(j + 1) * w + c] - ref.data[j * w + c]);
++            const e = @abs(r.data[k * w + c] - v_ref);
++            if (e > worst) {
++                worst = e;
++                at = .{ k, c };
++            }
++        }
++    }
++    std.debug.print("  worst {s} at t={e:.4} (point {d} of {d})\n", .{ r.varnames[at[1]], r.data[at[0] * w], at[0], r.npoints });
++    return worst;
++}
+-- 
+2.43.0
+

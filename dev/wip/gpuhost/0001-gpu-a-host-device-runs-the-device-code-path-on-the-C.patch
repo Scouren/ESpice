@@ -1,0 +1,2030 @@
+From 18c05dde067520b222f4559c42c896c08dba1bad Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 02:27:49 +0000
+Subject: [PATCH 1/4] gpu: a host device runs the device code path on the CPU
+ (-Dgpu-host)
+
+The device kernels compile for the host as kernel twins of every device
+object and the lane root; the analysis module sees a gompute whose raw
+by-name kernels, buffers, streams, events and graphs are host memory and
+host threads, with a device capacity and a census of bytes up and down,
+launches and waits. --backend cuda then takes the CUDA path here.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ build.zig                                |  73 ++++-
+ docs/using/gpu.md                        |  26 ++
+ src/analysis/gpu/context.zig             |   9 +
+ src/analysis/gpu/context_cost.zig        |   6 +-
+ src/analysis/gpu/context_stats.zig       |  51 +++
+ src/analysis/gpu/devices.zig             |  25 +-
+ src/analysis/gpu/host_abi.zig            | 149 +++++++++
+ src/analysis/gpu/host_device.zig         | 384 ++++++++++++++++++++++
+ src/analysis/gpu/host_gompute.zig        |  56 ++++
+ src/analysis/gpu/host_kernel_gompute.zig |  60 ++++
+ src/analysis/gpu/host_lu.zig             | 131 ++++++++
+ src/analysis/gpu/host_stream.zig         | 386 +++++++++++++++++++++++
+ src/analysis/gpu/host_tests.zig          | 362 +++++++++++++++++++++
+ 13 files changed, 1708 insertions(+), 10 deletions(-)
+ create mode 100644 src/analysis/gpu/host_abi.zig
+ create mode 100644 src/analysis/gpu/host_device.zig
+ create mode 100644 src/analysis/gpu/host_gompute.zig
+ create mode 100644 src/analysis/gpu/host_kernel_gompute.zig
+ create mode 100644 src/analysis/gpu/host_lu.zig
+ create mode 100644 src/analysis/gpu/host_stream.zig
+ create mode 100644 src/analysis/gpu/host_tests.zig
+
+diff --git a/build.zig b/build.zig
+index 25a1698..dbd9e8d 100644
+--- a/build.zig
++++ b/build.zig
+@@ -13,6 +13,7 @@ pub fn build(b: *Build) void {
+     const cuda_arch = b.option([]const u8, "cuda-arch", "CUDA arch (sm_75, ...), `auto` to probe the build machine, `none` to omit") orelse "auto";
+     const hip_arch = b.option([]const u8, "hip-arch", "HIP arch (gfx1100, ...), `none` to omit") orelse "gfx1100";
+     const gpu_lanes = b.option(bool, "gpu-lanes", "Also compile the GPU lane kernels (phase 4; default true, ~2x ptxas time)") orelse true;
++    const gpu_host = b.option(bool, "gpu-host", "Run the GPU code path on a host device: the device kernels compiled for the host, bus traffic counted (`--backend cuda`; correctness and counts, not speed)") orelse false;
+     const use_llvm = optimize != .debug;
+ 
+     const gompute = b.dependency("gompute", .{});
+@@ -41,6 +42,8 @@ pub fn build(b: *Build) void {
+         .strip = optimize != .debug and !debug_info,
+         .use_llvm = use_llvm,
+         .gpu_kernels = gpu_kernels,
++        .gpu_host = gpu_host,
++        .gpu_lanes = gpu_lanes,
+     };
+ 
+     const models = discoverModels(b);
+@@ -135,8 +138,9 @@ pub fn build(b: *Build) void {
+         // -Dgpu=false disables solver kernels as well as model kernels.
+         // Gompute embeds SASS for the target whenever ptxas and fatbinary
+         // are on PATH (the default shell); `.#ci` builds keep PTX only.
+-        .cuda = if (gpu_kernels) gpuArch(cuda_arch) else .{ .enabled = false },
+-        .hip = if (gpu_kernels) gpuArch(hip_arch) else .{ .enabled = false },
++        // -Dgpu-host runs the same path on the host device instead.
++        .cuda = if (gpu_kernels and !gpu_host) gpuArch(cuda_arch) else .{ .enabled = false },
++        .hip = if (gpu_kernels and !gpu_host) gpuArch(hip_arch) else .{ .enabled = false },
+         .optimize = if (optimize == .debug) .fast else optimize,
+     });
+     g.analysis.addImport("gompute_kernels", exe.root_module.import_table.get("gompute_kernels").?);
+@@ -212,6 +216,7 @@ pub fn build(b: *Build) void {
+         .objs = g.objs,
+         .check = b.step("check", "Type-check every test root without emitting binaries (use with --watch -fincremental)"),
+         .filters = if (b.option([]const u8, "test-filter", "Run unit tests whose names contain this text")) |filter| &.{filter} else &.{},
++        .rdynamic = gpu_host,
+     };
+ 
+     const c_api_test_mod = M.make(b.path("src/tests/c_api.zig"), &.{.{ .name = "espice_h", .module = espice_h }});
+@@ -276,6 +281,19 @@ pub fn build(b: *Build) void {
+         t.run(error_tests_mod, &.{}, false),
+         t.run(M.make(b.path("models/ltra_ac.zig"), &.{}), &.{}, false),
+     }) |r| test_step.dependOn(&r.step);
++    // The host device's own suites and its deck differentials (`gpu-host:`).
++    if (gpu_host) {
++        const decks = t.run(M.make(b.path("src/analysis/gpu/host_tests.zig"), &.{
++            .{ .name = "espice", .module = g.espice },
++            .{ .name = "gompute", .module = g.host_gompute.? },
++            .{ .name = "solver", .module = g.solver },
++        }), &.{}, true);
++        decks.setCwd(b.path("."));
++        decks.setEnvironmentVariable("ZIG", b.graph.zig_exe);
++        test_step.dependOn(&decks.step);
++        test_step.dependOn(&t.run(g.host_gompute.?, &.{}, false).step);
++        test_step.dependOn(&t.run(g.host_abi.?, &.{}, false).step);
++    }
+ 
+     const vpi_fixture = b.addLibrary(.{
+         .name = "vpi_gain",
+@@ -302,6 +320,7 @@ pub fn build(b: *Build) void {
+ 
+     {
+         var P = M;
++        P.gpu_host = false;
+         P.target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v3 } });
+         P.optimize = .fast;
+         P.strip = false;
+@@ -339,6 +358,11 @@ const Cfg = struct {
+     /// `-Dgpu`: device kernels are compiled in, so host device objects build
+     /// their Model rows in the kernels' layout (no Debug `su_ok`).
+     gpu_kernels: bool = false,
++    /// `-Dgpu-host`: every device object also gets a kernel twin compiled
++    /// for the host, and `analysis` sees the host device's `gompute`.
++    gpu_host: bool = false,
++    /// `-Dgpu-lanes`, for the host device's lane kernels.
++    gpu_lanes: bool = false,
+ 
+     fn make(self: Cfg, root: Build.LazyPath, imports: []const Import) *Module {
+         const mod = self.b.createModule(.{
+@@ -373,6 +397,9 @@ const Graph = struct {
+     output: *Module,
+     measure: *Module,
+     espice: *Module,
++    /// `-Dgpu-host` only: the analysis module's `gompute` and the kernel ABI.
++    host_gompute: ?*Module = null,
++    host_abi: ?*Module = null,
+ };
+ 
+ /// The simulator's module graph for one target. `analysis` still needs `gompute_kernels`.
+@@ -417,6 +444,17 @@ fn graph(c: Cfg, vera: *Build.Dependency, gompute: *Module, models: []const Mode
+     const k_contract: Import = .{ .name = "contract", .module = kmake(b, vera.module("contract").root_source_file.?, &.{}) };
+     const k_abi: Import = .{ .name = "device_abi", .module = kmake(b, b.path("src/device/abi.zig"), &.{ k_contract, .{ .name = "core", .module = kmake(b, b.path("src/core/ids.zig"), &.{}) } }) };
+     const objs = b.allocator.alloc(*Compile, models.len) catch @panic("OOM");
++    // `-Dgpu-host`: each model's kernels compiled for the host beside its
++    // object (`host_kernel_gompute.zig` is their `gompute`), and the lane root.
++    var host_objs: std.ArrayList(*Compile) = .empty;
++    const host_abi = dev.make(b.path("src/analysis/gpu/host_abi.zig"), &.{});
++    const kshim: Import = .{ .name = "gompute", .module = dev.make(b.path("src/analysis/gpu/host_kernel_gompute.zig"), &.{
++        .{ .name = "gompute_real", .module = object_gomp.module },
++        .{ .name = "gpuhost_abi", .module = host_abi },
++    }) };
++    const host_lanes = b.addOptions();
++    host_lanes.addOption(bool, "enabled", c.gpu_lanes);
++    const host_lane_options: Import = .{ .name = "lane_options", .module = host_lanes.createModule() };
+     for (models, gen, dev_mods, kernel_models, objs) |m, src, *dm, *kone, *obj| {
+         const line = b.fmt("pub const {s} = @import(\"{s}\");\n", .{ m.name, m.name });
+         agg.appendSlice(b.allocator, line) catch @panic("OOM");
+@@ -446,6 +484,18 @@ fn graph(c: Cfg, vera: *Build.Dependency, gompute: *Module, models: []const Mode
+         // The callconv(.auto) vtable gains a hidden *StackTrace when tracing is on.
+         host.error_tracing = c.optimize == .debug;
+         obj.* = b.addObject(.{ .name = b.fmt("dev_{s}", .{m.name}), .root_module = host, .use_llvm = c.use_llvm });
++        if (c.gpu_host) {
++            // The object's own imports, so a Model row has its layout.
++            const kmod = dev.make(b.path("src/device/eval.zig"), &.{ contract, .{ .name = "models", .module = one }, .{ .name = "device_abi", .module = abi_dev }, kshim, host_lane_options });
++            kmod.link_libc = libc;
++            kmod.error_tracing = c.optimize == .debug;
++            host_objs.append(b.allocator, b.addObject(.{ .name = b.fmt("devk_{s}", .{m.name}), .root_module = kmod, .use_llvm = c.use_llvm })) catch @panic("OOM");
++        }
++    }
++    if (c.gpu_host and c.gpu_lanes) {
++        const lmod = dev.make(b.path("src/solver/lane_device.zig"), &.{ kshim, .{ .name = "measure_scan", .module = dev.make(b.path("src/output/measure/passes.zig"), &.{}) } });
++        lmod.link_libc = libc;
++        host_objs.append(b.allocator, b.addObject(.{ .name = "devk_lane", .root_module = lmod, .use_llvm = c.use_llvm })) catch @panic("OOM");
+     }
+     const models_mod = c.make(b.addWriteFiles().add("models.zig", agg.items), &.{});
+     for (models, dev_mods) |m, dm| models_mod.addImport(m.name, dm);
+@@ -464,7 +514,14 @@ fn graph(c: Cfg, vera: *Build.Dependency, gompute: *Module, models: []const Mode
+     const solver = c.make(b.path("src/solver/root.zig"), &.{ core, build_options });
+     // `.meas` evaluation: output prints it, a transient watches its cards resolve.
+     const measure: Import = .{ .name = "measure", .module = c.make(b.path("src/output/measure/root.zig"), &.{core}) };
+-    const analysis = c.make(b.path("src/analysis/root.zig"), &.{ .{ .name = "solver", .module = solver }, core, device, gomp, build_options, measure });
++    const shim_abi = c.make(b.path("src/analysis/gpu/host_abi.zig"), &.{});
++    const host_gompute: ?*Module = if (c.gpu_host) c.make(b.path("src/analysis/gpu/host_gompute.zig"), &.{
++        .{ .name = "gompute_real", .module = gompute },
++        .{ .name = "gpuhost_abi", .module = shim_abi },
++        .{ .name = "solver", .module = solver },
++    }) else null;
++    const analysis_gomp: Import = if (host_gompute) |m| .{ .name = "gompute", .module = m } else gomp;
++    const analysis = c.make(b.path("src/analysis/root.zig"), &.{ .{ .name = "solver", .module = solver }, core, device, analysis_gomp, build_options, measure });
+     analysis.link_libc = libc;
+     const netlist: Import = .{ .name = "netlist", .module = c.make(b.path("src/frontend/netlist.zig"), &.{core}) };
+     const builder: Import = .{ .name = "builder", .module = c.make(b.path("src/frontend/builder.zig"), &.{ core, device, netlist }) };
+@@ -478,7 +535,7 @@ fn graph(c: Cfg, vera: *Build.Dependency, gompute: *Module, models: []const Mode
+         .kernel_models = kernel_models,
+         .kernel_contract = k_contract,
+         .kernel_abi = k_abi,
+-        .objs = objs,
++        .objs = if (host_objs.items.len == 0) objs else std.mem.concat(b.allocator, *Compile, &.{ objs, host_objs.items }) catch @panic("OOM"),
+         .device = device.module,
+         .solver = solver,
+         .analysis = analysis,
+@@ -493,6 +550,8 @@ fn graph(c: Cfg, vera: *Build.Dependency, gompute: *Module, models: []const Mode
+             .{ .name = "frontend", .module = frontend },
+             .{ .name = "output", .module = output },
+         }),
++        .host_gompute = host_gompute,
++        .host_abi = if (c.gpu_host) shim_abi else null,
+     };
+ }
+ 
+@@ -546,6 +605,8 @@ const HostTest = struct {
+     objs: []const *Compile,
+     check: *Build.Step,
+     filters: []const []const u8,
++    /// `-Dgpu-host`: the host device finds kernels by name (`dlsym`).
++    rdynamic: bool = false,
+ 
+     fn run(self: HostTest, m: *Module, extra: []const Import, devices: bool) *Build.Step.Run {
+         self.check.dependOn(&self.b.addTest(.{ .name = "check", .root_module = self.copy(m, extra), .use_llvm = false }).step);
+@@ -553,7 +614,9 @@ const HostTest = struct {
+         mod.link_objects.appendSlice(self.b.allocator, m.link_objects.items) catch @panic("OOM");
+         mod.include_dirs.appendSlice(self.b.allocator, m.include_dirs.items) catch @panic("OOM");
+         if (devices) for (self.objs) |o| mod.addObject(o);
+-        return self.b.addRunArtifact(self.b.addTest(.{ .root_module = mod, .filters = self.filters, .use_llvm = self.exe.use_llvm, .use_lld = self.exe.use_lld }));
++        const tst = self.b.addTest(.{ .root_module = mod, .filters = self.filters, .use_llvm = self.exe.use_llvm, .use_lld = self.exe.use_lld });
++        tst.rdynamic = self.rdynamic;
++        return self.b.addRunArtifact(tst);
+     }
+ 
+     fn copy(self: HostTest, m: *Module, extra: []const Import) *Module {
+diff --git a/docs/using/gpu.md b/docs/using/gpu.md
+index 604b536..4dc9ce0 100644
+--- a/docs/using/gpu.md
++++ b/docs/using/gpu.md
+@@ -165,6 +165,32 @@ zig build -Doptimize=Debug -Dgpu=true -Dcuda-arch=none -Dhip-arch=gfx90a
+ running ESPice needs the CUDA driver or the ROCm runtime; the toolkit is
+ only needed to build.
+ 
++## The device path on a machine without a GPU
++
++A `-Dgpu-host=true` build runs the GPU code path on the host: every device
++kernel is compiled for the CPU, and a host device stands in for the card.
++Its buffers are host memory charged to a device capacity (8 GiB, or
++`ESPICE_GPU_HOST_MEM_MIB`), so an allocation past it fails as on a card; a
++launch runs the kernel body over its grid; graphs are recorded and replayed.
++`--backend cuda` then takes this path:
++
++```sh
++zig build test -Doptimize=Debug -Dgpu=false -Dcuda-arch=none -Dhip-arch=none \
++  -Dgpu-host=true -Dtest-filter=gpu-host: -- --backend cuda --jobs 1 --filter op/dev
++ESPICE_LANES=0 ESPICE_GPU_STATS=1 zig-out/bin/espice --backend cuda deck.sp
++```
++
++`ESPICE_LANES=0` keeps operating points on the single-circuit device path
++(with lanes on, an explicit GPU backend runs them on the CPU workers).
++`ESPICE_GPU_STATS=1` adds a `gpu-host:` census per query: bytes up and down,
++kernel launches and host waits, per Newton eval and per accepted step.
++`ESPICE_GPU_HOST_THREADS=N` runs each launch on N host threads (the result
++is the same bytes) and `ESPICE_GPU_HOST_DEVICES=N` exposes N devices.
++
++This proves results and counts, not speed: the timings mean nothing for a
++card. Run the corpus on a real card before a GPU change lands
++(`zig build test -- --backend cuda --jobs 1`).
++
+ ## Threads instead
+ 
+ On the CPU, `ESPICE_THREADS=N` evaluates devices on N threads and
+diff --git a/src/analysis/gpu/context.zig b/src/analysis/gpu/context.zig
+index 3404a76..fd6d360 100644
+--- a/src/analysis/gpu/context.zig
++++ b/src/analysis/gpu/context.zig
+@@ -125,6 +125,8 @@ pub const Driver = struct {
+     /// any query; pair with `deinit`.
+     pub fn prestart(self: *Driver) void {
+         if (comptime backend == null) return;
++        // The host device has no driver to start.
++        if (comptime devices.host_device) return self.up.store(true, .monotonic);
+         std.debug.assert(self.warm == null);
+         self.warm = std.Thread.spawn(.{}, warmUp, .{self}) catch null;
+     }
+@@ -348,6 +350,9 @@ pub const GpuContext = struct {
+     gc_buf: [2]?GcReq = .{ null, null },
+     /// The request of the last Newton eval, which a prefetch inherits.
+     gc_last: ?GcReq = null,
++    /// The host device's census at `init`'s start and end (`-Dgpu-host`),
++    /// which `deinit` books (`ctx_stats.hostQuery`).
++    host_at: [2]ctx_stats.HostCensus,
+ 
+     const Self = @This();
+ 
+@@ -393,6 +398,7 @@ pub const GpuContext = struct {
+     /// result and frees it with `deinit`.
+     pub fn init(gpa: std.mem.Allocator, host: Host, driver: ?*Driver, explicit: bool, threads: u32, evals: f64) InitError!*Self {
+         if (comptime backend == null) return Error.NoGpuArtifacts;
++        const host0 = ctx_stats.hostCensus();
+         const knobs = host.knobs;
+         const report = explicit or knobs.gpu_stats != .off;
+ 
+@@ -579,12 +585,14 @@ pub const GpuContext = struct {
+             .fuse = !knobs.gpu_nofuse,
+             .lu_check = knobs.gpu_lu_check,
+             .audit = if (auto_price) |p| .{ .cpu_us = p.cpu_us, .key = p.key, .knobs = knobs } else ctx_cost.CostCache.learn(host, threads, evals, knobs),
++            .host_at = .{ host0, host0 },
+         };
+         if (driver) |d| d.up.store(true, .monotonic);
+         // A failure here unwinds through the errdefers above.
+         try ctx_eval.uploadBase(self);
+         // The pinned planes start from the circuit's values.
+         ctx_scatter.copyPlanes(self.pinnedPlanes(0), host.planes);
++        self.host_at[1] = ctx_stats.hostCensus();
+         return self;
+     }
+ 
+@@ -637,6 +645,7 @@ pub const GpuContext = struct {
+         // `.commit`/`.revert` latches stay queued unwaited; drain them before
+         // their buffers go. A fault here was already reported or is moot.
+         self.stream.synchronize() catch {};
++        ctx_stats.hostQuery(self.prof, self.host_at);
+         // Pinned memory first, while batch 0's handle that owns it is alive.
+         const k0 = &self.batches[0].kernel;
+         if (self.gc) |*gc| {
+diff --git a/src/analysis/gpu/context_cost.zig b/src/analysis/gpu/context_cost.zig
+index 0afa7e8..07fe248 100644
+--- a/src/analysis/gpu/context_cost.zig
++++ b/src/analysis/gpu/context_cost.zig
+@@ -337,9 +337,13 @@ pub fn recommend(host: Host) bool {
+     return true;
+ }
+ 
+-/// The embedded image that exports `kernel`, or null.
++/// The embedded image that exports `kernel`, or null; under
++/// `devices.host_device`, a stand-in when the host device has it.
+ pub fn imageOf(kernel: []const u8) ?[:0]const u8 {
+     if (comptime backend == null) return null;
++    // The host device's kernels are host code: one small stand-in image,
++    // never heavy, never cold.
++    if (comptime devices.host_device) return if (gompute.host_device.find(kernel) != null) "gpu-host" else null;
+     const idx = if (comptime backend == .cuda) artifacts.cuda_index else artifacts.hip_index;
+     const images = if (comptime backend == .cuda) artifacts.cuda_images else artifacts.hip_images;
+     const e = idx.get(kernel) orelse return null;
+diff --git a/src/analysis/gpu/context_stats.zig b/src/analysis/gpu/context_stats.zig
+index cf25757..ce05404 100644
+--- a/src/analysis/gpu/context_stats.zig
++++ b/src/analysis/gpu/context_stats.zig
+@@ -6,10 +6,15 @@
+ //! Contents:
+ //! - `pub const Prof = struct (`start`, `lap`, `print`)`
+ //! - `pub const Wait = enum`
++//! - `pub const HostCensus`
++//! - `pub fn hostCensus() HostCensus`
++//! - `pub fn hostQuery(prof: Prof, at: [2]HostCensus) void`
+ 
+ const std = @import("std");
+ const assert = std.debug.assert;
++const gompute = @import("gompute");
+ const context = @import("context.zig");
++const devices = @import("devices.zig");
+ const Host = context.Host;
+ const nowNs = context.nowNs;
+ 
+@@ -95,4 +100,50 @@ pub const Prof = struct {
+ /// (parameter repacks, `syncHostState`).
+ pub const Wait = enum { eval, charge, lim, state, query, tape, stepped, check, other };
+ 
++/// The host device's census (`-Dgpu-host`); void on a card build.
++pub const HostCensus = if (devices.host_device) gompute.host_device.Census else void;
++
++/// The host device's counters now; void on a card build.
++pub fn hostCensus() HostCensus {
++    if (comptime !devices.host_device) return {};
++    return gompute.host_device.census();
++}
++
++/// Books one query's host-device census (`host_device.book`): its setup
++/// (`at[0]` to `at[1]`, `init`) and its run (`at[1]` to now), beside the
++/// evals and steps `prof` counted and the bytes the context counted by
++/// code. Under `ESPICE_GPU_STATS` also prints it, per Newton eval and per
++/// accepted step. A no-op on a card build.
++pub fn hostQuery(prof: Prof, at: [2]HostCensus) void {
++    if (comptime !devices.host_device) return;
++    const hd = gompute.host_device;
++    assert(prof.evals >= prof.charge_evals);
++    const q: hd.Query = .{
++        .queries = 1,
++        .newton_evals = prof.evals - prof.charge_evals,
++        .charge_evals = prof.charge_evals,
++        .steps = prof.steps,
++        .setup = at[1].minus(at[0]),
++        .run = hd.census().minus(at[1]),
++        .counted_up = prof.up,
++        .counted_down = prof.down,
++    };
++    hd.book(q);
++    if (!prof.on) return;
++    const per = struct {
++        fn f(v: u64, n: u64) f64 {
++            return if (n == 0) 0 else @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(n));
++        }
++    }.f;
++    const r = q.run;
++    std.debug.print(
++        "gpu-host: newton evals={d} charge evals={d} steps={d}; setup up={d} down={d} launches={d} waits={d}; run up={d} down={d} d2d={d} launches={d} graph launches={d} syncs={d} blocking={d}; context counted up={d} down={d}\n",
++        .{ q.newton_evals, q.charge_evals, q.steps, q.setup.up, q.setup.down, q.setup.launches, q.setup.waits(), r.up, r.down, r.d2d, r.launches, r.graph_launches, r.syncs, r.blocking, q.counted_up, q.counted_down },
++    );
++    std.debug.print(
++        "gpu-host: per newton eval up={d:.1} down={d:.1} launches={d:.2} waits={d:.2}; per step up={d:.1} down={d:.1} launches={d:.2} waits={d:.2}\n",
++        .{ per(r.up, q.newton_evals), per(r.down, q.newton_evals), per(r.launches, q.newton_evals), per(r.waits(), q.newton_evals), per(r.up, q.steps), per(r.down, q.steps), per(r.launches, q.steps), per(r.waits(), q.steps) },
++    );
++}
++
+ // ---- private ----
+diff --git a/src/analysis/gpu/devices.zig b/src/analysis/gpu/devices.zig
+index 70a9404..eb178bd 100644
+--- a/src/analysis/gpu/devices.zig
++++ b/src/analysis/gpu/devices.zig
+@@ -7,6 +7,7 @@
+ //! Cites: dev/research/gpu-lane-e1.md (the E1 capacity measurement).
+ //!
+ //! Contents:
++//! - `pub const host_device: bool`
+ //! - `pub const backend: ?gompute.Backend`
+ //! - `pub threadlocal var ordinal: c_int`
+ //! - `pub threadlocal var tape: ?*TapeShare`
+@@ -32,10 +33,16 @@ const lk = @import("solver").lane_kernels;
+ 
+ const DeviceInfo = gompute.runtime.dynamic.DeviceInfo;
+ 
+-/// The backend this binary carries kernel images for, CUDA first. Comptime,
+-/// because naming `gompute.RawByName(.cuda)` is a compile error in a build
+-/// without CUDA artifacts.
+-pub const backend: ?gompute.Backend = if (artifacts.has_cuda) .cuda else if (artifacts.has_hip) .hip else null;
++/// `-Dgpu-host`: this module's `gompute` is the host device's facade
++/// (host_gompute.zig), so the device code path runs on host threads over
++/// host memory, every kernel compiled for the host.
++pub const host_device = @hasDecl(gompute, "host_device");
++
++/// The backend this binary carries kernel images for, CUDA first; under
++/// `host_device`, the CUDA path on the host device. Comptime, because
++/// naming `gompute.RawByName(.cuda)` is a compile error in a build without
++/// CUDA artifacts.
++pub const backend: ?gompute.Backend = if (host_device) .cuda else if (artifacts.has_cuda) .cuda else if (artifacts.has_hip) .hip else null;
+ 
+ /// The device this thread's GPU handles open on (`rawKernelByName`'s
+ /// ordinal). 0 unless a batch leader handed this thread a slice or
+@@ -297,6 +304,7 @@ pub fn split(devs: []const Device, rows: usize, ends: []usize, who: []c_int) usi
+ 
+ /// The device table into `out`; returns its length.
+ fn readDevices(out: []Device) usize {
++    if (comptime host_device) return hostDevices(out);
+     const be = backend orelse return 0;
+     const dynamic = gompute.runtime.dynamic;
+     const rt: dynamic.Backend = if (be == .cuda) .cuda else .hip;
+@@ -327,6 +335,15 @@ fn readDevices(out: []Device) usize {
+     return n;
+ }
+ 
++/// The host devices (`ESPICE_GPU_HOST_DEVICES`), each priced as E1's
++/// card and budgeted at its capacity.
++fn hostDevices(out: []Device) usize {
++    const hd = gompute.host_device;
++    const n = @min(hd.deviceCount(), out.len);
++    for (out[0..n], 0..) |*d, i| d.* = .{ .ordinal = @intCast(i), .cap = e1_cores, .budget = hd.capacity() };
++    return n;
++}
++
+ fn pciLessThan(_: void, a: DeviceInfo, b: DeviceInfo) bool {
+     const ka = [_]u64{ a.pci_domain, a.pci_bus, a.pci_device, @intCast(a.ordinal) };
+     const kb = [_]u64{ b.pci_domain, b.pci_bus, b.pci_device, @intCast(b.ordinal) };
+diff --git a/src/analysis/gpu/host_abi.zig b/src/analysis/gpu/host_abi.zig
+new file mode 100644
+index 0000000..14ff6af
+--- /dev/null
++++ b/src/analysis/gpu/host_abi.zig
+@@ -0,0 +1,149 @@
++//! The call boundary of the host device (`-Dgpu-host`): how a kernel body
++//! compiled for the host is found and launched by name. In: a kernel entry
++//! point (`exportRaw`'s function, or a native body such as the device LU's).
++//! Out: its `Desc`, which packs the launch's argument storage into one
++//! owned block and runs the body over a range of global thread ids. Shared
++//! by the kernel objects (host_kernel_gompute.zig) and the host device
++//! (host_device.zig), which are separate compilations: only extern types
++//! cross between them.
++//! Cites: Gompute's `exportRaw` and `Arg` (`src/host/raw.zig`,
++//! `src/core/interface.zig`).
++//!
++//! Contents:
++//! - `pub const prefix: []const u8`
++//! - `pub const name_max: usize`
++//! - `pub const Kind = enum(u32) { items, tickets }`
++//! - `pub const Desc = extern struct`
++//! - `pub threadlocal var tid: usize`
++//! - `pub fn Thunk(comptime f: anytype, comptime kind: Kind) type`
++
++const std = @import("std");
++const assert = std.debug.assert;
++
++/// What a kernel object exports for kernel `name`: a C function
++/// `prefix ++ name` returning its `*const Desc`.
++pub const prefix = "gpuhost__";
++
++/// Longest kernel name the host device looks up (`prefix` excluded).
++pub const name_max: usize = 160;
++
++/// How a launch spreads over host threads. `items`: global thread ids
++/// split into contiguous ranges, one per thread; every id runs the body
++/// once (a per-instance or per-cell kernel). `tickets`: every thread runs
++/// the body once and the body takes work by ticket until none is left
++/// (the device LU's persistent blocks).
++pub const Kind = enum(u32) { items, tickets };
++
++/// One kernel, as a separate compilation exposes it.
++pub const Desc = extern struct {
++    /// The entry point's parameter count; a launch must pass exactly this
++    /// many `Arg`s.
++    n_args: u32,
++    kind: Kind,
++    /// Bytes `pack` writes.
++    size: u64,
++    /// Copies each argument's storage (`args[i]` points at it) into `out`
++    /// at its own offset, as a driver copies kernel parameters at launch.
++    pack: *const fn (args: [*]const *anyopaque, out: [*]u8) callconv(.c) void,
++    /// Runs the body for global thread ids `lo..hi` (`items`), or once on
++    /// thread `lo` of `hi` (`tickets`), from a packed block.
++    run: *const fn (packed_args: [*]const u8, lo: u64, hi: u64) callconv(.c) void,
++};
++
++comptime {
++    assert(@sizeOf(Desc) == 32);
++}
++
++/// The global thread id the running body sees (`globalIdX`). Each
++/// compilation that includes this file has its own copy, set by its own
++/// `Thunk.run`.
++pub threadlocal var tid: usize = 0;
++
++/// The `Desc` of entry point `f` (a pointer to a function whose parameters
++/// are plain values: integers, floats, extern structs, many-item pointers).
++pub fn Thunk(comptime f: anytype, comptime kind: Kind) type {
++    const F = @typeInfo(@TypeOf(f)).pointer.child;
++    const params = @typeInfo(F).@"fn".param_types;
++    const offsets, const total = comptime blk: {
++        @setEvalBranchQuota(100_000);
++        var offs: [params.len]usize = undefined;
++        var at: usize = 0;
++        for (params, &offs) |p, *o| {
++            const T = p.?;
++            at = (at + @alignOf(T) - 1) / @alignOf(T) * @alignOf(T);
++            o.* = at;
++            at += @sizeOf(T);
++        }
++        break :blk .{ offs, at };
++    };
++    return struct {
++        /// The descriptor the host device launches.
++        pub const desc: Desc = .{ .n_args = params.len, .kind = kind, .size = total, .pack = &pack, .run = &run };
++
++        /// `desc`'s address, as a C entry point a lookup by name can find.
++        pub fn get() callconv(.c) *const Desc {
++            return &desc;
++        }
++
++        fn pack(args: [*]const *anyopaque, out: [*]u8) callconv(.c) void {
++            inline for (params, offsets, 0..) |p, off, i| {
++                const n = @sizeOf(p.?);
++                const src: [*]const u8 = @ptrCast(args[i]);
++                @memcpy(out[off..][0..n], src[0..n]);
++            }
++        }
++
++        fn run(packed_args: [*]const u8, lo: u64, hi: u64) callconv(.c) void {
++            var tup: std.meta.ArgsTuple(F) = undefined;
++            inline for (params, offsets, 0..) |p, off, i| {
++                const n = @sizeOf(p.?);
++                @memcpy(std.mem.asBytes(&tup[i])[0..n], packed_args[off..][0..n]);
++            }
++            if (kind == .tickets) {
++                assert(lo < hi);
++                tid = lo;
++                return @call(.auto, f, tup);
++            }
++            assert(lo <= hi);
++            var t = lo;
++            while (t < hi) : (t += 1) {
++                tid = t;
++                @call(.auto, f, tup);
++            }
++        }
++    };
++}
++
++test "gpu-host: Thunk packs each argument at its own offset and runs every id once" {
++    const S = struct {
++        var sum: u64 = 0;
++        var seen: [8]u8 = @splat(0);
++        fn body(n: u64, scale: f64, out: [*]f64, mark: u8) void {
++            const i = tid;
++            if (i >= n) return;
++            out[i] = scale * @as(f64, @floatFromInt(i));
++            seen[i] += mark;
++            sum += i;
++        }
++    };
++    const T = Thunk(&S.body, .items);
++    try std.testing.expectEqual(@as(u32, 4), T.desc.n_args);
++    // u64, f64, pointer, then one byte: 25 bytes.
++    try std.testing.expectEqual(@as(u64, 25), T.desc.size);
++    var n: u64 = 5;
++    var scale: f64 = 2;
++    var out: [8]f64 = @splat(-1);
++    var ptr: [*]f64 = &out;
++    var mark: u8 = 3;
++    const args = [_]*anyopaque{ @ptrCast(&n), @ptrCast(&scale), @ptrCast(&ptr), @ptrCast(&mark) };
++    var block: [25]u8 = undefined;
++    T.get().pack(&args, &block);
++    // The launch copies its arguments: later writes to the storage do not
++    // reach it.
++    n = 0;
++    T.get().run(&block, 0, 3);
++    T.get().run(&block, 3, 8);
++    try std.testing.expectEqualSlices(f64, &.{ 0, 2, 4, 6, 8, -1, -1, -1 }, &out);
++    try std.testing.expectEqualSlices(u8, &.{ 3, 3, 3, 3, 3, 0, 0, 0 }, &S.seen);
++    try std.testing.expectEqual(@as(u64, 10), S.sum);
++}
+diff --git a/src/analysis/gpu/host_device.zig b/src/analysis/gpu/host_device.zig
+new file mode 100644
+index 0000000..23cea65
+--- /dev/null
++++ b/src/analysis/gpu/host_device.zig
+@@ -0,0 +1,384 @@
++//! The host device (`-Dgpu-host`): the slice of Gompute's raw by-name API
++//! ESpice drives a card through (`RawByName`: buffers, pinned memory,
++//! streams, events, captured graphs, launches), implemented on host
++//! memory and host threads, so the device code path runs here and its
++//! traffic can be counted. In: kernel names, launch geometry and argument
++//! storage, copies. Out: the kernels run to completion in stream order
++//! (on `threads` threads), and a census of what crossed the bus. A buffer
++//! is host memory charged to its device's `capacity`; an allocation past
++//! it fails as a card's does. It proves results and counts, never speed.
++//! Cites: Gompute `src/host/raw.zig` and `src/runtime/cuda.zig` (the
++//! surface mirrored), dev/research/gpu-resident-and-multi-device.md.
++//!
++//! Contents:
++//! - `pub const devices_max: usize`, `pub const capacity_default: u64`
++//! - `pub const Census = struct` (`minus`, `plus`, `bus`, `waits`)
++//! - `pub fn census() Census`
++//! - `pub const Query = struct`, `pub fn book(q: Query) void`, `pub fn queries() Query`, `pub fn resetQueries() void`
++//! - `pub fn liveBytes(ordinal: c_int) u64`, `pub fn peakBytes(ordinal: c_int) u64`, `pub fn resetPeaks() void`
++//! - `pub fn threads() u32`, `pub fn setThreads(n: u32) void`
++//! - `pub fn deviceCount() u32`, `pub fn setDeviceCount(n: u32) void`
++//! - `pub fn capacity() u64`, `pub fn setCapacity(bytes: u64) void`
++//! - `pub fn find(name: []const u8) ?*const abi.Desc`
++//! - `pub fn rawKernelByName(name: []const u8, ordinal: c_int) Error!Raw`
++//! - `pub const Raw = struct` (`Buffer`, `Stream`, `Graph`, `GraphExec`, `Event`, `CaptureMode`,
++//!   `deinit`, `alloc`, `allocPinned`, `freePinned`, `createStream`, `createStreamNonBlocking`,
++//!   `createEvent`, `hasGraphs`, `hasEvents`, `launch`, `launchOn`, `synchronize`)
++
++const std = @import("std");
++const assert = std.debug.assert;
++const real = @import("gompute_real");
++const abi = @import("gpuhost_abi");
++const host_lu = @import("host_lu.zig");
++const host_stream = @import("host_stream.zig");
++
++const iface = real.interface;
++const Error = iface.Error;
++const Dim3 = iface.Dim3;
++const Arg = iface.Arg;
++
++/// Most host devices (`ESPICE_GPU_HOST_DEVICES`); devices.zig's table
++/// holds as many.
++pub const devices_max: usize = 16;
++
++/// Each host device's memory unless `ESPICE_GPU_HOST_MEM_MIB` says
++/// otherwise: 8 GiB, the RTX 4060 Laptop's (the card the recorded GPU
++/// numbers come from).
++pub const capacity_default: u64 = 8 << 30;
++
++/// What crossed the bus and how often the host stopped, since the process
++/// started; `minus` takes one query's share.
++pub const Census = struct {
++    /// Host to device bytes: every upload, blocking or queued.
++    up: u64 = 0,
++    /// Device to host bytes.
++    down: u64 = 0,
++    /// Device to device bytes on one device: no bus.
++    d2d: u64 = 0,
++    /// Device to device bytes between two devices: a peer link.
++    peer: u64 = 0,
++    /// Kernels run, each node of a replayed graph included.
++    launches: u64 = 0,
++    /// Graph replays (each one host call).
++    graph_launches: u64 = 0,
++    /// Host waits on a stream, an event or the device.
++    syncs: u64 = 0,
++    /// Blocking copies, each one a wait too.
++    blocking: u64 = 0,
++    allocs: u64 = 0,
++    /// Allocations refused for want of device memory.
++    alloc_fails: u64 = 0,
++
++    /// `self` less an earlier snapshot, field by field.
++    pub fn minus(self: Census, earlier: Census) Census {
++        var out: Census = undefined;
++        inline for (@typeInfo(Census).@"struct".field_names) |f| {
++            assert(@field(self, f) >= @field(earlier, f));
++            @field(out, f) = @field(self, f) - @field(earlier, f);
++        }
++        return out;
++    }
++
++    /// `self` and `other` added field by field.
++    pub fn plus(self: Census, other: Census) Census {
++        var out: Census = undefined;
++        inline for (@typeInfo(Census).@"struct".field_names) |f| @field(out, f) = @field(self, f) + @field(other, f);
++        return out;
++    }
++
++    /// Bytes over the host bus, both ways.
++    pub fn bus(self: Census) u64 {
++        return self.up + self.down;
++    }
++
++    /// Every time the host stopped for the device.
++    pub fn waits(self: Census) u64 {
++        return self.syncs + self.blocking;
++    }
++};
++
++/// The counters now.
++pub fn census() Census {
++    var out: Census = .{};
++    inline for (@typeInfo(Census).@"struct".field_names, 0..) |f, i| @field(out, f) = counters[i].load(.monotonic);
++    return out;
++}
++
++/// One single-circuit GPU query's census, as its context booked it at
++/// `deinit` (`context_stats.hostQuery`), or several summed.
++pub const Query = struct {
++    queries: u64 = 0,
++    /// Evals without charge (one per Newton iteration) and with.
++    newton_evals: u64 = 0,
++    charge_evals: u64 = 0,
++    /// Accepted steps, the operating point included.
++    steps: u64 = 0,
++    /// The context's `init`: uploads of models, instances and tapes.
++    setup: Census = .{},
++    /// From the end of `init` to `deinit`, the device LU's traffic included.
++    run: Census = .{},
++    /// The bytes the context's own code counts (`Prof.up`, `Prof.down`).
++    counted_up: u64 = 0,
++    counted_down: u64 = 0,
++};
++
++/// Adds `q` to the booked total.
++pub fn book(q: Query) void {
++    lockBooked();
++    defer booked_lock.unlock();
++    var t = booked;
++    t.queries += q.queries;
++    t.newton_evals += q.newton_evals;
++    t.charge_evals += q.charge_evals;
++    t.steps += q.steps;
++    t.setup = t.setup.plus(q.setup);
++    t.run = t.run.plus(q.run);
++    t.counted_up += q.counted_up;
++    t.counted_down += q.counted_down;
++    booked = t;
++}
++
++/// Every query booked since the last `resetQueries`, summed.
++pub fn queries() Query {
++    lockBooked();
++    defer booked_lock.unlock();
++    return booked;
++}
++
++pub fn resetQueries() void {
++    lockBooked();
++    defer booked_lock.unlock();
++    booked = .{};
++}
++
++/// Device memory `ordinal` holds now.
++pub fn liveBytes(ordinal: c_int) u64 {
++    return live[slot(ordinal)].load(.monotonic);
++}
++
++/// The most device memory `ordinal` held since the last `resetPeaks`.
++pub fn peakBytes(ordinal: c_int) u64 {
++    return peak[slot(ordinal)].load(.monotonic);
++}
++
++/// Restarts every device's high-water mark at what it holds now.
++pub fn resetPeaks() void {
++    for (&peak, &live) |*p, *l| p.store(l.load(.monotonic), .monotonic);
++}
++
++/// Host threads each launch runs on: `ESPICE_GPU_HOST_THREADS` (1 to 64,
++/// default 1) unless `setThreads` chose.
++pub fn threads() u32 {
++    return setting(&threads_set, "ESPICE_GPU_HOST_THREADS", 1, 64);
++}
++
++/// Runs every later launch on `n` host threads (1 to 64).
++pub fn setThreads(n: u32) void {
++    assert(n >= 1 and n <= 64);
++    threads_set.store(n, .monotonic);
++}
++
++/// Host devices: `ESPICE_GPU_HOST_DEVICES` (1 to `devices_max`, default
++/// 1) unless `setDeviceCount` chose.
++pub fn deviceCount() u32 {
++    return setting(&devices_set, "ESPICE_GPU_HOST_DEVICES", 1, devices_max);
++}
++
++/// Exposes `n` host devices (1 to `devices_max`).
++pub fn setDeviceCount(n: u32) void {
++    assert(n >= 1 and n <= devices_max);
++    devices_set.store(n, .monotonic);
++}
++
++/// Each device's memory in bytes: `ESPICE_GPU_HOST_MEM_MIB` MiB, else
++/// `capacity_default`, unless `setCapacity` chose.
++pub fn capacity() u64 {
++    const set = capacity_set.load(.monotonic);
++    if (set != 0) return set;
++    const mib = envInt("ESPICE_GPU_HOST_MEM_MIB") orelse return capacity_default;
++    return @max(mib, 1) << 20;
++}
++
++/// Caps each device at `bytes` (0 restores the default).
++pub fn setCapacity(bytes: u64) void {
++    capacity_set.store(bytes, .monotonic);
++}
++
++/// The kernel called `name`: a native body (host_lu.zig) or one a kernel
++/// object exported (`host_abi.prefix ++ name`); null when neither has it.
++pub fn find(name: []const u8) ?*const abi.Desc {
++    if (host_lu.find(name)) |d| return d;
++    if (name.len == 0 or name.len > abi.name_max) return null;
++    var z: [abi.prefix.len + abi.name_max + 1]u8 = undefined;
++    @memcpy(z[0..abi.prefix.len], abi.prefix);
++    @memcpy(z[abi.prefix.len..][0..name.len], name);
++    z[abi.prefix.len + name.len] = 0;
++    const sym = std.c.dlsym(null, @ptrCast(&z)) orelse return null;
++    const get: *const fn () callconv(.c) *const abi.Desc = @ptrCast(@alignCast(sym));
++    return get();
++}
++
++/// `gompute.rawKernelByName` on host device `ordinal`.
++pub fn rawKernelByName(name: []const u8, ordinal: c_int) Error!Raw {
++    if (ordinal < 0 or ordinal >= deviceCount()) return error.NoDevice;
++    const d = find(name) orelse return error.KernelNotFound;
++    return .{ .context = .{ .ordinal = ordinal }, .desc = d };
++}
++
++/// A kernel handle on one host device, Gompute's `RawByName` surface.
++pub const Raw = struct {
++    /// Device memory: host memory charged to its device.
++    pub const Buffer = host_stream.Buffer;
++    pub const Stream = host_stream.Stream;
++    pub const Graph = host_stream.Graph;
++    pub const GraphExec = host_stream.GraphExec;
++    pub const Event = host_stream.Event;
++    pub const CaptureMode = iface.CaptureMode;
++
++    context: struct { ordinal: c_int = 0 } = .{},
++    desc: ?*const abi.Desc = null,
++
++    /// Drops the handle; the device stays.
++    pub fn deinit(self: *Raw) void {
++        self.* = .{};
++    }
++
++    /// `bytes` of device memory, zeroed; `error.AllocFailed` past the
++    /// device's `capacity`. Caller owns it and must `free` it.
++    pub fn alloc(self: *Raw, bytes: usize) Error!Buffer {
++        if (bytes == 0) return error.InvalidArgument;
++        const ord = slot(self.context.ordinal);
++        bump(.allocs, 1);
++        const before = live[ord].fetchAdd(bytes, .monotonic);
++        if (before + bytes > capacity()) {
++            _ = live[ord].fetchSub(bytes, .monotonic);
++            bump(.alloc_fails, 1);
++            return error.AllocFailed;
++        }
++        const mem = std.heap.page_allocator.alloc(u8, bytes) catch {
++            _ = live[ord].fetchSub(bytes, .monotonic);
++            return error.AllocFailed;
++        };
++        @memset(mem, 0);
++        _ = peak[ord].fetchMax(before + bytes, .monotonic);
++        return .{ .handle = @intFromPtr(mem.ptr), .bytes = bytes, .ordinal = self.context.ordinal };
++    }
++
++    /// Host memory a copy may queue against. Release with `freePinned`.
++    pub fn allocPinned(_: *Raw, bytes: usize) Error![]u8 {
++        if (bytes == 0) return error.InvalidArgument;
++        return std.heap.page_allocator.alloc(u8, bytes) catch error.AllocFailed;
++    }
++
++    /// Releases an `allocPinned` block; a no-op on an empty slice.
++    pub fn freePinned(_: *Raw, bytes: []u8) void {
++        if (bytes.len > 0) std.heap.page_allocator.free(bytes);
++    }
++
++    pub fn createStream(self: *Raw) Error!Stream {
++        return .{ .ordinal = self.context.ordinal };
++    }
++
++    pub fn createStreamNonBlocking(self: *Raw) Error!Stream {
++        return .{ .ordinal = self.context.ordinal };
++    }
++
++    pub fn createEvent(self: *Raw, timing: bool) Error!Event {
++        _ = timing;
++        return .{ .ordinal = self.context.ordinal };
++    }
++
++    /// Graphs replay, so the captured paths run as on a current driver.
++    pub fn hasGraphs(_: *const Raw) bool {
++        return true;
++    }
++
++    pub fn hasEvents(_: *const Raw) bool {
++        return true;
++    }
++
++    /// `launchOn` the default stream: runs now.
++    pub fn launch(self: *Raw, grid: Dim3, block: Dim3, shared_bytes: u32, args: []const Arg) Error!void {
++        var s: Stream = .{ .ordinal = self.context.ordinal };
++        return self.launchOn(&s, grid, block, shared_bytes, args);
++    }
++
++    /// Copies the arguments, as a driver does at launch, then runs the
++    /// kernel over the whole grid, or records it when `stream` captures.
++    pub fn launchOn(self: *Raw, stream: *Stream, grid: Dim3, block: Dim3, shared_bytes: u32, args: []const Arg) Error!void {
++        _ = shared_bytes;
++        const d = self.desc orelse return error.LaunchFailed;
++        if (args.len != d.n_args) return error.InvalidArgument;
++        const total = @as(u64, grid.x) * grid.y * grid.z * block.x * block.y * block.z;
++        return stream.launch(d, args, total);
++    }
++
++    /// Waits for the device: every launch has already run.
++    pub fn synchronize(_: *Raw) Error!void {
++        bump(.syncs, 1);
++    }
++};
++
++/// Adds `n` to one census counter (host_stream.zig counts through this).
++pub fn bump(comptime field: std.meta.FieldEnum(Census), n: u64) void {
++    _ = counters[@intFromEnum(field)].fetchAdd(n, .monotonic);
++}
++
++/// Returns `mem` (an `alloc` of `bytes` on `ordinal`) to its device.
++pub fn release(ordinal: c_int, mem: []u8) void {
++    _ = live[slot(ordinal)].fetchSub(mem.len, .monotonic);
++    std.heap.page_allocator.free(mem);
++}
++
++// ---- private ----
++
++const n_fields = @typeInfo(Census).@"struct".field_names.len;
++var counters: [n_fields]std.atomic.Value(u64) = @splat(.init(0));
++var live: [devices_max]std.atomic.Value(u64) = @splat(.init(0));
++var peak: [devices_max]std.atomic.Value(u64) = @splat(.init(0));
++var threads_set: std.atomic.Value(u32) = .init(0);
++var devices_set: std.atomic.Value(u32) = .init(0);
++var capacity_set: std.atomic.Value(u64) = .init(0);
++var booked: Query = .{};
++var booked_lock: std.atomic.Mutex = .unlocked;
++
++/// A spin: `book` and `queries` hold it for a few adds.
++fn lockBooked() void {
++    while (!booked_lock.tryLock()) std.atomic.spinLoopHint();
++}
++
++fn slot(ordinal: c_int) usize {
++    assert(ordinal >= 0 and ordinal < devices_max);
++    return @intCast(ordinal);
++}
++
++/// `set` once chosen, else the environment's `name` clamped to
++/// `lo..hi`, else `lo`.
++fn setting(set: *std.atomic.Value(u32), comptime name: [:0]const u8, comptime lo: u32, comptime hi: u32) u32 {
++    const v = set.load(.monotonic);
++    if (v != 0) return v;
++    const e = envInt(name) orelse return lo;
++    return @intCast(std.math.clamp(e, lo, hi));
++}
++
++fn envInt(name: [*:0]const u8) ?u64 {
++    const v = std.c.getenv(name) orelse return null;
++    return std.fmt.parseInt(u64, std.mem.span(v), 10) catch null;
++}
++
++test "gpu-host: an allocation past the device's capacity fails and frees nothing" {
++    setCapacity(1 << 20);
++    defer setCapacity(0);
++    var k: Raw = .{};
++    const c0 = census();
++    var a = try k.alloc(768 << 10);
++    try std.testing.expectError(error.AllocFailed, k.alloc(512 << 10));
++    try std.testing.expectEqual(@as(u64, 768 << 10), liveBytes(0));
++    var b = try k.alloc(256 << 10);
++    b.free();
++    a.free();
++    try std.testing.expectEqual(@as(u64, 0), liveBytes(0));
++    const d = census().minus(c0);
++    try std.testing.expectEqual(@as(u64, 3), d.allocs);
++    try std.testing.expectEqual(@as(u64, 1), d.alloc_fails);
++}
+diff --git a/src/analysis/gpu/host_gompute.zig b/src/analysis/gpu/host_gompute.zig
+new file mode 100644
+index 0000000..1af162e
+--- /dev/null
++++ b/src/analysis/gpu/host_gompute.zig
+@@ -0,0 +1,56 @@
++//! The `gompute` the analysis module imports under `-Dgpu-host`: Gompute
++//! as it is, except that the raw by-name kernels open on the host device
++//! (host_device.zig), so the device code path runs on this machine. The
++//! analysis code is unchanged: `devices.backend` reads `.cuda` here, and
++//! every `RawByName`, buffer, stream, event and graph it names is the host
++//! device's. In: the analysis module's Gompute calls. Out: Gompute's own
++//! for everything else, plus `host_device` (the census and the knobs).
++//! Cites: Gompute `src/root.zig` (the surface re-exported).
++//!
++//! Contents:
++//! - `pub const host_device`
++//! - `pub const abi`, `interface`, `math`, `spec`, `fusion`, `runtime`,
++//!   `Backend`, `Dim3`, `Error`, `Kernel`, `AutoKernel`, `MapOptions`,
++//!   `is_device`, `kernel_callconv`, `GlobalPtr`, `lastDriverError`
++//! - `pub fn RawByName(comptime backend: Backend) type`
++//! - `pub fn rawKernelByName(comptime backend: Backend, name: []const u8, ordinal: c_int) Error!RawByName(backend)`
++
++const real = @import("gompute_real");
++
++/// The device the raw kernels open on, its census and its knobs.
++pub const host_device = @import("host_device.zig");
++
++pub const abi = real.abi;
++pub const interface = real.interface;
++pub const math = real.math;
++pub const spec = real.spec;
++pub const fusion = real.fusion;
++pub const runtime = real.runtime;
++pub const Backend = real.Backend;
++pub const Dim3 = real.Dim3;
++pub const Error = real.Error;
++pub const Kernel = real.Kernel;
++pub const AutoKernel = real.AutoKernel;
++pub const MapOptions = real.MapOptions;
++pub const is_device = real.is_device;
++pub const kernel_callconv = real.kernel_callconv;
++pub const GlobalPtr = real.GlobalPtr;
++pub const lastDriverError = real.lastDriverError;
++
++/// The host device's handle, whatever backend the caller names.
++pub fn RawByName(comptime backend: Backend) type {
++    _ = backend;
++    return host_device.Raw;
++}
++
++/// The kernel `name` on host device `ordinal`: `error.KernelNotFound`
++/// when no kernel object and no native body has it.
++pub fn rawKernelByName(comptime backend: Backend, name: []const u8, ordinal: c_int) Error!RawByName(backend) {
++    return host_device.rawKernelByName(name, ordinal);
++}
++
++test {
++    _ = host_device;
++    _ = @import("host_stream.zig");
++    _ = @import("host_lu.zig");
++}
+diff --git a/src/analysis/gpu/host_kernel_gompute.zig b/src/analysis/gpu/host_kernel_gompute.zig
+new file mode 100644
+index 0000000..80fc903
+--- /dev/null
++++ b/src/analysis/gpu/host_kernel_gompute.zig
+@@ -0,0 +1,60 @@
++//! The `gompute` a kernel root sees when its device code is compiled for
++//! the host device (`-Dgpu-host`): the device root's surface, so
++//! `src/device/eval.zig` and `src/solver/lane_device.zig` compile unchanged
++//! as host objects. In: the root's `exportRaw` calls. Out: one exported C
++//! function per kernel (`host_abi.prefix ++ name`) that hands the host
++//! device its `Desc`. A global thread id is a threadlocal the launch sets,
++//! so a body that reads only `globalIdX` runs as it does on a card; a body
++//! needing block barriers or shared memory has no host form here (the
++//! device LU's are native, in host_lu.zig).
++//! Cites: Gompute's device root (`src/device.zig`).
++//!
++//! Contents:
++//! - `pub const is_device: bool`
++//! - `pub const kernel_callconv: std.lang.CallingConvention`
++//! - `pub const math`
++//! - `pub fn GlobalPtr(comptime T: type) type`
++//! - `pub inline fn globalIdX(comptime block: u32) usize`
++//! - `pub fn exportRaw(comptime name: []const u8, comptime f: anytype) void`
++//! - `pub fn exportKernels(comptime _: anytype) void`
++
++const std = @import("std");
++const real = @import("gompute_real");
++const abi = @import("gpuhost_abi");
++
++/// True: the roots take their kernel branch (`exportRaw`, not the host
++/// vtable getters).
++pub const is_device = true;
++
++/// A host body is an ordinary function, called through `Thunk.run`.
++pub const kernel_callconv: std.lang.CallingConvention = .auto;
++
++/// The host's libm forms, as Gompute's host root forwards them.
++pub const math = real.math;
++
++/// Host memory has one address space.
++pub fn GlobalPtr(comptime T: type) type {
++    return [*]T;
++}
++
++/// The launch's global thread id, `blockIdx.x * blockDim.x + threadIdx.x`
++/// on a card, whatever `block`.
++pub inline fn globalIdX(comptime block: u32) usize {
++    comptime std.debug.assert(block > 0);
++    return abi.tid;
++}
++
++/// Exports `f`'s descriptor as `host_abi.prefix ++ name`, which the host
++/// device finds by name.
++pub fn exportRaw(comptime name: []const u8, comptime f: anytype) void {
++    // A root exports dozens of kernels from one comptime loop, and each
++    // export lays out its arguments: raise the loop's branch budget.
++    @setEvalBranchQuota(100_000);
++    comptime std.debug.assert(name.len > 0 and name.len <= abi.name_max);
++    @export(&abi.Thunk(f, .items).get, .{ .name = abi.prefix ++ name });
++}
++
++/// A no-op, as on the host root: `exportRaw` already exported each kernel.
++pub fn exportKernels(comptime _: anytype) void {
++    @setEvalBranchQuota(100_000);
++}
+diff --git a/src/analysis/gpu/host_lu.zig b/src/analysis/gpu/host_lu.zig
+new file mode 100644
+index 0000000..da5cd42
+--- /dev/null
++++ b/src/analysis/gpu/host_lu.zig
+@@ -0,0 +1,131 @@
++//! The device LU's kernels and the resident Newton matrix's kernels as the
++//! host device runs them (`-Dgpu-host`). In: `gpu/lu.zig`'s and
++//! `context_matrix.zig`'s launches by name (`arp_lu_*`, `arp_gc_*`), with
++//! `src/solver/lu_device.zig`'s parameter lists. Out: the same bodies
++//! (`solver.lu_kernels`) on host threads, one lane per block as
++//! `lu_host.runHost` runs them: every thread takes tickets until none is
++//! left. lu_device.zig itself cannot compile for the host (block barriers,
++//! shared tiles), so its six LU entry points and three gc ones are restated
++//! here; each is one call into the shared body.
++//! Cites: dev/solvers/gpu-lu.md; `src/solver/kernels/lu_host.zig` (the
++//! host instance: lanes of one, bitwise the GPU's).
++//!
++//! Contents:
++//! - `pub fn find(name: []const u8) ?*const abi.Desc`
++
++const std = @import("std");
++const assert = std.debug.assert;
++const abi = @import("gpuhost_abi");
++const lu = @import("solver").lu_kernels;
++
++/// The kernel `name` among this file's, or null.
++pub fn find(name: []const u8) ?*const abi.Desc {
++    inline for (table) |e| if (std.mem.eql(u8, name, e[0])) return e[1];
++    return null;
++}
++
++// ---- private ----
++
++const table = .{
++    .{ "arp_lu_refactor", &abi.Thunk(&refactor, .tickets).desc },
++    .{ "arp_lu_refactor16", &abi.Thunk(&refactor16, .tickets).desc },
++    .{ "arp_lu_lhead", &abi.Thunk(&lhead, .tickets).desc },
++    .{ "arp_lu_uhead", &abi.Thunk(&uhead, .tickets).desc },
++    .{ "arp_lu_lpanel", &abi.Thunk(&lpanel, .tickets).desc },
++    .{ "arp_lu_upanel", &abi.Thunk(&upanel, .tickets).desc },
++    .{ "arp_gc_combine", &abi.Thunk(&gcCombine, .items).desc },
++    .{ "arp_gc_gather", &abi.Thunk(&gcGather, .items).desc },
++    .{ "arp_gc_scatter", &abi.Thunk(&gcScatter, .items).desc },
++};
++
++/// One host thread is one block of one lane (`lu_host.zig`'s `HostSy`).
++const Sy = struct {
++    pub fn P(comptime T: type) type {
++        return [*]T;
++    }
++    pub inline fn barrier() void {}
++    /// Spins briefly, then yields: the thread holding the awaited column
++    /// may be descheduled on a loaded machine.
++    pub inline fn pause(spins: u32) void {
++        if (spins < 256) std.atomic.spinLoopHint() else std.Thread.yield() catch std.atomic.spinLoopHint();
++    }
++    pub inline fn acquire(p: *const u32) u32 {
++        return @atomicLoad(u32, p, .acquire);
++    }
++    pub inline fn release(p: *u32, v: u32) void {
++        @atomicStore(u32, p, v, .release);
++    }
++};
++
++const K = lu.Kernels(Sy, lu.col_max, 1);
++const S = lu.Kernels(Sy, 0, 1);
++
++/// Every block a ticket loop runs is bounded by the step count; this
++/// bounds the loop itself.
++fn ticketsMax(t: lu.Tab) u64 {
++    return @as(u64, t.n) + 1;
++}
++
++fn refactor(t: lu.Tab, x: [*]u32, val: [*]f64, a: [*]f64, sy: [*]u32, stamp: u32) void {
++    var sh: K.Shared = undefined;
++    var k: u64 = 0;
++    while (K.refactor(u32, t, x, val, a, sy, stamp, &sh, 0, 1)) : (k += 1) assert(k < ticketsMax(t));
++}
++
++fn refactor16(t: lu.Tab, x: [*]u32, val: [*]f64, a: [*]f64, sy: [*]u32, stamp: u32) void {
++    var sh: K.Shared = undefined;
++    var k: u64 = 0;
++    while (K.refactor(u16, t, x, val, a, sy, stamp, &sh, 0, 1)) : (k += 1) assert(k < ticketsMax(t));
++}
++
++fn lhead(t: lu.Tab, x: [*]u32, val: [*]f64, rhs: [*]f64, y: [*]f64, sy: [*]u32, stamp: u32) void {
++    var sh: S.SolveShared = undefined;
++    var k: u64 = 0;
++    while (S.lhead(t, x, val, rhs, y, sy, stamp, &sh, 0, 1)) : (k += 1) assert(k < ticketsMax(t));
++}
++
++fn uhead(t: lu.Tab, x: [*]u32, val: [*]f64, y: [*]f64, dx: [*]f64, sy: [*]u32, stamp: u32) void {
++    var sh: S.SolveShared = undefined;
++    var k: u64 = 0;
++    while (S.uhead(t, x, val, y, dx, sy, stamp, &sh, 0, 1)) : (k += 1) assert(k < ticketsMax(t));
++}
++
++fn lpanel(t: lu.Tab, x: [*]u32, val: [*]f64, y: [*]f64, sy: [*]u32, stamp: u32) void {
++    // 34 KB: on the heap, as `runHost` keeps it.
++    const sh = std.heap.page_allocator.create(S.PanelShared) catch @panic("gpu-host: panel scratch");
++    defer std.heap.page_allocator.destroy(sh);
++    var k: u64 = 0;
++    while (S.lpanel(t, x, val, y, sy, stamp, sh, 0, 1)) : (k += 1) assert(k < ticketsMax(t));
++}
++
++fn upanel(t: lu.Tab, x: [*]u32, val: [*]f64, y: [*]f64, dx: [*]f64, sy: [*]u32, stamp: u32) void {
++    const sh = std.heap.page_allocator.create(S.PanelShared) catch @panic("gpu-host: panel scratch");
++    defer std.heap.page_allocator.destroy(sh);
++    var k: u64 = 0;
++    while (S.upanel(t, x, val, y, dx, sy, stamp, sh, 0, 1)) : (k += 1) assert(k < ticketsMax(t));
++}
++
++// `a[i] = g[i] + alpha * c[i]`, uncontracted, as lu_device.zig.
++fn gcCombine(n: u64, alpha: f64, g: [*]f64, c: [*]f64, a: [*]f64) void {
++    const i = abi.tid;
++    if (i < n) a[i] = g[i] + alpha * c[i];
++}
++
++fn gcGather(n: u64, k: [*]u32, g: [*]f64, c: [*]f64, out: [*]f64) void {
++    const i = abi.tid;
++    if (i >= n) return;
++    const s = k[i];
++    out[i] = g[s];
++    out[n + i] = c[s];
++}
++
++fn gcScatter(n: u64, k: [*]u32, v: [*]f64, a: [*]f64) void {
++    const i = abi.tid;
++    if (i < n) a[k[i]] = v[i];
++}
++
++test "gpu-host: every device LU and gc entry point resolves with lu_device.zig's parameter count" {
++    const want = .{ .{ "arp_lu_refactor", 6 }, .{ "arp_lu_refactor16", 6 }, .{ "arp_lu_lhead", 7 }, .{ "arp_lu_uhead", 7 }, .{ "arp_lu_lpanel", 6 }, .{ "arp_lu_upanel", 7 }, .{ "arp_gc_combine", 5 }, .{ "arp_gc_gather", 5 }, .{ "arp_gc_scatter", 4 } };
++    inline for (want) |w| try std.testing.expectEqual(@as(u32, w[1]), find(w[0]).?.n_args);
++    try std.testing.expect(find("arp_lu_nope") == null);
++}
+diff --git a/src/analysis/gpu/host_stream.zig b/src/analysis/gpu/host_stream.zig
+new file mode 100644
+index 0000000..244a393
+--- /dev/null
++++ b/src/analysis/gpu/host_stream.zig
+@@ -0,0 +1,386 @@
++//! The host device's memory and ordering objects: device buffers, streams,
++//! events and captured graphs (`host_device.Raw`'s types). In: copies,
++//! fills and launches, each in stream order. Out: the work done at once
++//! (the host is the device, so a queued copy has landed when the call
++//! returns), or recorded while a stream captures and done at each replay;
++//! every byte and launch counted where it runs (`host_device.bump`). A
++//! copy outside its buffer is `error.InvalidArgument`, where a card would
++//! corrupt memory silently.
++//! Cites: Gompute `src/runtime/cuda.zig` (the semantics mirrored: a graph
++//! copies kernel arguments at capture and reads pinned memory at replay).
++//!
++//! Contents:
++//! - `pub const Buffer = struct` (`upload`, `uploadAt`, `download`, `downloadAt`, `free`, `argPtr`,
++//!   `copyFrom`, `copyFromAsync`, `uploadAtAsync`, `downloadAtAsync`, `fillAsync`, `deviceAddr`)
++//! - `pub const Stream = struct` (`synchronize`, `query`, `waitEvent`, `beginCapture`, `endCapture`,
++//!   `isCapturing`, `deinit`, `launch`)
++//! - `pub const Graph = struct` (`instantiate`, `deinit`)
++//! - `pub const GraphExec = struct` (`launch`, `update`, `deinit`)
++//! - `pub const Event = struct` (`record`, `synchronize`, `query`, `elapsedUs`, `deinit`)
++
++const std = @import("std");
++const assert = std.debug.assert;
++const real = @import("gompute_real");
++const abi = @import("gpuhost_abi");
++const host_device = @import("host_device.zig");
++
++const iface = real.interface;
++const Error = iface.Error;
++const Arg = iface.Arg;
++const bump = host_device.bump;
++const gpa = std.heap.c_allocator;
++
++/// Device memory on one host device. A view (`context_batch.view`) moves
++/// `handle` and shrinks `bytes`, and is never freed.
++pub const Buffer = struct {
++    handle: u64 = 0,
++    bytes: usize = 0,
++    ordinal: c_int = -1,
++
++    pub fn upload(self: *Buffer, host: *const anyopaque, n: usize) Error!void {
++        return self.uploadAt(host, 0, n);
++    }
++
++    pub fn uploadAt(self: *Buffer, host: *const anyopaque, offset: usize, n: usize) Error!void {
++        bump(.blocking, 1);
++        run(.{ .up = .{ .dst = try self.span(offset, n), .src = @ptrCast(host), .n = n } });
++    }
++
++    pub fn download(self: *Buffer, host: *anyopaque, n: usize) Error!void {
++        return self.downloadAt(host, 0, n);
++    }
++
++    pub fn downloadAt(self: *Buffer, host: *anyopaque, offset: usize, n: usize) Error!void {
++        bump(.blocking, 1);
++        run(.{ .down = .{ .dst = @ptrCast(host), .src = try self.span(offset, n), .n = n } });
++    }
++
++    /// Returns the memory to its device. Idempotent.
++    pub fn free(self: *Buffer) void {
++        if (self.handle == 0) return;
++        const p: [*]u8 = @ptrFromInt(self.handle);
++        host_device.release(self.ordinal, p[0..self.bytes]);
++        self.* = .{};
++    }
++
++    /// The handle as a kernel argument: the body reads it as its pointer.
++    pub fn argPtr(self: *Buffer) Arg {
++        return @ptrCast(&self.handle);
++    }
++
++    pub fn copyFrom(self: *Buffer, src: *const Buffer, src_offset: usize, dst_offset: usize, n: usize) Error!void {
++        bump(.blocking, 1);
++        run(try self.d2d(src, src_offset, dst_offset, n));
++    }
++
++    pub fn copyFromAsync(self: *Buffer, src: *const Buffer, src_offset: usize, dst_offset: usize, n: usize, stream: *Stream) Error!void {
++        return stream.put(try self.d2d(src, src_offset, dst_offset, n));
++    }
++
++    /// `host` must stay put until the stream's work is done; here it is
++    /// read now, or at each replay of a captured graph.
++    pub fn uploadAtAsync(self: *Buffer, host: *const anyopaque, offset: usize, n: usize, stream: *Stream) Error!void {
++        return stream.put(.{ .up = .{ .dst = try self.span(offset, n), .src = @ptrCast(host), .n = n } });
++    }
++
++    pub fn downloadAtAsync(self: *Buffer, host: *anyopaque, offset: usize, n: usize, stream: *Stream) Error!void {
++        return stream.put(.{ .down = .{ .dst = @ptrCast(host), .src = try self.span(offset, n), .n = n } });
++    }
++
++    /// Sets the first `n` bytes on the device: no bus traffic.
++    pub fn fillAsync(self: *Buffer, value: u8, n: usize, stream: *Stream) Error!void {
++        return stream.put(.{ .fill = .{ .dst = try self.span(0, n), .value = value, .n = n } });
++    }
++
++    pub fn deviceAddr(self: *const Buffer) u64 {
++        return self.handle;
++    }
++
++    fn span(self: *const Buffer, offset: usize, n: usize) Error![*]u8 {
++        if (self.handle == 0) return error.InvalidArgument;
++        if (offset > self.bytes or n > self.bytes - offset) return error.InvalidArgument;
++        const p: [*]u8 = @ptrFromInt(self.handle);
++        return p + offset;
++    }
++
++    fn d2d(self: *Buffer, src: *const Buffer, src_offset: usize, dst_offset: usize, n: usize) Error!Op {
++        return .{ .d2d = .{
++            .dst = try self.span(dst_offset, n),
++            .src = try src.span(src_offset, n),
++            .n = n,
++            .peer = self.ordinal != src.ordinal,
++        } };
++    }
++};
++
++/// An ordered queue; work runs when queued unless the stream captures.
++pub const Stream = struct {
++    ordinal: c_int = -1,
++    /// The graph being captured; null when not capturing.
++    rec: ?*Ops = null,
++
++    /// A wait. Under capture it would invalidate the capture on a card;
++    /// here it fails the same way.
++    pub fn synchronize(self: *Stream) Error!void {
++        if (self.rec != null) return error.CaptureFailed;
++        bump(.syncs, 1);
++    }
++
++    /// Everything queued has finished.
++    pub fn query(_: *Stream) Error!bool {
++        return true;
++    }
++
++    /// Ordering only: the event's work has already run.
++    pub fn waitEvent(_: *Stream, _: *const Event) Error!void {}
++
++    pub fn beginCapture(self: *Stream, mode: iface.CaptureMode) Error!void {
++        _ = mode;
++        if (self.rec != null) return error.CaptureFailed;
++        const ops = gpa.create(Ops) catch return error.CaptureFailed;
++        ops.* = .empty;
++        self.rec = ops;
++    }
++
++    /// The recorded graph; caller owns it and must `deinit` it.
++    pub fn endCapture(self: *Stream) Error!Graph {
++        const ops = self.rec orelse return error.CaptureFailed;
++        self.rec = null;
++        return .{ .ops = ops, .ordinal = self.ordinal };
++    }
++
++    pub fn isCapturing(self: *Stream) Error!bool {
++        return self.rec != null;
++    }
++
++    pub fn deinit(self: *Stream) void {
++        if (self.rec) |ops| freeOps(ops);
++        self.* = .{};
++    }
++
++    /// `Raw.launchOn`'s body: the arguments copied now, the kernel run now
++    /// or recorded.
++    pub fn launch(self: *Stream, d: *const abi.Desc, args: []const Arg, total: u64) Error!void {
++        const block = gpa.alloc(u8, @max(d.size, 1)) catch return error.LaunchFailed;
++        d.pack(args.ptr, block.ptr);
++        const op: Op = .{ .launch = .{ .desc = d, .args = block, .total = total } };
++        if (self.rec) |ops| {
++            ops.append(gpa, op) catch {
++                gpa.free(block);
++                return error.CaptureFailed;
++            };
++            return;
++        }
++        defer gpa.free(block);
++        run(op);
++    }
++
++    fn put(self: *Stream, op: Op) Error!void {
++        const ops = self.rec orelse return run(op);
++        const copy = dupe(op) catch return error.CaptureFailed;
++        ops.append(gpa, copy) catch return error.CaptureFailed;
++    }
++};
++
++/// A captured sequence of work.
++pub const Graph = struct {
++    ops: ?*Ops = null,
++    ordinal: c_int = -1,
++
++    /// An executable copy; the graph may be freed after.
++    pub fn instantiate(self: *const Graph) Error!GraphExec {
++        const ops = self.ops orelse return error.GraphFailed;
++        return .{ .ops = cloneOps(ops) catch return error.GraphFailed, .ordinal = self.ordinal };
++    }
++
++    pub fn deinit(self: *Graph) void {
++        if (self.ops) |ops| freeOps(ops);
++        self.* = .{};
++    }
++};
++
++/// An instantiated graph.
++pub const GraphExec = struct {
++    ops: ?*Ops = null,
++    ordinal: c_int = -1,
++
++    /// Replays every recorded step in order; one host call.
++    pub fn launch(self: *GraphExec, stream: *Stream) Error!void {
++        _ = stream;
++        const ops = self.ops orelse return error.GraphFailed;
++        bump(.graph_launches, 1);
++        for (ops.items) |op| run(op);
++    }
++
++    /// Takes `graph`'s steps in place of these; always succeeds.
++    pub fn update(self: *GraphExec, graph: *const Graph) Error!bool {
++        const src = graph.ops orelse return error.GraphFailed;
++        const ops = cloneOps(src) catch return error.GraphFailed;
++        if (self.ops) |old| freeOps(old);
++        self.ops = ops;
++        return true;
++    }
++
++    pub fn deinit(self: *GraphExec) void {
++        if (self.ops) |ops| freeOps(ops);
++        self.* = .{};
++    }
++};
++
++/// A stream marker; the work before it has always run.
++pub const Event = struct {
++    ordinal: c_int = -1,
++
++    pub fn record(_: *Event, _: *Stream) Error!void {}
++
++    pub fn synchronize(_: *Event) Error!void {
++        bump(.syncs, 1);
++    }
++
++    pub fn query(_: *Event) Error!bool {
++        return true;
++    }
++
++    /// No device time exists here: always 0.
++    pub fn elapsedUs(start: *const Event, end: *const Event) Error!f32 {
++        _ = start;
++        _ = end;
++        return 0;
++    }
++
++    pub fn deinit(self: *Event) void {
++        self.* = .{};
++    }
++};
++
++// ---- private ----
++
++const Op = union(enum) {
++    launch: struct { desc: *const abi.Desc, args: []u8, total: u64 },
++    up: struct { dst: [*]u8, src: [*]const u8, n: usize },
++    down: struct { dst: [*]u8, src: [*]const u8, n: usize },
++    d2d: struct { dst: [*]u8, src: [*]const u8, n: usize, peer: bool },
++    fill: struct { dst: [*]u8, value: u8, n: usize },
++};
++
++const Ops = std.ArrayList(Op);
++
++/// Does `op` and counts it.
++fn run(op: Op) void {
++    switch (op) {
++        .launch => |l| {
++            bump(.launches, 1);
++            execute(l.desc, l.args, l.total);
++        },
++        .up => |c| {
++            bump(.up, c.n);
++            @memcpy(c.dst[0..c.n], c.src[0..c.n]);
++        },
++        .down => |c| {
++            bump(.down, c.n);
++            @memcpy(c.dst[0..c.n], c.src[0..c.n]);
++        },
++        .d2d => |c| {
++            if (c.peer) bump(.peer, c.n) else bump(.d2d, c.n);
++            std.mem.copyForwards(u8, c.dst[0..c.n], c.src[0..c.n]);
++        },
++        .fill => |c| @memset(c.dst[0..c.n], c.value),
++    }
++}
++
++/// Runs a kernel over `total` global ids on `host_device.threads()`
++/// threads: contiguous id ranges (`items`), or every thread taking
++/// tickets (`tickets`). A thread that fails to spawn leaves its range to
++/// this one, so the work is the same at any count.
++fn execute(d: *const abi.Desc, args: []const u8, total: u64) void {
++    const want: usize = host_device.threads();
++    const t: usize = if (d.kind == .tickets) want else @intCast(@min(want, @max(total, 1)));
++    assert(t >= 1 and t <= 64);
++    var pool: [63]std.Thread = undefined;
++    var spawned: [63]bool = @splat(false);
++    if (!@import("builtin").single_threaded) {
++        for (1..t) |i| {
++            pool[i - 1] = std.Thread.spawn(.{}, part, .{ d, args, i, t, total }) catch continue;
++            spawned[i - 1] = true;
++        }
++    }
++    part(d, args, 0, t, total);
++    for (1..t) |i| {
++        if (spawned[i - 1]) pool[i - 1].join() else if (d.kind == .items) part(d, args, i, t, total);
++    }
++}
++
++fn part(d: *const abi.Desc, args: []const u8, i: u64, t: u64, total: u64) void {
++    assert(i < t);
++    if (d.kind == .tickets) return d.run(args.ptr, i, t);
++    const chunk = std.math.divCeil(u64, total, t) catch unreachable;
++    const lo = @min(total, i * chunk);
++    const hi = @min(total, lo + chunk);
++    if (lo < hi) d.run(args.ptr, lo, hi);
++}
++
++/// `op` with its own copy of a launch's arguments.
++fn dupe(op: Op) !Op {
++    return switch (op) {
++        .launch => |l| .{ .launch = .{ .desc = l.desc, .args = try gpa.dupe(u8, l.args), .total = l.total } },
++        else => op, // else: copies and fills own nothing
++    };
++}
++
++fn cloneOps(src: *const Ops) !*Ops {
++    const ops = try gpa.create(Ops);
++    ops.* = .empty;
++    errdefer freeOps(ops);
++    try ops.ensureTotalCapacityPrecise(gpa, src.items.len);
++    for (src.items) |op| ops.appendAssumeCapacity(try dupe(op));
++    return ops;
++}
++
++fn freeOps(ops: *Ops) void {
++    for (ops.items) |op| if (op == .launch) gpa.free(op.launch.args);
++    ops.deinit(gpa);
++    gpa.destroy(ops);
++}
++
++test "gpu-host: a captured graph copies its arguments and reads pinned memory at each replay" {
++    const S = struct {
++        fn add(n: u64, v: f64, out: [*]f64) void {
++            const i = abi.tid;
++            if (i < n) out[i] += v;
++        }
++    };
++    const desc = &abi.Thunk(&S.add, .items).desc;
++    var k: host_device.Raw = .{ .desc = desc };
++    var buf = try k.alloc(4 * @sizeOf(f64));
++    defer buf.free();
++    var stream = try k.createStreamNonBlocking();
++    defer stream.deinit();
++    var pinned: [4]f64 = .{ 1, 2, 3, 4 };
++    var n: u64 = 4;
++    var v: f64 = 10;
++    try stream.beginCapture(.thread_local);
++    try buf.uploadAtAsync(&pinned, 0, 32, &stream);
++    try k.launchOn(&stream, .{ .x = 1 }, .{ .x = 4 }, 0, &.{ @ptrCast(&n), @ptrCast(&v), buf.argPtr() });
++    try buf.downloadAtAsync(&pinned, 0, 32, &stream);
++    // Nothing ran while capturing, and a wait would break the capture.
++    try std.testing.expectError(error.CaptureFailed, stream.synchronize());
++    try std.testing.expectEqual(@as(f64, 1), pinned[0]);
++    var graph = try stream.endCapture();
++    defer graph.deinit();
++    var exec = try graph.instantiate();
++    defer exec.deinit();
++    v = -1; // The launch kept 10.
++    const c0 = host_device.census();
++    try exec.launch(&stream);
++    try std.testing.expectEqualSlices(f64, &.{ 11, 12, 13, 14 }, &pinned);
++    pinned[0] = 100;
++    try exec.launch(&stream);
++    try std.testing.expectEqualSlices(f64, &.{ 110, 22, 23, 24 }, &pinned);
++    const d = host_device.census().minus(c0);
++    try std.testing.expectEqual(@as(u64, 64), d.up);
++    try std.testing.expectEqual(@as(u64, 64), d.down);
++    try std.testing.expectEqual(@as(u64, 2), d.launches);
++    try std.testing.expectEqual(@as(u64, 2), d.graph_launches);
++    // A copy past the buffer is refused, not done.
++    try std.testing.expectError(error.InvalidArgument, buf.uploadAt(&pinned, 8, 32));
++}
+diff --git a/src/analysis/gpu/host_tests.zig b/src/analysis/gpu/host_tests.zig
+new file mode 100644
+index 0000000..340b376
+--- /dev/null
++++ b/src/analysis/gpu/host_tests.zig
+@@ -0,0 +1,362 @@
++//! The device code path on the host device (`-Dgpu-host`), deck by deck.
++//! Oracles: the same deck on the plain host path (TESTING.md "GPU differs
++//! from CPU"), within the deck's own tolerance, the tightest `rtol` and
++//! `atol` its `.expected.json` gives any column, and bit for bit where the
++//! device's arithmetic is the host's; the same deck on 1 and 4 host
++//! threads driving the kernels, byte for byte. The census lines print what
++//! crossed the bus per Newton eval and per accepted step.
++//! Cites: TESTING.md, dev/research/gpu-resident-and-multi-device.md.
++//!
++//! Contents: the `gpu-host:` tests below and their helpers.
++
++const std = @import("std");
++const api = @import("espice");
++const gompute = @import("gompute");
++const hd = gompute.host_device;
++const t = std.testing;
++
++const corpus = "tests/conformance/tests/netlist/";
++
++/// The differential decks: op, dc and tran, each with devices the device
++/// path evaluates (MOSFETs, BJTs, JFETs, diodes) or a linear RC.
++const decks = [_][]const u8{
++    "op/device_bsim4.sp",
++    "op/device_bsim3.sp",
++    "op/device_vbic.sp",
++    "op/device_jfet.sp",
++    "op/device_hicum2.sp",
++    "dc/device_mos1_output.sp",
++    "dc/device_diode_iv_sweep.sp",
++    "dc/device_bjt_npn_gummel.sp",
++    "dc/device_bsim4_transfer.sp",
++    "tran/device_mos1_large_signal.sp",
++    "tran/device_mos6_inverter.sp",
++    "tran/bench_mosfet_nmos_cs.sp",
++    "tran/rc_pulse_history_gear.sp",
++    "tran/bench_medium_rc_ladder_50.sp",
++};
++
++/// The census decks: one tran per size class.
++const census_decks = [_][]const u8{
++    "tran/device_mos1_large_signal.sp",
++    "tran/bench_mosfet_nmos_cs.sp",
++    "tran/bench_medium_rc_ladder_50.sp",
++};
++
++test "gpu-host: the device path on the host equals the host path on every deck" {
++    var bitwise: usize = 0;
++    var values: usize = 0;
++    for (decks) |deck| {
++        const tol = try deckTolerance(deck);
++        const cpu = try runDeck(deck, false);
++        defer cpu.deinit();
++        hd.resetQueries();
++        const dev = try runDeck(deck, true);
++        defer dev.deinit();
++        const q = hd.queries();
++        std.debug.print("gpu-host: {s}: device queries={d} launches={d}\n", .{ deck, q.queries, q.run.launches + q.setup.launches });
++        try t.expectEqual(cpu.failed, dev.failed);
++        try t.expectEqualSlices(usize, cpu.lens, dev.lens);
++        try t.expect(cpu.data.len > 0);
++        // The device path ran: a context came up and launched kernels.
++        try t.expect(q.queries > 0 and q.run.launches > 0);
++        var same: usize = 0;
++        for (cpu.data, dev.data) |a, b| {
++            if (@as(u64, @bitCast(a)) == @as(u64, @bitCast(b))) {
++                same += 1;
++                continue;
++            }
++            if (!(@abs(a - b) <= tol.atol + tol.rtol * @max(@abs(a), @abs(b)))) {
++                std.debug.print("gpu-host: {s}: {e} on the host, {e} on the device (rtol {e}, atol {e})\n", .{ deck, a, b, tol.rtol, tol.atol });
++                return error.DeviceDiffers;
++            }
++        }
++        if (same != cpu.data.len) std.debug.print("gpu-host: {s}: {d} of {d} values differ in their bits, within tolerance\n", .{ deck, cpu.data.len - same, cpu.data.len });
++        bitwise += same;
++        values += cpu.data.len;
++    }
++    std.debug.print("gpu-host: {d} decks, {d} of {d} values bitwise the host's\n", .{ decks.len, bitwise, values });
++    try t.expect(values > 0);
++}
++
++test "gpu-host: 1 and 4 host threads driving the kernels give the same bytes" {
++    defer hd.setThreads(1);
++    for (decks) |deck| {
++        hd.setThreads(1);
++        const one = try runDeck(deck, true);
++        defer one.deinit();
++        hd.setThreads(4);
++        const four = try runDeck(deck, true);
++        defer four.deinit();
++        try t.expectEqual(one.failed, four.failed);
++        try t.expectEqualSlices(usize, one.lens, four.lens);
++        try t.expectEqualSlices(u8, std.mem.sliceAsBytes(one.data), std.mem.sliceAsBytes(four.data));
++    }
++}
++
++test "gpu-host: the bus census per Newton eval and per accepted step" {
++    for (census_decks) |deck| for ([_]bool{ false, true }) |lu| {
++        try setEnv("ESPICE_GPU_LU", if (lu) "1" else "0");
++        defer setEnv("ESPICE_GPU_LU", "0") catch {};
++        hd.resetQueries();
++        const dev = try runDeck(deck, true);
++        defer dev.deinit();
++        try t.expect(!dev.failed);
++        printCensus(deck, if (lu) "device LU forced" else "default", hd.queries());
++    };
++}
++
++test "gpu-host: a circuit that does not fit the device fails an explicit cuda run, and fits again" {
++    // Oracle: the capacity, set below what the context allocates; a card
++    // out of memory fails `GpuContext.init` the same way (`.machine`).
++    hd.setCapacity(4 << 10);
++    defer hd.setCapacity(0);
++    const c0 = hd.census();
++    const small = try runDeck("op/device_bsim4.sp", true);
++    defer small.deinit();
++    try t.expect(small.failed);
++    try t.expect(hd.census().minus(c0).alloc_fails > 0);
++    hd.setCapacity(0);
++    const fits = try runDeck("op/device_bsim4.sp", true);
++    defer fits.deinit();
++    try t.expect(!fits.failed);
++}
++
++// ---- private ----
++
++/// One run's results: every completed query's samples back to back, and
++/// each query's sample count.
++const Run = struct {
++    data: []f64,
++    lens: []usize,
++    failed: bool,
++
++    fn deinit(self: Run) void {
++        t.allocator.free(self.data);
++        t.allocator.free(self.lens);
++    }
++};
++
++/// `deck` (under `corpus`) on the device path (`gpu`, an explicit `cuda`:
++/// no CPU fallback) or the host path. `ESPICE_LANES=0`: under an explicit
++/// GPU backend an operating point would otherwise run on the CPU workers
++/// beside GPU lanes (`Executor.prepareGpu`), and this suite tests the
++/// single-circuit device path.
++fn runDeck(deck: []const u8, gpu: bool) !Run {
++    try setEnv("ESPICE_LANES", "0");
++    var path_buf: [256]u8 = undefined;
++    const path = try std.fmt.bufPrint(&path_buf, corpus ++ "{s}", .{deck});
++    const p = try api.Problem.init(t.allocator, t.io, .{
++        .source = .{ .file = path },
++        .backend = .{ .backend = if (gpu) .cuda else .cpu },
++    });
++    defer p.deinit();
++    var failed = false;
++    p.run_all() catch |e| {
++        std.debug.print("gpu-host: {s} ({s}) failed: {s}\n", .{ deck, if (gpu) "device" else "host", @errorName(e) });
++        failed = true;
++    };
++    var data: std.ArrayList(f64) = .empty;
++    errdefer data.deinit(t.allocator);
++    var lens: std.ArrayList(usize) = .empty;
++    errdefer lens.deinit(t.allocator);
++    for (0..p.query_count()) |i| {
++        const id: api.QueryId = @fromBackingInt(@intCast(i));
++        if (!(try p.query_info(id)).requested) continue;
++        const r = p.result(id) catch continue;
++        try lens.append(t.allocator, r.data.len);
++        try data.appendSlice(t.allocator, r.data);
++    }
++    return .{ .data = try data.toOwnedSlice(t.allocator), .lens = try lens.toOwnedSlice(t.allocator), .failed = failed };
++}
++
++const Tolerance = struct { rtol: f64, atol: f64 };
++
++/// The tightest `rtol` and `atol` any column of `deck`'s
++/// `.expected.json` names.
++fn deckTolerance(deck: []const u8) !Tolerance {
++    var path_buf: [256]u8 = undefined;
++    const stem = deck[0 .. std.mem.lastIndexOfScalar(u8, deck, '.') orelse deck.len];
++    const path = try std.fmt.bufPrint(&path_buf, corpus ++ "{s}.expected.json", .{stem});
++    const text = try std.Io.Dir.cwd().readFileAlloc(t.io, path, t.allocator, .unlimited);
++    defer t.allocator.free(text);
++    var tol: Tolerance = .{ .rtol = std.math.inf(f64), .atol = std.math.inf(f64) };
++    inline for (.{ "rtol", "atol" }) |key| {
++        var at: usize = 0;
++        while (std.mem.indexOfPos(u8, text, at, "\"" ++ key ++ "\":")) |i| {
++            at = i + key.len + 3;
++            const rest = std.mem.trimStart(u8, text[at..], " ");
++            const end = std.mem.indexOfAny(u8, rest, ",}\n") orelse rest.len;
++            const v = std.fmt.parseFloat(f64, std.mem.trimEnd(u8, rest[0..end], " ")) catch continue;
++            @field(tol, key) = @min(@field(tol, key), v);
++        }
++    }
++    // A deck with no column tolerance compares bit for bit.
++    if (std.math.isInf(tol.rtol)) tol.rtol = 0;
++    if (std.math.isInf(tol.atol)) tol.atol = 0;
++    return tol;
++}
++
++fn printCensus(deck: []const u8, mode: []const u8, q: hd.Query) void {
++    const r = q.run;
++    const per = struct {
++        fn f(v: u64, n: u64) f64 {
++            return if (n == 0) 0 else @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(n));
++        }
++    }.f;
++    std.debug.print(
++        "gpu-host census: {s} ({s}): queries={d} newton evals={d} charge evals={d} steps={d}; setup up={d} down={d}; " ++
++            "run up={d} down={d} launches={d} graph launches={d} syncs={d} blocking={d}; context counted up={d} down={d}\n",
++        .{ deck, mode, q.queries, q.newton_evals, q.charge_evals, q.steps, q.setup.up, q.setup.down, r.up, r.down, r.launches, r.graph_launches, r.syncs, r.blocking, q.counted_up, q.counted_down },
++    );
++    std.debug.print(
++        "gpu-host census: {s} ({s}): per newton eval up={d:.1} down={d:.1} launches={d:.2} waits={d:.2}; per step up={d:.1} down={d:.1} launches={d:.2} waits={d:.2}\n",
++        .{ deck, mode, per(r.up, q.newton_evals), per(r.down, q.newton_evals), per(r.launches, q.newton_evals), per(r.waits(), q.newton_evals), per(r.up, q.steps), per(r.down, q.steps), per(r.launches, q.steps), per(r.waits(), q.steps) },
++    );
++}
++
++extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
++
++fn setEnv(name: [*:0]const u8, value: [*:0]const u8) !void {
++    if (setenv(name, value, 1) != 0) return error.SetEnvFailed;
++}
++
++test "gpu-host: two-device split census of a mesh and a chain factor" {
++    // Design data for dev/research/gpu-resident-and-multi-device.md stage 3,
++    // not a ratchet: the subtree plan's lanes as devices, its tail on
++    // device 0; what crosses between them per refactor and per solve.
++    const gpa = t.allocator;
++    inline for (.{ .{ "mesh 48x48", Shape.mesh }, .{ "chain 4000 + supply", Shape.chain } }) |c| {
++        var m = try Pattern.build(gpa, c[1]);
++        defer m.deinit(gpa);
++        var slv = try solver.direct.Solver.init(gpa, m.n, m.col_ptr, m.row_idx, null, .{});
++        defer slv.deinit();
++        try slv.factor(m.vals, .{});
++        const lu = slv.sparse() orelse return error.NotSparse;
++        const Plan = @typeInfo(@TypeOf(slv.sub)).optional.child;
++        var plan = (try Plan.init(gpa, lu, m.col_ptr, 2, .{ .min_speedup = 0, .spawn = 0 })) orelse {
++            // No cut leaves two independent subtrees: one device holds it all.
++            std.debug.print("gpu-host split: {s}: n={d} no independent subtrees below any cut (one component)\n", .{ c[0], m.n });
++            continue;
++        };
++        defer plan.deinit(gpa);
++        const s = try splitCensus(gpa, lu, &plan);
++        std.debug.print(
++            "gpu-host split: {s}: n={d} cut={d} phases={d} | refactor bytes 0->1={d} 1->0={d} | solve bytes forward={d} back={d} | device bytes 0={d} 1={d}\n",
++            .{ c[0], m.n, plan.cut, plan.phases(), s.refactor[0], s.refactor[1], s.forward, s.back, s.mem[0], s.mem[1] },
++        );
++        try t.expect(s.mem[0] > 0 and s.mem[1] > 0);
++    }
++}
++
++const solver = @import("solver");
++
++const Shape = enum { mesh, chain };
++
++/// A diagonally dominant matrix: a 5-point mesh, or a chain whose every
++/// node also couples to one supply node (chain_bsim4's shape).
++const Pattern = struct {
++    n: u32,
++    col_ptr: []u32,
++    row_idx: []u32,
++    vals: []f64,
++
++    fn build(gpa: std.mem.Allocator, shape: Shape) !Pattern {
++        const k: u32 = 48;
++        const n: u32 = if (shape == .mesh) k * k else 4001;
++        var cp: std.ArrayList(u32) = .empty;
++        errdefer cp.deinit(gpa);
++        var ri: std.ArrayList(u32) = .empty;
++        errdefer ri.deinit(gpa);
++        var v: std.ArrayList(f64) = .empty;
++        errdefer v.deinit(gpa);
++        try cp.append(gpa, 0);
++        for (0..n) |j| {
++            var rows: [5]u32 = undefined;
++            var nr: usize = 0;
++            const jj: u32 = @intCast(j);
++            if (shape == .chain and jj + 1 == n) {
++                // The supply column couples to every node.
++                for (0..n) |i| {
++                    try ri.append(gpa, @intCast(i));
++                    try v.append(gpa, if (i == j) 4.0 * @as(f64, @floatFromInt(n)) else -1);
++                }
++                try cp.append(gpa, @intCast(ri.items.len));
++                continue;
++            }
++            const cand: [5]?u32 = if (shape == .mesh) .{
++                if (jj >= k) jj - k else null,
++                if (jj % k > 0) jj - 1 else null,
++                jj,
++                if (jj % k + 1 < k) jj + 1 else null,
++                if (jj + k < n) jj + k else null,
++            } else .{
++                if (jj > 0) jj - 1 else null,
++                jj,
++                if (jj + 2 < n) jj + 1 else null,
++                n - 1,
++                null,
++            };
++            for (cand) |c| if (c) |i| {
++                rows[nr] = i;
++                nr += 1;
++            };
++            for (rows[0..nr]) |i| {
++                try ri.append(gpa, i);
++                try v.append(gpa, if (i == jj) 6 else -1);
++            }
++            try cp.append(gpa, @intCast(ri.items.len));
++        }
++        return .{ .n = n, .col_ptr = try cp.toOwnedSlice(gpa), .row_idx = try ri.toOwnedSlice(gpa), .vals = try v.toOwnedSlice(gpa) };
++    }
++
++    fn deinit(self: *Pattern, gpa: std.mem.Allocator) void {
++        gpa.free(self.col_ptr);
++        gpa.free(self.row_idx);
++        gpa.free(self.vals);
++    }
++};
++
++const Split = struct { refactor: [2]u64, forward: u64, back: u64, mem: [2]u64 };
++
++/// Lane l of every phase on device l, the tail on device 0. A refactor
++/// sends each foreign L column a step reads once (its values and the
++/// pivot); the forward solve one partial sum per foreign row an L column
++/// updates; the back solve one solution entry per foreign row a U column
++/// reads. A device holds its columns' values (8 B) and row indices (4 B).
++fn splitCensus(gpa: std.mem.Allocator, lu: anytype, plan: anytype) !Split {
++    const n = lu.n;
++    const owner = try gpa.alloc(u8, n);
++    defer gpa.free(owner);
++    @memset(owner, 0);
++    for (0..plan.phases()) |p| for (0..plan.width) |l| {
++        const i = p * plan.width + l;
++        for (plan.steps[plan.lane_ptr[i]..plan.lane_ptr[i + 1]]) |k| owner[k] = @intCast(@min(l, 1));
++    };
++    var s: Split = .{ .refactor = .{ 0, 0 }, .forward = 0, .back = 0, .mem = .{ 0, 0 } };
++    // (device, step) pairs already counted.
++    const sent = try gpa.alloc([2]bool, n);
++    defer gpa.free(sent);
++    @memset(sent, .{ false, false });
++    for (0..n) |k| {
++        const d = owner[k];
++        const nl = lu.lp[k + 1] - lu.lp[k];
++        const nu = lu.up[k + 1] - lu.up[k];
++        s.mem[d] += @as(u64, nl + nu + 1) * 12;
++        for (lu.ui.items[lu.up[k]..lu.up[k + 1]]) |i| if (owner[i] != d and !sent[i][d]) {
++            sent[i][d] = true;
++            s.refactor[owner[i]] += @as(u64, lu.lp[i + 1] - lu.lp[i] + 1) * 8;
++        };
++    }
++    @memset(sent, .{ false, false });
++    for (0..n) |k| for (lu.li.items[lu.lp[k]..lu.lp[k + 1]]) |j| if (owner[j] != owner[k] and !sent[j][owner[k]]) {
++        sent[j][owner[k]] = true;
++        s.forward += 8;
++    };
++    @memset(sent, .{ false, false });
++    for (0..n) |k| for (lu.ui.items[lu.up[k]..lu.up[k + 1]]) |i| if (owner[i] != owner[k] and !sent[k][owner[i]]) {
++        sent[k][owner[i]] = true;
++        s.back += 8;
++    };
++    return s;
++}
+-- 
+2.43.0
+

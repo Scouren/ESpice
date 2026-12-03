@@ -1,0 +1,627 @@
+From 342fa726860a8c98e66c4e7f866dc453b09068b5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 03:51:22 +0000
+Subject: [PATCH 3/5] solver: lu-tables tests, every dmap form bitwise against
+ refactorColumns + solve
+
+200 seeded random patterns, the kernel tests' circuit, an RC mesh with
+rails and a dense trailing block, voids and planted pivot failures, on 1
+and 4 host threads; the table census and its 4x / 1 B per flop ratchet; an
+off-by-one run length must fail the oracle.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ src/solver/lu_tables_tests.zig | 579 +++++++++++++++++++++++++++++++++
+ src/solver/tests.zig           |   3 +-
+ 2 files changed, 581 insertions(+), 1 deletion(-)
+ create mode 100644 src/solver/lu_tables_tests.zig
+
+diff --git a/src/solver/lu_tables_tests.zig b/src/solver/lu_tables_tests.zig
+new file mode 100644
+index 0000000..7274548
+--- /dev/null
++++ b/src/solver/lu_tables_tests.zig
+@@ -0,0 +1,579 @@
++//! The device LU's table forms (kernels/lu_tables.zig) against their
++//! oracle, `refactorColumns` plus `solve`, bitwise: factors, solution and
++//! the failing step, with the kernel bodies on host threads (1 and 4, the
++//! block scratch and in-place columns), for today's u16 and u32 `dmap` and
++//! the run form. Also the table census of dev/research/gpu-lu-memory.md:
++//! the bytes of every table the device LU uploads, measured on the kernel
++//! tests' circuit, a 200 x 200 RC mesh with supply rails and a dense
++//! trailing block, with its ratchet (the run form cuts the table bytes at
++//! least 4x and below one byte per multiply-add there).
++//! Every test name starts `lu-tables:`.
++//!
++//! Contents: tests only.
++
++const std = @import("std");
++const testing = std.testing;
++const SparseLu = @import("sparse_lu.zig").SparseLu;
++const K = @import("kernels/lu.zig");
++const lu_tables = @import("kernels/lu_tables.zig");
++const order = @import("order.zig");
++
++// ---- tests ----
++
++/// A test matrix: CSC pattern, the engine's column order, and each
++/// unknown's role (0 plain, 1 branch: a structural zero diagonal and one
++/// ±1 coupling, 2 void: every entry of its row and column zero).
++const Case = struct {
++    n: u32,
++    col_ptr: []u32,
++    row_idx: []u32,
++    q: []u32,
++    role: []u8,
++
++    fn deinit(c: *Case, gpa: std.mem.Allocator) void {
++        gpa.free(c.col_ptr);
++        gpa.free(c.row_idx);
++        gpa.free(c.q);
++        gpa.free(c.role);
++    }
++};
++
++/// Pattern under construction: (column, row) keys, then sorted and
++/// deduplicated into CSC with a full structural diagonal.
++const Edges = struct {
++    keys: std.ArrayList(u64) = .empty,
++
++    fn add(e: *Edges, gpa: std.mem.Allocator, i: u32, j: u32) !void {
++        try e.keys.append(gpa, @as(u64, j) << 32 | i);
++    }
++
++    fn both(e: *Edges, gpa: std.mem.Allocator, i: u32, j: u32) !void {
++        try e.add(gpa, i, j);
++        try e.add(gpa, j, i);
++    }
++
++    /// Takes `role` (n entries); frees the keys.
++    fn finish(e: *Edges, gpa: std.mem.Allocator, n: u32, role: []u8) !Case {
++        defer e.keys.deinit(gpa);
++        errdefer gpa.free(role);
++        for (0..n) |j| try e.add(gpa, @intCast(j), @intCast(j));
++        std.mem.sort(u64, e.keys.items, {}, std.sort.asc(u64));
++        const col_ptr = try gpa.alloc(u32, n + 1);
++        errdefer gpa.free(col_ptr);
++        var rows: std.ArrayList(u32) = .empty;
++        errdefer rows.deinit(gpa);
++        @memset(col_ptr, 0);
++        var last: u64 = std.math.maxInt(u64);
++        for (e.keys.items) |key| {
++            if (key == last) continue;
++            last = key;
++            try rows.append(gpa, @truncate(key));
++            col_ptr[(key >> 32) + 1] += 1;
++        }
++        for (0..n) |j| col_ptr[j + 1] += col_ptr[j];
++        const row_idx = try rows.toOwnedSlice(gpa);
++        errdefer gpa.free(row_idx);
++        const q = try gpa.alloc(u32, n);
++        errdefer gpa.free(q);
++        const ws_buf = try gpa.alloc(u32, order.wsSize(n, col_ptr[n]));
++        defer gpa.free(ws_buf);
++        var ws = order.Ws.init(ws_buf);
++        try order.order(n, col_ptr, row_idx, q, &ws);
++        return .{ .n = n, .col_ptr = col_ptr, .row_idx = row_idx, .q = q, .role = role };
++    }
++};
++
++/// Counts in a `Dform.runs` stream, walked per U entry; asserts each
++/// column's records end where the next column's start.
++const RunStats = struct {
++    run_updates: u64 = 0,
++    index_updates: u64 = 0,
++    runs: u64 = 0,
++    /// Flops of the updates stored as slot lists.
++    index_flops: u64 = 0,
++
++    fn of(lu: *const SparseLu, tb: K.Tables) RunStats {
++        const t = tb.tab;
++        const packed_ = t.dform == @intFromEnum(K.Dform.runs16);
++        std.debug.assert(packed_ or t.dform == @intFromEnum(K.Dform.runs));
++        var s: RunStats = .{};
++        for (0..t.n) |k| {
++            var d = tb.idx[t.dcol + k];
++            for (lu.up[k]..lu.up[k + 1]) |p| {
++                const h = tb.idx[t.dmap + d];
++                if (packed_) {
++                    s.run_updates += 1;
++                    s.runs += h & 0xFFFF;
++                    d += 1 + (h & 0xFFFF);
++                } else if (h & K.run_bit != 0) {
++                    s.run_updates += 1;
++                    s.runs += h & ~K.run_bit;
++                    d += 2 + 2 * (h & ~K.run_bit);
++                } else {
++                    s.index_updates += 1;
++                    s.index_flops += tb.idx[t.ulen + p];
++                    d += 2 + tb.idx[t.ulen + p];
++                }
++            }
++            std.debug.assert(d == tb.idx[t.dcol + k + 1]);
++        }
++        return s;
++    }
++};
++
++/// What the device LU uploads for one epoch, by table, in bytes (the
++/// census of dev/research/gpu-lu-memory.md).
++const Census = struct {
++    n: u32,
++    nnz_a: u64,
++    /// L and U off the diagonal plus the n pivots.
++    nnz_lu: u64,
++    flops: u64,
++    dmap: u64,
++    /// coff .. wlev: the refactor's per-column and per-entry structure.
++    refactor: u64,
++    /// lev_ptr .. g_u.
++    gather: u64,
++    /// li .. tu_slot: the solves' schedules and row lists.
++    solve: u64,
++    values: u64,
++    sync: u64,
++    /// Per-iteration buffers (`GpuLu.init`): A, rhs, y, dx.
++    iter: u64,
++
++    fn of(lu: *const SparseLu, col_ptr: []const u32, tb: K.Tables) Census {
++        const t = tb.tab;
++        var flops: u64 = 0;
++        for (lu.ui.items) |i| flops += lu.lp[i + 1] - lu.lp[i];
++        var c: Census = .{
++            .n = t.n,
++            .nnz_a = col_ptr[t.n],
++            .nnz_lu = @as(u64, lu.lp[t.n]) + lu.up[t.n] + t.n,
++            .flops = flops,
++            .dmap = 0,
++            .refactor = 0,
++            .gather = 0,
++            .solve = 0,
++            .values = @as(u64, t.n_val) * 8,
++            .sync = @as(u64, t.syncLen()) * 4,
++            .iter = 8 * @as(u64, col_ptr[t.n]) + 24 * @as(u64, t.n),
++        };
++        for (tb.lens, 0..) |len, i| {
++            const bytes = 4 * len;
++            if (i == 0) c.dmap += bytes else if (i < 13) c.refactor += bytes else if (i < 18) c.gather += bytes else c.solve += bytes;
++        }
++        // Offsets wrap past u32 only in a dry count.
++        std.debug.assert(@as(u32, @truncate((c.dmap + c.refactor + c.gather + c.solve) / 4)) == t.n_idx);
++        return c;
++    }
++
++    /// Index buffer plus sync: every table but the values.
++    fn tables(c: Census) u64 {
++        return c.dmap + c.refactor + c.gather + c.solve + c.sync;
++    }
++
++    fn print(c: Census, name: []const u8, form: []const u8) void {
++        std.debug.print("lu-tables census {s} {s}: n={d} nnzA={d} nnzLU={d} F={d} dmap={d} refactor={d} gather={d} solve={d} sync={d} tables={d} values={d} iter={d} device={d} tableB/flop={d:.3} tableB/nnzLU={d:.2}\n", .{
++            name,                                                                        form,    c.n,     c.nnz_a,      c.nnz_lu, c.flops, c.dmap, c.refactor, c.gather, c.solve, c.sync, c.tables(), c.values, c.iter,
++            c.tables() + c.values + c.iter, ratio(c.tables(), c.flops), ratio(c.tables(), c.nnz_lu),
++        });
++    }
++
++    fn ratio(a: u64, b: u64) f64 {
++        return @as(f64, @floatFromInt(a)) / @as(f64, @floatFromInt(@max(b, 1)));
++    }
++};
++
++/// Random sparse couplings at `density` among the plain unknowns, a dense
++/// block over the last `dense` of them, `branches` branch unknowns and
++/// `voids` void ones (each tied to a plain unknown).
++fn random(gpa: std.mem.Allocator, r: std.Random, plain: u32, density: f64, dense: u32, branches: u32, voids: u32) !Case {
++    const n = plain + branches + voids;
++    var e: Edges = .{};
++    errdefer e.keys.deinit(gpa);
++    const role = try gpa.alloc(u8, n);
++    errdefer gpa.free(role);
++    @memset(role[0..plain], 0);
++    @memset(role[plain..][0..branches], 1);
++    @memset(role[plain + branches ..], 2);
++    for (0..plain) |j| for (0..plain) |i| {
++        const in_block = i >= plain - dense and j >= plain - dense;
++        if (i != j and (in_block or r.float(f64) < density)) try e.add(gpa, @intCast(i), @intCast(j));
++    };
++    // Distinct partners: two branches on one unknown would be singular.
++    for (plain..plain + branches, 0..) |b, i| try e.both(gpa, @intCast(b), @intCast((3 * i + 1) % plain));
++    for (plain + branches..n) |v| try e.both(gpa, @intCast(v), r.uintLessThan(u32, plain));
++    return e.finish(gpa, n, role);
++}
++
++/// A side x side 5-point grid (RC mesh) and `supplies` rails, each tapping
++/// every `tap`-th grid node from its own offset.
++fn mesh(gpa: std.mem.Allocator, side: u32, supplies: u32, tap: u32) !Case {
++    const g = side * side;
++    const n = g + supplies;
++    var e: Edges = .{};
++    errdefer e.keys.deinit(gpa);
++    for (0..side) |y| for (0..side) |x| {
++        const v: u32 = @intCast(y * side + x);
++        if (x + 1 < side) try e.both(gpa, v, v + 1);
++        if (y + 1 < side) try e.both(gpa, v, v + side);
++    };
++    for (0..supplies) |s| {
++        var v: u32 = @intCast(s * 7 % tap);
++        while (v < g) : (v += tap) try e.both(gpa, g + @as(u32, @intCast(s)), v);
++    }
++    const role = try gpa.alloc(u8, n);
++    @memset(role, 0);
++    return e.finish(gpa, n, role);
++}
++
++/// A chain of `head` unknowns, each tied to one of a fully coupled block
++/// of `m`: the block orders last and factors as a dense trailing block.
++fn denseTail(gpa: std.mem.Allocator, head: u32, m: u32) !Case {
++    const n = head + m;
++    var e: Edges = .{};
++    errdefer e.keys.deinit(gpa);
++    for (0..head) |i| {
++        if (i + 1 < head) try e.both(gpa, @intCast(i), @intCast(i + 1));
++        try e.both(gpa, @intCast(i), head + @as(u32, @intCast(i % m)));
++    }
++    for (head..n) |j| for (head..n) |i| if (i != j) try e.add(gpa, @intCast(i), @intCast(j));
++    const role = try gpa.alloc(u8, n);
++    @memset(role, 0);
++    return e.finish(gpa, n, role);
++}
++
++/// The kernel tests' circuit shape (tests.zig `LuKernelTests.circuit`):
++/// clusters of 6, a rail on two in three unknowns, and a void unknown.
++fn circuit(gpa: std.mem.Allocator, n: u32, seed: u64) !Case {
++    var rng = std.Random.DefaultPrng.init(seed);
++    const r = rng.random();
++    var e: Edges = .{};
++    errdefer e.keys.deinit(gpa);
++    const v = n - 1;
++    const rail = n - 2;
++    for (0..n - 1) |j| for (0..2) |_| {
++        const i = @min(@as(u32, @intCast(j / 6 * 6)) + r.uintLessThan(u32, 6), n - 3);
++        try e.both(gpa, i, @intCast(j));
++    };
++    for (0..n - 1) |j| if (j % 3 != 0) try e.both(gpa, rail, @intCast(j));
++    try e.both(gpa, 3, v);
++    const role = try gpa.alloc(u8, n);
++    @memset(role, 0);
++    role[v] = 2;
++    return e.finish(gpa, n, role);
++}
++
++/// Values for `c`: off-diagonals in [-0.5, 0.5), each plain diagonal past
++/// its column's off-diagonal sum, a branch's couplings ±1 over a zero
++/// diagonal, a void unknown's row and column zero.
++fn values(c: Case, r: std.Random, vals: []f64) void {
++    for (0..c.n) |j| {
++        var sum: f64 = 0;
++        var diag: ?usize = null;
++        for (c.col_ptr[j]..c.col_ptr[j + 1]) |p| {
++            const i = c.row_idx[p];
++            vals[p] = if (c.role[i] == 2 or c.role[j] == 2) 0 else if (c.role[i] == 1 or c.role[j] == 1) (if (i == j) 0 else if (i < j) 1 else -1) else r.float(f64) - 0.5;
++            if (i == j) diag = p else sum += @abs(vals[p]);
++        }
++        if (c.role[j] == 0) vals[diag.?] = sum + 0.5 + r.float(f64);
++    }
++}
++
++/// Multiplies by 1e20 the A entries below the pivot of the first plain,
++/// unscaled step from `from` on that has one, so that step fails the
++/// growth limit; returns it, or null when none has.
++fn plantFailure(c: Case, lu: *const SparseLu, vals: []f64, from: u32) ?u32 {
++    var k = from;
++    while (k < c.n) : (k += 1) {
++        if (lu.void_col[k] or lu.scaled_pivot[k]) continue;
++        var hit = false;
++        for (c.col_ptr[c.q[k]]..c.col_ptr[c.q[k] + 1]) |p| if (lu.prow[p] > k and vals[p] != 0) {
++            vals[p] *= 1e20;
++            hit = true;
++        };
++        if (hit) return k;
++    }
++    return null;
++}
++
++/// Refactors `vals` with the oracle and with the kernels on `tb`; true
++/// when every run fails at the same step as the oracle (`expect_fail` when
++/// given) or agrees with it bitwise: each step below the failing one, and
++/// dx when none fails.
++fn matches(gpa: std.mem.Allocator, lu: *SparseLu, c: Case, tb: K.Tables, vals: []const f64, rhs: []const f64, stamp: *u32, expect_fail: ?u32) !bool {
++    const n = c.n;
++    const t = tb.tab;
++    const val = try gpa.alloc(f64, t.n_val);
++    defer gpa.free(val);
++    const y = try gpa.alloc(f64, n);
++    defer gpa.free(y);
++    const dx = try gpa.alloc(f64, n);
++    defer gpa.free(dx);
++    const sync = try gpa.alloc(u32, t.syncLen());
++    defer gpa.free(sync);
++    @memset(sync, 0);
++    const ok = if (SparseLu.test_access.refactorColumns(lu, c.col_ptr, vals, t.growth)) |_| true else |_| false;
++    const ref = try gpa.alloc(f64, n);
++    defer gpa.free(ref);
++    for (ref, rhs) |*o, b| o.* = -b;
++    if (ok) lu.solve(ref, ref);
++    var good = true;
++    inline for (.{ .{ K.col_max, 1 }, .{ K.col_max, 4 }, .{ 0, 4 } }) |run| {
++        stamp.* += 1;
++        const fail = try K.test_access.runHostCap(run[0], t, .{ .idx = tb.idx, .val = val, .a = vals, .rhs = rhs, .y = y, .dx = dx, .sync = sync }, stamp.*, run[1]);
++        if (ok != (fail == null)) good = false;
++        if (expect_fail) |k| if (fail != k) {
++            good = false;
++        };
++        const nu = lu.ui.items.len;
++        for (0..fail orelse n) |k| {
++            const base = tb.idx[t.coff + k];
++            const nuk = lu.up[k + 1] - lu.up[k];
++            var same = bits(lu.udiag[k]) == bits(val[base + nuk]);
++            for (lu.up[k]..lu.up[k + 1]) |p| same = same and bits(lu.ux.items[p]) == bits(val[K.slotU(tb.rank, base, p, lu.up[k])]);
++            for (lu.lp[k]..lu.lp[k + 1]) |q| same = same and bits(lu.lx.items[q]) == bits(val[K.slotL(tb.rank, nu, base, nuk, q, lu.lp[k])]);
++            if (!same) {
++                good = false;
++                break;
++            }
++        }
++        if (ok and fail == null and !std.mem.eql(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(dx))) good = false;
++    }
++    return good;
++}
++
++fn bits(x: f64) u64 {
++    return @bitCast(x);
++}
++
++/// Random right-hand side with exact zeros and negative zeros.
++fn fillRhs(r: std.Random, rhs: []f64) void {
++    for (rhs, 0..) |*x, i| x.* = switch (i % 5) {
++        0 => 0,
++        1 => -0.0,
++        else => r.float(f64) - 0.5, // else: three in five entries are random
++    };
++}
++
++/// Factors `c` at fresh values into `lu` (initialized here; caller frees).
++fn factorCase(gpa: std.mem.Allocator, c: Case, r: std.Random, vals: []f64) !SparseLu {
++    var lu = try SparseLu.init(gpa, c.n, c.col_ptr, c.q);
++    errdefer lu.deinit(gpa);
++    values(c, r, vals);
++    try lu.factor(gpa, c.col_ptr, c.row_idx, vals, 1e-3);
++    return lu;
++}
++
++/// L1 on one table form: `rounds` value sets, then one with a failure
++/// planted from step `n / 2` on (when some step has an entry below its
++/// pivot), each against the oracle on 1 and 4 threads.
++fn checkForm(gpa: std.mem.Allocator, lu: *SparseLu, c: Case, opt: lu_tables.Options, r: std.Random, rounds: u32) !void {
++    var tb = try K.build(gpa, lu, c.col_ptr, 1e-12, opt);
++    defer tb.deinit(gpa);
++    const vals = try gpa.alloc(f64, c.col_ptr[c.n]);
++    defer gpa.free(vals);
++    const rhs = try gpa.alloc(f64, c.n);
++    defer gpa.free(rhs);
++    var stamp: u32 = 0;
++    for (0..rounds + 1) |round| {
++        values(c, r, vals);
++        fillRhs(r, rhs);
++        const planted = if (round == rounds) plantFailure(c, lu, vals, c.n / 2) else null;
++        if (round == rounds and planted == null) break;
++        try testing.expect(try matches(gpa, lu, c, tb, vals, rhs, &stamp, planted));
++    }
++}
++
++/// The census of `lu` under today's default form (counted with `dry`, and
++/// equal to the built tables when `built`), and under the run form; the
++/// run form's stream statistics printed with it. Returns both.
++fn censusPair(gpa: std.mem.Allocator, lu: *SparseLu, col_ptr: []const u32, name: []const u8, built: bool) ![2]Census {
++    var dry = try K.build(gpa, lu, col_ptr, 1e-12, .{ .dry = true });
++    defer dry.deinit(gpa);
++    try testing.expect(dry.tab.dform <= @intFromEnum(K.Dform.narrow));
++    if (built) {
++        var real = try K.build(gpa, lu, col_ptr, 1e-12, .{});
++        defer real.deinit(gpa);
++        try testing.expectEqual(real.tab, dry.tab);
++        try testing.expectEqual(real.lens, dry.lens);
++    }
++    var runs = try K.build(gpa, lu, col_ptr, 1e-12, .{ .runs = true });
++    defer runs.deinit(gpa);
++    const old = Census.of(lu, col_ptr, dry);
++    const new = Census.of(lu, col_ptr, runs);
++    old.print(name, if (dry.tab.dform == @intFromEnum(K.Dform.narrow)) "u16" else "u32");
++    new.print(name, if (runs.tab.dform == @intFromEnum(K.Dform.runs16)) "runs16" else "runs");
++    const s = RunStats.of(lu, runs);
++    std.debug.print("lu-tables census {s} runs: run_updates={d} index_updates={d} runs={d} index_flops={d}\n", .{ name, s.run_updates, s.index_updates, s.runs, s.index_flops });
++    return .{ old, new };
++}
++
++
++/// Shortens the first run of two or more slots (not the discard's) in a
++/// run-form `tb` by one: the off-by-one the bitwise oracle must catch.
++/// Returns whether it found one.
++fn shortenFirstRun(lu: *const SparseLu, tb: K.Tables) bool {
++    const t = tb.tab;
++    const packed_ = t.dform == @intFromEnum(K.Dform.runs16);
++    for (0..t.n) |k| {
++        var d = tb.idx[t.dcol + k];
++        for (lu.up[k]..lu.up[k + 1]) |p| {
++            const h = tb.idx[d];
++            if (packed_) {
++                for (tb.idx[d + 1 ..][0 .. h & 0xFFFF]) |*w| if (w.* & 0xFFFF >= 2 and w.* >> 16 != K.narrow_discard) {
++                    w.* -= 1;
++                    return true;
++                };
++                d += 1 + (h & 0xFFFF);
++            } else if (h & K.run_bit == 0) {
++                d += 2 + tb.idx[t.ulen + p];
++            } else {
++                for (0..h & ~K.run_bit) |j| {
++                    const len = &tb.idx[d + 3 + 2 * j];
++                    if (len.* >= 2 and tb.idx[d + 2 + 2 * j] != t.discard) {
++                        len.* -= 1;
++                        return true;
++                    }
++                }
++                d += 2 + 2 * (h & ~K.run_bit);
++            }
++        }
++    }
++    return false;
++}
++
++test "lu-tables: 200 seeded random patterns, every form bitwise refactorColumns + solve" {
++    const gpa = testing.allocator;
++    var rng = std.Random.DefaultPrng.init(0x7AB1E5);
++    const r = rng.random();
++    var total: RunStats = .{};
++    for (0..200) |seed| {
++        const plain = 8 + r.uintLessThan(u32, 100);
++        const dense = if (seed % 3 == 0) r.uintLessThan(u32, plain / 2) else 0;
++        var c = try random(gpa, r, plain, 0.01 + 0.1 * r.float(f64), dense, r.uintLessThan(u32, 4), r.uintLessThan(u32, 3));
++        defer c.deinit(gpa);
++        const vals = try gpa.alloc(f64, c.col_ptr[c.n]);
++        defer gpa.free(vals);
++        var lu = try factorCase(gpa, c, r, vals);
++        defer lu.deinit(gpa);
++        inline for (.{ lu_tables.Options{}, lu_tables.Options{ .dmap16 = false }, lu_tables.Options{ .runs = true }, lu_tables.Options{ .runs = true, .dmap16 = false } }) |opt| {
++            try checkForm(gpa, &lu, c, opt, r, 1);
++        }
++        var tb = try K.build(gpa, &lu, c.col_ptr, 1e-12, .{ .runs = true, .dmap16 = false });
++        defer tb.deinit(gpa);
++        try testing.expectEqual(@intFromEnum(K.Dform.runs), tb.tab.dform);
++        const s = RunStats.of(&lu, tb);
++        total.run_updates += s.run_updates;
++        total.index_updates += s.index_updates;
++    }
++    // Both records occur: the per-update choice is exercised.
++    try testing.expect(total.run_updates > 0 and total.index_updates > 0);
++}
++
++test "lu-tables: the kernel tests' circuit, every form bitwise, and the automatic rule keeps its bytes" {
++    const gpa = testing.allocator;
++    var c = try circuit(gpa, 300, 0x11C0);
++    defer c.deinit(gpa);
++    const vals = try gpa.alloc(f64, c.col_ptr[c.n]);
++    defer gpa.free(vals);
++    var rng = std.Random.DefaultPrng.init(0x5EED);
++    const r = rng.random();
++    var lu = try factorCase(gpa, c, r, vals);
++    defer lu.deinit(gpa);
++    try testing.expect(std.mem.indexOfScalar(bool, lu.void_col, true) != null);
++    inline for (.{ lu_tables.Options{}, lu_tables.Options{ .dmap16 = false }, lu_tables.Options{ .runs = true }, lu_tables.Options{ .runs = true, .dmap16 = false } }) |opt| {
++        try checkForm(gpa, &lu, c, opt, r, 3);
++    }
++    // `GpuLu.upload` takes today's form wherever it fits: these bytes.
++    const pair = try censusPair(gpa, &lu, c.col_ptr, "circuit300", true);
++    _ = pair;
++}
++
++test "lu-tables: RC mesh with supply rails, bitwise, and the run form's table bytes" {
++    const gpa = testing.allocator;
++    var c = try mesh(gpa, 200, 32, 25);
++    defer c.deinit(gpa);
++    const vals = try gpa.alloc(f64, c.col_ptr[c.n]);
++    defer gpa.free(vals);
++    var rng = std.Random.DefaultPrng.init(0x3E54);
++    const r = rng.random();
++    var lu = try factorCase(gpa, c, r, vals);
++    defer lu.deinit(gpa);
++    const pair = try censusPair(gpa, &lu, c.col_ptr, "mesh200+32", true);
++    // L2: the run form at least 4x smaller and under a byte per flop.
++    try testing.expect(pair[0].tables() >= 4 * pair[1].tables());
++    try testing.expect(pair[1].tables() < pair[1].flops);
++    try checkForm(gpa, &lu, c, .{}, r, 1);
++    try checkForm(gpa, &lu, c, .{ .runs = true }, r, 1);
++    try checkForm(gpa, &lu, c, .{ .runs = true, .dmap16 = false }, r, 1);
++}
++
++test "lu-tables: dense trailing block, bitwise at 600 columns, table bytes at 1500" {
++    const gpa = testing.allocator;
++    var rng = std.Random.DefaultPrng.init(0xDE45E);
++    const r = rng.random();
++    {
++        var c = try denseTail(gpa, 2000, 600);
++        defer c.deinit(gpa);
++        const vals = try gpa.alloc(f64, c.col_ptr[c.n]);
++        defer gpa.free(vals);
++        var lu = try factorCase(gpa, c, r, vals);
++        defer lu.deinit(gpa);
++        try checkForm(gpa, &lu, c, .{}, r, 1);
++        try checkForm(gpa, &lu, c, .{ .runs = true }, r, 1);
++    }
++    var c = try denseTail(gpa, 5000, 1500);
++    defer c.deinit(gpa);
++    const vals = try gpa.alloc(f64, c.col_ptr[c.n]);
++    defer gpa.free(vals);
++    var lu = try factorCase(gpa, c, r, vals);
++    defer lu.deinit(gpa);
++    // Today's tables here are F/2 words: counted, not built.
++    const pair = try censusPair(gpa, &lu, c.col_ptr, "dense1500", false);
++    try testing.expect(pair[0].tables() >= 4 * pair[1].tables());
++    try testing.expect(pair[1].tables() < pair[1].flops);
++}
++
++test "lu-tables: a run length off by one fails the bitwise oracle" {
++    const gpa = testing.allocator;
++    var c = try denseTail(gpa, 200, 80);
++    defer c.deinit(gpa);
++    const vals = try gpa.alloc(f64, c.col_ptr[c.n]);
++    defer gpa.free(vals);
++    var rng = std.Random.DefaultPrng.init(0x0FF1);
++    const r = rng.random();
++    var lu = try factorCase(gpa, c, r, vals);
++    defer lu.deinit(gpa);
++    const rhs = try gpa.alloc(f64, c.n);
++    defer gpa.free(rhs);
++    fillRhs(r, rhs);
++    values(c, r, vals);
++    var stamp: u32 = 0;
++    for ([_]bool{ true, false }) |narrow| {
++        var tb = try K.build(gpa, &lu, c.col_ptr, 1e-12, .{ .runs = true, .dmap16 = narrow });
++        defer tb.deinit(gpa);
++        try testing.expect(try matches(gpa, &lu, c, tb, vals, rhs, &stamp, null));
++        try testing.expect(shortenFirstRun(&lu, tb));
++        try testing.expect(!try matches(gpa, &lu, c, tb, vals, rhs, &stamp, null));
++    }
++}
++
++test "lu-tables: the run and dry builds release storage on every allocation failure" {
++    const gpa = testing.allocator;
++    var c = try circuit(gpa, 120, 0x11C3);
++    defer c.deinit(gpa);
++    const vals = try gpa.alloc(f64, c.col_ptr[c.n]);
++    defer gpa.free(vals);
++    var rng = std.Random.DefaultPrng.init(0x11C4);
++    var lu = try factorCase(gpa, c, rng.random(), vals);
++    defer lu.deinit(gpa);
++    try testing.checkAllAllocationFailures(@import("core").testing.fixed_growth, struct {
++        fn run(a: std.mem.Allocator, f: *const SparseLu, cp: []const u32) !void {
++            var tb = try K.build(a, f, cp, 1e-12, .{ .tail = f.n - 16, .runs = true });
++            tb.deinit(a);
++            var dry = try K.build(a, f, cp, 1e-12, .{ .dry = true });
++            dry.deinit(a);
++        }
++    }.run, .{ &lu, c.col_ptr });
++}
+diff --git a/src/solver/tests.zig b/src/solver/tests.zig
+index 2beee69..cc4b286 100644
+--- a/src/solver/tests.zig
++++ b/src/solver/tests.zig
+@@ -3603,7 +3603,7 @@ const LuKernelTests = struct {
+         for ([_]?u32{ null, c.n / 2, 0, null }, 0..) |tail, run| {
+             var tb = try K.build(gpa, &lu, c.col_ptr, 1e-12, .{ .tail = tail, .dmap16 = run != 3 });
+             defer tb.deinit(gpa);
+-            try testing.expectEqual(@intFromBool(run != 3), tb.tab.dmap16);
++            try testing.expectEqual(@intFromEnum(if (run != 3) K.Dform.narrow else K.Dform.wide), tb.tab.dform);
+             // Some column (the rail's) took the gather form, not all of them.
+             const wlev = tb.idx[tb.tab.wlev..][0 .. c.n + 1];
+             var gathered: u32 = 0;
+@@ -3738,5 +3738,6 @@ test {
+     _ = PivotTests;
+     _ = SparseTests;
+     _ = TridiagTests;
++    _ = @import("lu_tables_tests.zig");
+     _ = @import("residual_tests.zig");
+ }
+-- 
+2.43.0
+

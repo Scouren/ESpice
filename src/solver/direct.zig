@@ -87,6 +87,10 @@ pub const Knobs = struct {
     /// `ESPICE_PERF`: the levers under evaluation; all off is the shipped
     /// path.
     perf: Levers = .{},
+    /// `ESPICE_ND_ORDER`: nested dissection is a candidate order per block
+    /// of the LU, kept only where it predicts no more fill and at least an
+    /// eighth fewer flops (`order.Options.nd = .select`).
+    nd_order: bool = false,
 };
 
 /// Every way building a solver fails; nothing is left allocated after it.
@@ -372,7 +376,7 @@ pub const Solver = struct {
         if (self.q.len == 0) {
             const q = try gpa.alloc(u32, n);
             errdefer gpa.free(q);
-            try order_mod.order(n, self.col_ptr, self.row_idx, q, &ws);
+            try order_mod.orderWith(n, self.col_ptr, self.row_idx, q, &ws, .{ .nd = if (self.knobs.nd_order) .select else .off });
             self.q = q;
         }
         assert(self.q.len == n);

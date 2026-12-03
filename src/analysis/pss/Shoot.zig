@@ -7,12 +7,22 @@
 //! recurrence (`Mono.zig`), a dense finite-difference Jacobian below
 //! `krylov_threshold` unknowns, or JFNK GMRES. Pinned once `init` ran:
 //! `sc` and `krylov` are reached by pointer.
+//!
+//! A circuit with a digital engine (`Batch.digital`) starts every period
+//! from the device state saved at `init` (`Companion.start`): a committed
+//! digital time cannot move back, and only that start keeps every period's
+//! digital events where the first period had them. The converged x0 says
+//! nothing about the digital state at T, so the solve ends with one more
+//! period from the converged end state, over [T, 2T], whose every unknown
+//! must repeat the converged period's within `shooting_tol` +
+//! reltol·|x|; otherwise it fails with error.DigitalStateNotPeriodic.
 //! Cites: pss.zig's; ngspice pssinit.c:16-20, dcpss.c:3560-3566, 3884 and
 //! 4218 (an oscillator's one settling transient, whose time the shooting
 //! continues); ngspice-45 dcpss.c:762-786 (the steadycoeff test).
 //!
 //! Contents:
 //! - `pub const Request = struct`
+//! - `pub const Error = error{DigitalStateNotPeriodic}`
 //! - `pub const krylov_threshold: usize`
 //! - `ShootingKrylovCtx.matvec` (the GMRES operator, `shootingMatvec`)
 //! - `pub fn init(s: *Shoot, ckt: *root.Circuit, x_dc: []const f64, probes: []const u32, wave: []f64, options: Options, allocator: std.mem.Allocator) !void`
@@ -29,6 +39,7 @@ const Gmres = @import("solver").gmres.Gmres;
 const root = @import("../types.zig");
 const Mono = @import("Mono.zig");
 const period = @import("period.zig");
+const periodicity = @import("periodicity.zig");
 const pss = @import("pss.zig");
 const start_mod = @import("start.zig");
 
@@ -99,10 +110,23 @@ result: SolveResult = undefined,
 /// An autonomous start's swing ratio per period (start.zig's `Start`),
 /// named when the solve finds no periodic orbit.
 swing_ratio: f64 = 1,
+/// A digital circuit's check: every unknown at every step of the converged
+/// period, then of the period after it, (n_samples + 1) * (n + 1) each;
+/// empty for an analog circuit.
+check: []f64 = &.{},
+/// 0..n-1, the check's probe list; empty with `check`.
+check_rows: []u32 = &.{},
 
 /// One period integration: `x` holds its start and receives its end;
-/// a non-empty `wave` records it as `integrateOnePeriod` documents.
+/// a non-empty `wave` records it as `integrateOnePeriod` documents. A
+/// digital circuit's requests start at `Companion.t0`, so only the host
+/// integration (`integrateOnePeriod`) may run them.
 pub const Request = struct { x: []f64, probes: []const u32, wave: []f64, opts: Options };
+
+/// The digital check's failure: one more period from the converged end
+/// state does not repeat the converged period, so the digital state at T is
+/// not the one at 0 (a toggle at T is periodic only at 2T).
+pub const Error = error{DigitalStateNotPeriodic};
 
 /// ponytail: node count at which the Newton solve switches from the dense FD
 /// Jacobian (n+1 period integrations, O(n^2) storage) to matrix-free GMRES
@@ -111,7 +135,8 @@ pub const krylov_threshold: usize = 50;
 
 const Shoot = @This();
 
-const Stage = enum { base, column, final, done };
+/// `check` runs after `final`, for a digital circuit only.
+const Stage = enum { base, column, final, check, done };
 
 /// The largest relative period change one autonomous Newton step takes;
 /// a longer step is shortened, all unknowns together.
@@ -145,14 +170,20 @@ const ShootingKrylovCtx = struct {
 };
 
 /// `solve`'s setup: buffers, the GMRES workspace past
-/// `krylov_threshold`, the baseline, and for an autonomous circuit the
-/// oscillator start. Errors as `solve`'s; on error nothing is held.
+/// `krylov_threshold`, the baseline, for an autonomous circuit the
+/// oscillator start, and for a digital one the saved start and the check's
+/// buffers. Errors as `solve`'s, and error.DigitalDeviceUnsupported for an
+/// autonomous digital circuit; on error nothing is held.
 pub fn init(s: *Shoot, ckt: *root.Circuit, x_dc: []const f64, probes: []const u32, wave: []f64, options: Options, allocator: std.mem.Allocator) !void {
     const n: usize = ckt.n;
     const nnz: usize = ckt.nnz;
     const ncols = 1 + probes.len;
     std.debug.assert(wave.len == 0 or wave.len == (@as(usize, options.n_samples) + 1) * ncols);
     @memset(wave, 0);
+    const has_digital = for (ckt.batches) |b| {
+        if (b.digital) break true;
+    } else false;
+    if (has_digital and options.osc_node != root.GROUND) try ckt.refuseDigital("pss oscillator");
 
     const use_krylov = n >= krylov_threshold;
     // One block for the whole continuation, every size known up front:
@@ -174,7 +205,7 @@ pub fn init(s: *Shoot, ckt: *root.Circuit, x_dc: []const f64, probes: []const u3
     const x0_pert = take(arena, &off, n);
     const x_end_pert = take(arena, &off, n);
     const dx0 = take(arena, &off, n);
-    const sc: Companion = .{
+    var sc: Companion = .{
         .q_prev = take(arena, &off, n),
         .q_cur = take(arena, &off, n),
         .i_prev = take(arena, &off, n),
@@ -195,8 +226,17 @@ pub fn init(s: *Shoot, ckt: *root.Circuit, x_dc: []const f64, probes: []const u3
     const autonomous = options.osc_node != root.GROUND or options.phase_node == .largest_swing;
     var mono = try Mono.init(allocator, ckt, options.n_samples, autonomous);
     errdefer if (mono) |*m| m.deinit(allocator);
+    const rows = (@as(usize, options.n_samples) + 1) * (n + 1);
+    const check = try allocator.alloc(f64, if (has_digital) 2 * rows else 0);
+    errdefer allocator.free(check);
+    const check_rows = try allocator.alloc(u32, if (has_digital) n else 0);
+    errdefer allocator.free(check_rows);
+    for (check_rows, 0..) |*r, i| r.* = @intCast(i);
     try ckt.computeBaseline();
     const ws = try ckt.workspace();
+    // The state the operating point committed: digital time 0.
+    sc.start = if (has_digital) try ckt.saveState(allocator) else null;
+    errdefer if (sc.start) |saved| saved.deinit(allocator);
     s.* = .{
         .mono = mono,
         .ckt = ckt,
@@ -222,6 +262,8 @@ pub fn init(s: *Shoot, ckt: *root.Circuit, x_dc: []const f64, probes: []const u3
         .nyq = &.{},
         .rec = &.{},
         .krylov = krylov,
+        .check = check,
+        .check_rows = check_rows,
     };
     num.copySimd(x0, x_dc[0..n]);
     if (autonomous) {
@@ -243,6 +285,9 @@ pub fn init(s: *Shoot, ckt: *root.Circuit, x_dc: []const f64, probes: []const u3
 
 /// Frees what `init` allocated.
 pub fn deinit(s: *Shoot) void {
+    if (s.sc.start) |saved| saved.deinit(s.allocator);
+    s.allocator.free(s.check);
+    s.allocator.free(s.check_rows);
     if (s.mono) |*m| m.deinit(s.allocator);
     if (s.krylov) |*k| k.deinit(s.allocator);
     s.allocator.free(s.rec);
@@ -280,7 +325,14 @@ pub fn next(s: *Shoot) error{QueryCancelled}!?Request {
         },
         .final => {
             num.copySimd(s.x_end, s.x0);
+            // A digital circuit records every unknown, for the check.
+            if (s.check.len != 0) return .{ .x = s.x_end, .probes = s.check_rows, .wave = s.check[0 .. s.check.len / 2], .opts = s.opts };
             return .{ .x = s.x_end, .probes = s.probes, .wave = s.wave, .opts = s.opts };
+        },
+        .check => {
+            // From the converged end state, at t0 = T (`done(.final)`).
+            num.copySimd(s.x_end_pert, s.x_end);
+            return .{ .x = s.x_end_pert, .probes = s.check_rows, .wave = s.check[s.check.len / 2 ..], .opts = s.opts };
         },
         .done => return null,
     }
@@ -288,8 +340,9 @@ pub fn next(s: *Shoot) error{QueryCancelled}!?Request {
 
 /// Consumes the outcome of the request `next` returned: `ok` is that
 /// integration's return. Errors as `solve`'s: a Krylov solve's
-/// cancellation or memory, `dense_lu`'s singular Jacobian, and an
-/// autonomous solve's error.NoPeriodicSteadyState (`end`).
+/// cancellation or memory, `dense_lu`'s singular Jacobian, an autonomous
+/// solve's error.NoPeriodicSteadyState (`end`), and the digital check's
+/// error.DigitalStateNotPeriodic.
 pub fn done(s: *Shoot, ok: bool) !void {
     const n = s.n;
     switch (s.stage) {
@@ -334,6 +387,24 @@ pub fn done(s: *Shoot, ok: bool) !void {
         .final => {
             if (!ok) @memset(s.wave, 0);
             try s.end(.{ .converged = s.settled, .iterations = s.iter, .residual_norm = s.res_norm });
+            if (s.check.len == 0 or !ok) return;
+            periodicity.publish(s.check[0 .. s.check.len / 2], s.n, s.probes, s.wave);
+            // An unconverged solve publishes with its warning, unchecked:
+            // its analog mismatch would read as a digital one.
+            if (!s.result.converged) return;
+            // The next period starts where this one ended, digital time T.
+            s.ckt.storeState(s.sc.start.?);
+            s.sc.t0 = s.opts.period;
+            s.stage = .check;
+        },
+        .check => {
+            s.sc.t0 = 0;
+            s.stage = .done;
+            const half = s.check.len / 2;
+            const tol: periodicity.Tolerance = .{ .abs = s.options.shooting_tol, .rel = s.options.tol.reltol };
+            const miss = if (ok) periodicity.firstMismatch(s.check[0..half], s.check[half..], s.n, tol) orelse return else null;
+            periodicity.report(s.ckt, s.opts.period, miss);
+            return Error.DigitalStateNotPeriodic;
         },
         .done => unreachable,
     }

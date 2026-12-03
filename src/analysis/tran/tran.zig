@@ -118,7 +118,8 @@ pub fn runLanes(comptime width: usize, ctxs: []const root.RunCtx, opts: Options,
     std.debug.assert(g >= 1 and g <= width and out.len == g);
     const c0 = ctxs[0].circuit;
     const pin = c0.knobs.newton.pin;
-    if (width == 1 or g == 1 or !(pin == .auto or pin == .direct) or root.Circuit.certify or c0.vpi != null)
+    // trbdf2 runs on the scalar host path only (`Sim.drive`).
+    if (width == 1 or g == 1 or !(pin == .auto or pin == .direct) or root.Circuit.certify or c0.vpi != null or opts.method == .trbdf2)
         return runEach(ctxs, opts, out);
     const L = @import("solver").lanes.Lanes(width);
     const System = @import("solver").lane_system.LaneSystem(width, root.Circuit, TranHook);

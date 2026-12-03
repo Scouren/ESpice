@@ -389,6 +389,13 @@ step past `tstart`, not `tstart` itself. `uic` starts from the `.ic` values inst
 operating point. Trapezoidal integration by default; `.option method=gear`
 selects Gear-2, and `.option maxord=1` backward Euler under either method.
 As in ngspice, no method runs above order 2, so `maxord` 3 to 6 is Gear-2.
+`.option method=trbdf2` selects TR-BDF2: one step is a trapezoid over the
+first 2 - sqrt(2) of it and a Gear-2 solve over the rest, so a step costs two
+Newton solves, damps the trapezoid's ringing and needs no order drop or step
+cut after a breakpoint. It runs on the CPU, one circuit at a time, and
+refuses a circuit it cannot roll back mid-step: one with a Verilog module or
+another device that keeps state between points, a delay line, VPI, `--emir`
+or tangents (`IntegratorUnsupported`, with the reason logged).
 Plot `Transient Analysis`, first column `time`.
 
 ```espice
@@ -491,7 +498,9 @@ Plot `Transient Noise Analysis`.
 
 Envelope-following transient: full carrier periods
 integrated, the envelope stepped across them. Plot `Envelope Analysis`
-with per-output `peak(...)` and `rms(...)` columns.
+with per-output `peak(...)` and `rms(...)` columns. Accepts Verilog `.v`
+devices: a rejected outer step restores their state with the rest
+([digital devices](#digital)).
 
 ```espice
 .envelope period=1ms stop=5ms
@@ -509,6 +518,28 @@ Analysis`.
 ```espice
 .matex stop=2ms step=1us
 ```
+
+On a linear circuit two factorizations serve the whole run and only source
+corners and `tstep` bound the step. A circuit with a nonlinear device
+(diode, MOSFET, B source) runs the exponential Rosenbrock scheme exprb32
+instead: each step evaluates the devices once at the accepted point, once
+at a stage point and once for the sources, factors C + γG and G, and needs
+no Newton iteration. The step adapts to an embedded error estimate held to
+a quarter of `reltol·|v| + vntol` (`abstol` on a branch current) per unknown, and stays
+within `tstep` and the source corners. A source between corners is
+followed by its secant, so a `SIN` source is accurate to the `tstep` you
+give. `ZP_TRAN_STATS=1` prints the run's work counts (`matex-stats:`).
+
+A nonlinear `.matex` refuses what the scheme does not cover:
+
+- a charge that is nonlinear in the voltages (a diode `CJO`, MOSFET
+  intrinsic or Meyer capacitances): `MatexNonlinearCharge` at the first
+  step whose capacitance matrix moved;
+- delay lines, digital (`.v`) models, VPI, devices with Newton-iteration
+  history, and devices whose accepted-point state changes their currents
+  (event-driven switches): `MatexUnsupportedDevice`.
+
+Run `.tran` for those.
 
 ## Periodic steady state
 
@@ -535,6 +566,17 @@ residual tests. `steadycoeff` adds ngspice's test: every unknown's period
 residual must be within (swing·reltol + vntol, or abstol for a current)
 ·trtol·steadycoeff. An oscillator that does not converge within the cap
 fails (`NoPeriodicSteadyState`); ngspice instead publishes its best cycle.
+
+A driven `.pss` accepts Verilog `.v` devices ([digital devices](#digital)):
+every period starts from the digital state of the operating point, and a
+converged solve integrates one more period from its end state, which must
+repeat the first. If it does not, the digital state is not periodic at
+`f0` (a toggle flip-flop clocked at `f0` repeats only at `f0/2`), and the
+run fails with `DigitalStateNotPeriodic`, naming the device type. An
+output edge exactly at t = T fails the same way when it drives a
+capacitive node: its ramp is under way at the end of the period but not at
+the operating point, so keep edges off the period seam. An oscillator
+`.pss` refuses `.v` devices.
 
 ```espice
 .pss f0=1kHz points=256
@@ -591,7 +633,9 @@ the `.hb` tone.
 
 Harmonic balance (default 8 harmonics). The multitone `TONES=` form gives
 quasi-periodic solutions and reports phasors. Plot `Harmonic Balance`, first
-column `frequency`, one row per harmonic.
+column `frequency`, one row per harmonic. Refuses Verilog `.v` devices, as
+do `.hbac`, `.hbxf`, `.hbnoise`, `.hblin` and `.phasenoise` ([digital
+devices](#digital)).
 
 ```espice
 .hb f0=1kHz harmonics=8
@@ -641,11 +685,36 @@ Oscillator phase noise about the autonomous HB solution of the deck's
 ```
 
 Two-tone quasi-periodic steady state, keeping `k1` and `k2` harmonics of
-each tone (default 5). Plot `Quasi-Periodic Steady State`.
+each tone (default 5). Plot `Quasi-Periodic Steady State`. Refuses Verilog
+`.v` devices ([digital devices](#digital)).
 
 ```espice
 .qpss f1=1000 f2=1414.2 nharms=[2, 2]
 ```
+
+### Digital devices { #digital }
+
+A Verilog `.v` module loaded with `.hdl` (or `.verilog`) runs an event
+engine whose committed time only moves forward. Analyses that step time
+forward (`.op`, `.dc`, `.tran` and the rest) accept it. Of the analyses
+that rewind time:
+
+| Analysis | `.v` devices | Why |
+|---|---|---|
+| `.pss` (driven) | accepted | every period restarts from saved device state; the solve checks that the digital state repeats |
+| `.pac`, `.pxf`, `.pnoise` | accepted, with a warning | they shoot as `.pss` does, with its restart and check; a `.v` device's outputs are linearized as their output conductance, so no small signal passes through its logic |
+| `.envelope` | accepted | a rejected outer step restores saved device state |
+| `.pss` with an oscillator node | refused | its start-up integrates guess periods each from t = 0 |
+| `.hb`, `.hbac`, `.hbxf`, `.hbnoise`, `.hblin`, `.phasenoise` | refused | harmonic balance evaluates every time sample of the period from one device state, and the engine advances only in time order |
+| multi-tone `.hb`, `.qpss` | refused | two time axes leave no single time order to advance the engine along |
+
+A refusal fails the query with `DigitalDeviceUnsupported` and a warning
+naming the device type and the reason.
+
+Under `.pac`, `.pxf` and `.pnoise` a clock or LO from a `.v` device
+reaches the analog circuit through the periodic orbit, but a small signal
+that would move one of its edges in time does not: each run logs a warning
+naming the device type and saying so.
 
 ## Safe operating area { #soa }
 
@@ -706,6 +775,64 @@ number of excursions in the result the card reads (each `.step` point its
 own); it has no value where a limit was not checked. Under
 `--measures` ([output](output.md#measurements-as-json)) each excursion is
 also an object under `soa`.
+
+## RC reduction { #rcreduce }
+
+`.option rcreduce=<fmax>` (hertz; absent or 0 is off) shrinks the linear RC
+networks of a deck, a post-layout netlist's extracted parasitics above all,
+before the circuit is built, in the style of TICER (Sheehan, ICCAD 1999):
+
+1. Exact merges first: parallel resistors and parallel capacitors, and every
+   node with no capacitance (a resistor chain, a star, a dangling resistor)
+   by the star-mesh transform, exact at every frequency.
+2. Then quick nodes, whose time constant C/G (its capacitance over its
+   conductance) is below 0.1 / (2 pi fmax): star-mesh on the conductances,
+   and the node's capacitance shared out to its neighbours in proportion to
+   their conductances. DC is exact; with one driver the Elmore delay to every
+   kept node is exact; above that the error grows as fmax is approached, so
+   keep input edges slower than 0.35 / fmax.
+
+A node is eliminated only when it is not ground, every card on it is a plain
+`R` or `C` with a constant value (two nets, one number: no model, no
+`key=value`, no expression), no `.print`, `.plot`, `.probe`, `.graph`,
+`.save`, `.meas`, `.ic`, `.nodeset` or analysis card names it or a card on
+it, no card's expression reads it (`v(n)` in a behavioural source), it has
+at most 8 neighbours, and eliminating it adds no element and no matrix
+entry. Nodes go in a fixed order, so a deck always reduces the same
+way. One line reports the result; for the 1000-section ladder of
+`src/tests/rcreduce.zig` (10 ohm, 1 fF per section) it reads:
+
+```
+note: rcreduce: fmax 8e10 Hz: nodes 1002 -> 126, elements 2002 -> 252 (1 merged exactly, 875 quick)
+```
+
+Only `.op`, `.dc` (of a source), `.ac` and `.tran` see the reduced circuit.
+A deck with any other analysis (`.noise`, whose per-resistor contributions
+the reduction changes, among them), with `.step`, `.alter`, a `SWEEP`, Monte
+Carlo, a live or swept `.param`, a `.save` of every operating point, or a `.dc`
+of an R or C card runs unreduced, and the note says why. Eliminated nodes
+have no output column, and a reduced resistor or capacitor has no card
+name, so `--emir` reports the reduced network's elements. HSPICE's
+`.option sim_la`/`la_freq` are not read as this option: they select its PACT
+or PI algorithm, and `la_freq=0` drops every capacitor.
+
+```spice
+RC ladder, reduced
+.option rcreduce=8e10
+V1 drv 0 pulse(0 1 0 100p 100p 1u 2u)
+Rd drv n0 50
+R1 n0 n1 10
+C1 n1 0 1f
+R2 n1 n2 10
+C2 n2 0 1f
+R3 n2 n3 10
+C3 n3 0 1f
+R4 n3 n4 10
+C4 n4 0 1f
+.save v(n4)
+.tran 10p 1n
+.end
+```
 
 ## Runs over variants
 

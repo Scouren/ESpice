@@ -69,7 +69,8 @@ const Diffusion = struct {
 };
 
 /// Contract entry: phase noise of the oscillator `opts.osc_node` names, as
-/// point-major rows (frequency offset, phnoise in dBc/Hz).
+/// point-major rows (frequency offset, phnoise in dBc/Hz). Refuses a
+/// digital device with `hb.run`'s reason (`circuit_life.digitalReason`).
 pub fn run(ctx: *const root.RunCtx, opts: Options) !root.Result {
     try ctx.circuit.refuseDigital("phasenoise");
     const scratch = ctx.scratch_allocator;

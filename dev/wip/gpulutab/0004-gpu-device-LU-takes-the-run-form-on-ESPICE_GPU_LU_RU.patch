@@ -1,0 +1,233 @@
+From f4b81408cb69e8c856a6e4dbb928eafd3e73fe69 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 28 Nov 2026 03:51:22 +0000
+Subject: [PATCH 4/5] gpu: device LU takes the run form on ESPICE_GPU_LU_RUNS
+ or when today's tables do not fit
+
+GpuLu.upload builds today's u16/u32 tables first and falls back to the run
+form only on OutOfMemory (host, device, or past u32 offsets), where the
+epoch used to be declined. ESPICE_GPU_LU_CHECK compares run-form factors
+through Tables.rank.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_014DSyq6YHPYv8k8qvURepx5
+---
+ src/analysis/gpu/lu.zig | 76 ++++++++++++++++++++++++++++++++---------
+ src/analysis/knobs.zig  |  4 +++
+ src/espice/config.zig   |  1 +
+ 3 files changed, 64 insertions(+), 17 deletions(-)
+
+diff --git a/src/analysis/gpu/lu.zig b/src/analysis/gpu/lu.zig
+index 77afb3c..400c8bd 100644
+--- a/src/analysis/gpu/lu.zig
++++ b/src/analysis/gpu/lu.zig
+@@ -54,6 +54,8 @@ pub const GpuLu = struct {
+     nnz: u32,
+     k_ref: Raw,
+     k_ref16: Raw,
++    k_refr: Raw,
++    k_refr16: Raw,
+     k_lh: Raw,
+     k_uh: Raw,
+     k_lp: Raw,
+@@ -80,6 +82,9 @@ pub const GpuLu = struct {
+     d_sync: Buffer = undefined,
+     /// Host copy of the tables, kept for `ESPICE_GPU_LU_BENCH`'s host runs.
+     idx: []u32 = &.{},
++    /// Host copy of a run-form epoch's `Tables.rank`, kept for
++    /// `ESPICE_GPU_LU_CHECK`'s comparison in stored order.
++    rank: []u32 = &.{},
+     flops: u64 = 0,
+     /// Done-stamp value of the next launch; grows by one per call.
+     stamp: u32 = 0,
+@@ -99,8 +104,9 @@ pub const GpuLu = struct {
+     /// `d_a`: `slv.vcopy` is stale while `slv.gen` still equals `gen`
+     /// (`flushVcopy`).
+     stale: ?struct { slv: *direct.Solver, gen: u32 } = null,
+-    /// `load_ns`: host time building and uploading epoch tables.
+-    st: struct { calls: u64 = 0, resident: u64 = 0, refactors: u64 = 0, peels: u64 = 0, epochs: u64 = 0, mismatches: u64 = 0, load_ns: u64 = 0 } = .{},
++    /// `load_ns`: host time building and uploading epoch tables; `runs`:
++    /// epochs uploaded in the run form (`upload`).
++    st: struct { calls: u64 = 0, resident: u64 = 0, refactors: u64 = 0, peels: u64 = 0, epochs: u64 = 0, runs: u64 = 0, mismatches: u64 = 0, load_ns: u64 = 0 } = .{},
+ 
+     const Res = struct { combine: Raw, scatter: Raw, pin_ov: []f64, d_ov: Buffer };
+ 
+@@ -118,6 +124,10 @@ pub const GpuLu = struct {
+         errdefer k_ref.deinit();
+         var k_ref16 = try gompute.rawKernelByName(be, "arp_lu_refactor16", ord);
+         errdefer k_ref16.deinit();
++        var k_refr = try gompute.rawKernelByName(be, "arp_lu_refactor_runs", ord);
++        errdefer k_refr.deinit();
++        var k_refr16 = try gompute.rawKernelByName(be, "arp_lu_refactor_runs16", ord);
++        errdefer k_refr16.deinit();
+         var k_lh = try gompute.rawKernelByName(be, "arp_lu_lhead", ord);
+         errdefer k_lh.deinit();
+         var k_uh = try gompute.rawKernelByName(be, "arp_lu_uhead", ord);
+@@ -151,6 +161,8 @@ pub const GpuLu = struct {
+             .nnz = nnz,
+             .k_ref = k_ref,
+             .k_ref16 = k_ref16,
++            .k_refr = k_refr,
++            .k_refr16 = k_refr16,
+             .k_lh = k_lh,
+             .k_uh = k_uh,
+             .k_lp = k_lp,
+@@ -198,8 +210,8 @@ pub const GpuLu = struct {
+     pub fn deinit(self: *Self) void {
+         if (comptime backend == null) return;
+         if (self.knobs.gpu_stats != .off or self.knobs.gpu_lu_check or self.benchOf() != null) std.debug.print(
+-            "gpu-lu: calls={d} resident={d} refactors={d} peels={d} epochs={d} load_ms={d} F={d} check_mismatches={d}{s}\n",
+-            .{ self.st.calls, self.st.resident, self.st.refactors, self.st.peels, self.st.epochs, self.st.load_ns / std.time.ns_per_ms, self.flops, self.st.mismatches, if (self.knobs.gpu_lu_check) "" else " (unchecked)" },
++            "gpu-lu: calls={d} resident={d} refactors={d} peels={d} epochs={d} run_epochs={d} load_ms={d} F={d} check_mismatches={d}{s}\n",
++            .{ self.st.calls, self.st.resident, self.st.refactors, self.st.peels, self.st.epochs, self.st.runs, self.st.load_ns / std.time.ns_per_ms, self.flops, self.st.mismatches, if (self.knobs.gpu_lu_check) "" else " (unchecked)" },
+         );
+         if (self.benchOf()) |b| b.deinit(self);
+         // The solver outlives this context; its copy must not stay stale.
+@@ -216,7 +228,7 @@ pub const GpuLu = struct {
+         k.freePinned(self.pin_fail);
+         for ([_]*Buffer{ &self.d_a, &self.d_rhs, &self.d_y, &self.d_dx }) |b| b.free();
+         self.stream.deinit();
+-        for ([_]*Raw{ &self.k_uh, &self.k_lp, &self.k_up, &self.k_lh, &self.k_ref16, &self.k_ref }) |kern| kern.deinit();
++        for ([_]*Raw{ &self.k_uh, &self.k_lp, &self.k_up, &self.k_lh, &self.k_refr, &self.k_refr16, &self.k_ref16, &self.k_ref }) |kern| kern.deinit();
+         self.gpa.destroy(self);
+     }
+ 
+@@ -232,6 +244,8 @@ pub const GpuLu = struct {
+         }
+         self.gpa.free(self.idx);
+         self.idx = &.{};
++        self.gpa.free(self.rank);
++        self.rank = &.{};
+     }
+ 
+     /// `Circuit.deviceSolve`'s body: dx = -A^-1 rhs on the device. Null
+@@ -352,7 +366,12 @@ pub const GpuLu = struct {
+         const n = self.n;
+         var tab = self.tab;
+         var stamp = stamp_in;
+-        const k_ref = if (tab.dmap16 != 0) &self.k_ref16 else &self.k_ref;
++        const k_ref = switch (@as(K.Dform, @enumFromInt(tab.dform))) {
++            .wide => &self.k_ref,
++            .narrow => &self.k_ref16,
++            .runs => &self.k_refr,
++            .runs16 => &self.k_refr16,
++        };
+         if (refactor) try k_ref.launchOn(&self.stream, .{ .x = n }, .{ .x = K.refactor_block }, 0, &.{
+             gompute.interface.arg(&tab), self.d_idx.argPtr(), self.d_val.argPtr(), self.d_a.argPtr(), self.d_sync.argPtr(), gompute.interface.arg(&stamp),
+         });
+@@ -540,14 +559,33 @@ pub const GpuLu = struct {
+         self.st.epochs += 1;
+     }
+ 
+-    /// `load`'s table build and upload; frees what it made on failure.
++    /// `load`'s table build and upload. Today's forms (a u16 or u32 slot
++    /// per flop) unless `ESPICE_GPU_LU_RUNS` asks for the run form, or
++    /// they cannot fit and the epoch would be declined: `build` past u32
++    /// offsets (it says so before reserving a per-flop table) or out of
++    /// host memory, or the device out of memory. Only then the run form, whose tables scale with
++    /// the factor (dev/research/gpu-lu-memory.md). Out of memory again:
++    /// `load` declines.
+     fn upload(self: *Self, slv: *direct.Solver) !void {
+         const lu = slv.sparse().?;
+         // E2 calibration knobs: ESPICE_GPU_LU_TAIL=m fixes the solves' tail
+         // at m steps, ESPICE_GPU_LU_NOGATHER keeps every column in stored
+         // order.
+-        var opt: K.Options = .{ .gather = !self.knobs.gpu_lu_nogather };
++        var opt: K.Options = .{ .gather = !self.knobs.gpu_lu_nogather, .runs = self.knobs.gpu_lu_runs };
+         if (self.knobs.gpu_lu_tail) |m| opt.tail = lu.n - @min(lu.n, m);
++        if (!opt.runs) {
++            if (self.uploadWith(slv, opt)) |_| return else |e| switch (e) {
++                error.OutOfMemory, error.AllocFailed => opt.runs = true,
++                else => return e, // else: a driver failure poisons the query
++            }
++        }
++        try self.uploadWith(slv, opt);
++        self.st.runs += 1;
++    }
++
++    /// `upload` in the forms `opt` names; frees what it made on failure.
++    fn uploadWith(self: *Self, slv: *direct.Solver, opt: K.Options) !void {
++        const lu = slv.sparse().?;
+         var tb = try K.build(self.gpa, lu, slv.col_ptr, slv.params.refactor_growth_limit, opt);
+         defer tb.deinit(self.gpa);
+         self.tab = tb.tab;
+@@ -560,13 +598,15 @@ pub const GpuLu = struct {
+         errdefer self.d_sync.free();
+         try self.d_sync.fillAsync(0, @as(usize, tb.tab.syncLen()) * 4, &self.stream);
+         self.stamp = 0;
++        if (self.knobs.gpu_lu_check) self.rank = try self.gpa.dupe(u32, tb.rank);
+         if (self.benchOf() != null) self.idx = try self.gpa.dupe(u32, tb.idx);
+     }
+ 
+     /// Whether an epoch of `flops` over `n` columns goes to the device. An
+     /// empty matrix never does: its refactor grid would have no blocks.
+-    /// There is no size cap: tables (4 bytes per flop, built in place on
+-    /// the host) that do not fit decline in `load`.
++    /// There is no size cap: tables that do not fit in today's forms (2 or
++    /// 4 bytes per flop) take the run form, and decline in `load` only
++    /// when that does not fit either (`upload`).
+     fn admits(flops: u64, n: u32, forced: bool) bool {
+         if (n == 0) return false;
+         return forced or flops >= min_flops or (flops >= min_per_col * @as(u64, n) and flops >= min_call_flops);
+@@ -620,15 +660,15 @@ pub const GpuLu = struct {
+         var bad: ?[]const u8 = null;
+         var where: usize = 0;
+         var off: u32 = 0;
++        const bits = std.mem.sliceAsBytes;
+         for (0..self.n) |k| {
+             const nuk = lu.up[k + 1] - lu.up[k];
+-            const nlk = lu.lp[k + 1] - lu.lp[k];
+-            const col = val[off..][0 .. nuk + 1 + nlk];
+-            off += nuk + 1 + nlk;
+-            if (!std.mem.eql(u8, std.mem.sliceAsBytes(col[0..nuk]), std.mem.sliceAsBytes(lu.ux.items[lu.up[k]..lu.up[k + 1]])) or
+-                @as(u64, @bitCast(col[nuk])) != @as(u64, @bitCast(lu.udiag[k])) or
+-                !std.mem.eql(u8, std.mem.sliceAsBytes(col[nuk + 1 ..]), std.mem.sliceAsBytes(lu.lx.items[lu.lp[k]..lu.lp[k + 1]])))
+-            {
++            var ok = std.mem.eql(u8, bits(val[off + nuk ..][0..1]), bits(lu.udiag[k..][0..1]));
++            // A run-form epoch keeps each block in row order (`rank`).
++            for (lu.up[k]..lu.up[k + 1]) |p| ok = ok and std.mem.eql(u8, bits(val[K.slotU(self.rank, off, p, lu.up[k])..][0..1]), bits(lu.ux.items[p..][0..1]));
++            for (lu.lp[k]..lu.lp[k + 1]) |q| ok = ok and std.mem.eql(u8, bits(val[K.slotL(self.rank, lu.ui.items.len, off, nuk, q, lu.lp[k])..][0..1]), bits(lu.lx.items[q..][0..1]));
++            off += nuk + 1 + lu.lp[k + 1] - lu.lp[k];
++            if (!ok) {
+                 bad = "factor column";
+                 where = k;
+                 break;
+@@ -658,6 +698,8 @@ const GraphExec = if (backend != null) Raw.GraphExec else void;
+ /// `lu_device.zig`'s `gc_block`.
+ const gc_block: u32 = 256;
+ 
++// ---- tests ----
++
+ test "GpuLu.init without kernel images is NoGpuArtifacts" {
+     if (comptime backend != null) return error.SkipZigTest;
+     try std.testing.expectError(error.NoGpuArtifacts, GpuLu.init(std.testing.allocator, 4, 8, .{}));
+diff --git a/src/analysis/knobs.zig b/src/analysis/knobs.zig
+index 4d0d9b7..a67aafd 100644
+--- a/src/analysis/knobs.zig
++++ b/src/analysis/knobs.zig
+@@ -46,6 +46,10 @@ pub const Knobs = struct {
+     gpu_lu_check: bool = false,
+     /// `ESPICE_GPU_LU_NOGATHER`: refactor without the gather kernel.
+     gpu_lu_nogather: bool = false,
++    /// `ESPICE_GPU_LU_RUNS`: store the device LU's flop destinations as
++    /// runs of slots (tables that scale with the factor, not the flops) even
++    /// where today's per-flop tables fit.
++    gpu_lu_runs: bool = false,
+     /// `ESPICE_GPU_LU_TAIL`: dense-tail columns (0 when unparsable).
+     gpu_lu_tail: ?u32 = null,
+     /// `ESPICE_GPU_LU_BENCH` (`-Dlu-instrument`): time the device LU,
+diff --git a/src/espice/config.zig b/src/espice/config.zig
+index d62ab94..3d0545c 100644
+--- a/src/espice/config.zig
++++ b/src/espice/config.zig
+@@ -347,6 +347,7 @@ fn knobsFromEnv() analysis.Knobs {
+     if (env("ESPICE_GPU_LU")) |v| k.gpu_lu = std.mem.eql(u8, v, "1");
+     k.gpu_lu_check = isSet("ESPICE_GPU_LU_CHECK");
+     k.gpu_lu_nogather = isSet("ESPICE_GPU_LU_NOGATHER");
++    k.gpu_lu_runs = isSet("ESPICE_GPU_LU_RUNS");
+     if (env("ESPICE_GPU_LU_TAIL")) |v| k.gpu_lu_tail = std.fmt.parseInt(u32, v, 10) catch 0;
+     if (analysis.Knobs.instrument) {
+         k.lu.stats = isSet("ZP_LU_STATS");
+-- 
+2.43.0
+
