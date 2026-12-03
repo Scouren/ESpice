@@ -7,15 +7,8 @@
 //! counts every row from the templates alone. `walk` visits every
 //! expanded instance once, depth-first in statement order, and gives
 //! each node and each device its row and its name where the walk first
-//! meets it: the old reader's order. `values` fills the numbers a
-//! template at a time: each value is one tape evaluated for every
-//! instance of its template at once, W instances to a lane
-//! (`core.expr_lanes.evalRows`); `W == 1` is the scalar oracle. A
-//! source's plan values are kept beside each instance (`Expanded.aux`);
-//! its wave's `.tran` defaults are applied to each instance's numbers
-//! (`sources.finish`); a pwl's points become list
-//! writes, and one past the source models' table continues in the
-//! sources of its tail, the instances after it.
+//! meets it: the old reader's order. The third, the numbers, is
+//! `numbers.zig`'s, over this file's `Expander`.
 //! Cites: docs/using/language.md "Names" (a name inside a subcircuit
 //! instance is the instance path joined by dots), "Subcircuits"; the old
 //! reader's src/frontend/Netlist/reader_nets.zig (a net is numbered
@@ -27,6 +20,7 @@
 //! Contents:
 //! - `pub const rows_max`, `pub const width`
 //! - `pub const Expanded = struct`
+//! - `pub const Expander = struct`
 //! - `pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared: *const Declared, tm: *const Templates, devices: anytype) Allocator.Error!Expanded`
 
 const std = @import("std");
@@ -34,6 +28,7 @@ const core = @import("core");
 const rows = @import("../esp/rows.zig");
 const declare = @import("declare.zig");
 const template = @import("template.zig");
+const numbers = @import("numbers.zig");
 const sources = @import("sources.zig");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
@@ -75,28 +70,11 @@ pub const Expanded = struct {
     diags: []const core.Diag = &.{},
 };
 
-/// One batch's columns while the walk fills them.
-const Cols = struct { names: []Name = &.{}, owners: []u32 = &.{}, pins: []NodeId = &.{}, first: []u32 = &.{}, stmts: []u32 = &.{}, aux: []f64 = &.{}, aux_first: []u32 = &.{} };
-
-/// One expanded instance the walk has open: template `t`, instance `i`
-/// of it, its instance statements `next..end` still to visit, its owner
-/// id, and where its path, its ports' nodes and its locals' nodes start
-/// on the walk's three stacks.
-const Open = struct { t: u32, i: u32, next: u32, end: u32, owner: u32, path: u32, ports: u32, locals: u32 };
-
-/// In `Expander.taken`: the name is a node's; an instance's.
-const node_bit: u8 = 1;
-const device_bit: u8 = 2;
-
-comptime {
-    assert(@sizeOf(Open) == 32);
-    assert(rows_max < std.math.maxInt(u32));
-    assert(width >= 1);
-}
-
 /// The expansion's state: the tables `expand` returns while they fill,
-/// what `size` counted, and the scratch of the passes.
-const Expander = struct {
+/// what `size` counted, and the scratch of the passes. Public for
+/// `numbers.zig`, the pass that fills the numbers; no caller of `expand`
+/// sees it.
+pub const Expander = struct {
     arena: Allocator,
     deck: *Deck,
     declared: *const Declared,
@@ -381,177 +359,26 @@ const Expander = struct {
         if (t.* & bit != 0) try x.diags.append(x.arena, template.diagAt(x.deck, .duplicate_name, stmt, @backingInt(n)));
         t.* |= bit;
     }
-
-    /// Fills every number: the templates from the highest down. Every
-    /// template an instance of t stands in is higher than t, so what
-    /// they hand t's instances is there when t is reached.
-    fn values(x: *Expander, comptime W: comptime_int, stack: []lanes.Lanes(W)) Allocator.Error!void {
-        const tm = x.tm;
-        const heights = tm.list.items(.height);
-        var h: u8 = heights[0];
-        assert(stack.len >= 1);
-        // Bound: one pass per height, `depth_max` + 1 at most.
-        while (true) : (h -= 1) {
-            for (heights, 0..) |height, t| {
-                if (height != h) continue;
-                const row = tm.list.get(t);
-                const n = x.count[t];
-                const header: usize = if (row.stmt == rows.none) 0 else x.deck.row(.subckt, row.stmt).params.len;
-                assert(n >= 1);
-                for (x.columns[0..row.n_slots], 0..) |*c, k| c.* = x.frame[t][k * n ..][0..n];
-                // The defaults, in an order where each reads only the
-                // slots before it. A header's slot keeps what an instance
-                // set (not NaN); a body's is never set from outside.
-                for (row.slots..row.slots + row.n_slots) |r| {
-                    const v = tm.slots.get(r);
-                    const col = x.frame[t][@as(usize, v.key) * n ..][0..n];
-                    if (v.key >= header) {
-                        x.eval(W, stack, row.n_slots, v, col);
-                        continue;
-                    }
-                    x.eval(W, stack, row.n_slots, v, x.out[0..n]);
-                    for (col, x.out[0..n]) |*c, default| c.* = if (c.* != c.*) default else c.*;
-                }
-                for (row.insts..row.insts + row.n_insts) |j| try x.writeOf(W, stack, @intCast(t), @intCast(j));
-            }
-            if (h == 0) break;
-        }
-    }
-
-    /// The writes of instance statement `j` of template `t`, for every
-    /// instance of `t` at once. A device's: each setting at its row of
-    /// `param` and `value`, a source's plan value into its instance's
-    /// `aux`; its multiplier times the product of those above it, or that
-    /// product as one more row; then a source's `sources.finish`. A
-    /// subcircuit instance's: each setting into its slot of the child's
-    /// frame, and the product of the multipliers above the child, its own
-    /// `m` among them. A NaN is `not_a_number` at the statement, once.
-    fn writeOf(x: *Expander, comptime W: comptime_int, stack: []lanes.Lanes(W), t: u32, j: u32) Allocator.Error!void {
-        const inst = x.tm.insts.get(j);
-        const n = x.count[t];
-        const made = x.made[x.base[j]..][0..n];
-        const out = x.out[0..n];
-        const m = inst.master.ix;
-        const above: ?[]const f64 = if (x.multiplied[t]) x.mult[t] else null;
-        var bad = false;
-        var q: u32 = 0;
-        assert(made.len == n);
-        assert(inst.master.kind == .template or x.writes[j] <= inst.n_keys + 1);
-        if (inst.master.kind == .template and x.multiplied[m]) {
-            for (made, 0..) |k, i| x.mult[m][k] = if (above) |p| p[i] else 1;
-        }
-        for (inst.keys..inst.keys + inst.n_keys) |r| {
-            const v = x.tm.keys.get(r);
-            x.eval(W, stack, x.tm.list.items(.n_slots)[t], v, out);
-            if (inst.master.kind == .device and x.takes[j] and v.key == x.mult_ord[m]) {
-                for (out, above.?) |*o, p| o.* *= p;
-            }
-            var nan = false;
-            for (out) |o| nan = nan or o != o;
-            if (nan and !bad) try x.diags.append(x.arena, template.diagAt(x.deck, .not_a_number, inst.stmt, 0));
-            bad = bad or nan;
-            if (inst.master.kind == .device and v.key >= sources.aux_base) {
-                const col = x.cols[m];
-                for (made, out) |k, o| col.aux[col.aux_first[k] + v.key - sources.aux_base] = o;
-            } else if (inst.master.kind == .device) {
-                const first = x.cols[m].first;
-                for (made, out) |k, o| {
-                    x.param[first[k] + q] = @fromBackingInt(@as(u16, @intCast(v.key)));
-                    x.value[first[k] + q] = o;
-                }
-                q += 1;
-            } else if (v.key == template.multiplier) {
-                for (made, out) |k, o| x.mult[m][k] *= o;
-            } else {
-                const col = x.frame[m][@as(usize, v.key) * x.count[m] ..][0..x.count[m]];
-                for (made, out) |k, o| col[k] = o;
-            }
-        }
-        if (inst.master.kind == .template) return;
-        const c = x.cols[m];
-        // A wave's time or frequency below 0 is `out_of_range`, once, its
-        // argument's name the row's `arg`.
-        var refused = false;
-        if (x.shapes[j]) |s| if (s.wave != null) for (made) |k| {
-            const arg = sources.finish(s, x.tran, x.value[c.first[k]..][0..s.prefix()]) orelse continue;
-            if (!refused) try x.diags.append(x.arena, template.diagAt(x.deck, .out_of_range, inst.stmt, @backingInt(try x.deck.names.intern(x.arena, arg))));
-            refused = true;
-        };
-        if (x.writes[j] == q) return;
-        for (made, above.?) |k, p| {
-            x.param[c.first[k] + q] = @fromBackingInt(@as(u16, @intCast(x.mult_ord[m])));
-            x.value[c.first[k] + q] = p;
-        }
-    }
-
-    /// The list writes of every pwl and the writes of its tail's sources,
-    /// batch by batch, each instance in order (`core.Design`'s order of
-    /// list rows). A source's lists, `pwl_times` and `pwl_values`, hold its
-    /// first `sources.pwl_cap` points. Segment g of its tail
-    /// (`sources.segment`) starts on the point the one before ends on and
-    /// holds each value less that point's, with `waveform` 4, the source's
-    /// `pwl_td` and, a current source's, its multiplier (net_waves.zig
-    /// `pwlTail`). An `r=` that is no time of the table before its last,
-    /// or with a tail to split, is `out_of_range` at the statement, once
-    /// (net_sources.zig:158-170, net_waves.zig:202-205).
-    fn lists(x: *Expander, devices: anytype) Allocator.Error!void {
-        var b: u32 = 0;
-        assert(x.list_writes.items.len == 0);
-        for (x.cols, 0..) |c, m| {
-            if (c.names.len == 0) continue;
-            defer b += 1;
-            const d = &devices[m];
-            const ids = [_]?ParamId{ d.resolve("pwl_times"), d.resolve("pwl_values"), d.resolve("waveform"), d.resolve("pwl_len"), d.resolve("pwl_td") };
-            var k: u32 = 0;
-            // Bound: each pass steps past one instance and its tail.
-            while (k < c.names.len) : (k += 1) {
-                const s = sources.shapeOf(x.deck, c.stmts[k]) orelse continue;
-                if (s.wave != .pwl) continue;
-                const pts = c.aux[c.aux_first[k]..][sources.aux_fixed..s.auxWidth()];
-                const own = x.value[c.first[k]..c.first[k + 1]];
-                const segs = sources.segments(s.points);
-                if (s.repeat and !sources.repeats(pts, own[4], segs)) {
-                    const row = template.diagAt(x.deck, .out_of_range, c.stmts[k], 0);
-                    const last = x.diags.getLastOrNull();
-                    if (last == null or !std.meta.eql(last.?, row)) try x.diags.append(x.arena, row);
-                }
-                var mult: f64 = 1;
-                for (x.param[c.first[k]..c.first[k + 1]], own) |p, v| {
-                    if (@backingInt(p) == x.mult_ord[m]) mult = v;
-                }
-                for (0..1 + segs) |g| {
-                    const start, const len = sources.segment(@intCast(g), s.points);
-                    const at: u32 = @intCast(x.list_values.items.len);
-                    for (start..start + len) |i| try x.list_values.append(x.arena, pts[2 * i]);
-                    for (start..start + len) |i| try x.list_values.append(x.arena, if (g == 0) pts[2 * i + 1] else pts[2 * i + 1] - pts[2 * start + 1]);
-                    for (ids[0..2], 0..) |id, half| try x.list_writes.append(x.arena, .{ .batch = b, .instance = k + @as(u32, @intCast(g)), .param = id.?, .values = .{ .start = at + @as(u32, @intCast(half)) * len, .len = len } });
-                    if (g == 0) continue;
-                    const w = c.first[k + g];
-                    const tail = [_]struct { ?ParamId, f64 }{ .{ ids[2], 4 }, .{ ids[3], @floatFromInt(len) }, .{ ids[4], own[3] }, .{ if (s.current) @as(ParamId, @fromBackingInt(@as(u16, @intCast(x.mult_ord[m])))) else null, mult } };
-                    for (tail[0..s.segWrites()], 0..) |t, e| {
-                        x.param[w + e] = t[0].?;
-                        x.value[w + e] = t[1];
-                    }
-                }
-                k += segs;
-            }
-        }
-    }
-
-    /// Value `v` of every instance of the template at hand into `out`:
-    /// its number, or its tape over the template's `slots` slot columns,
-    /// `temper` the deck's temperature and a distribution its nominal.
-    /// No tape reads a swept name before the sweeps are read (E11).
-    fn eval(x: *Expander, comptime W: comptime_int, stack: []lanes.Lanes(W), slots: u32, v: template.Key, out: []f64) void {
-        assert(out.len >= 1);
-        assert(slots <= x.columns.len);
-        if (v.tape.len == 0) return @memset(out, v.number);
-        const s = &x.declared.scope;
-        const ops = s.kept.items[v.tape.start..][0..v.tape.len];
-        assert(!core.expr.reads(ops).live);
-        lanes.evalRows(W, .ieee, ops, s.out.consts.items, .{ .slots = x.columns[0..slots], .temper = x.temper[0..out.len] }, stack, out);
-    }
 };
+
+/// One batch's columns while the walk fills them.
+const Cols = struct { names: []Name = &.{}, owners: []u32 = &.{}, pins: []NodeId = &.{}, first: []u32 = &.{}, stmts: []u32 = &.{}, aux: []f64 = &.{}, aux_first: []u32 = &.{} };
+
+/// One expanded instance the walk has open: template `t`, instance `i`
+/// of it, its instance statements `next..end` still to visit, its owner
+/// id, and where its path, its ports' nodes and its locals' nodes start
+/// on the walk's three stacks.
+const Open = struct { t: u32, i: u32, next: u32, end: u32, owner: u32, path: u32, ports: u32, locals: u32 };
+
+/// In `Expander.taken`: the name is a node's; an instance's.
+const node_bit: u8 = 1;
+const device_bit: u8 = 2;
+
+comptime {
+    assert(@sizeOf(Open) == 32);
+    assert(rows_max < std.math.maxInt(u32));
+    assert(width >= 1);
+}
 
 /// Expands the templates `tm` into a design, `W` instances of one
 /// template to a lane: every `W` gives the same bits, and `W == 1` is
@@ -613,8 +440,8 @@ pub fn expand(comptime W: comptime_int, arena: Allocator, deck: *Deck, declared:
     x.out = try arena.alloc(f64, widest);
     x.temper = try filled(arena, f64, widest, declared.options.defaults.temp_c orelse 27);
     x.columns = try arena.alloc([]const f64, slots);
-    try x.values(W, try arena.alloc(lanes.Lanes(W), depth));
-    try x.lists(devices);
+    try numbers.values(&x, W, try arena.alloc(lanes.Lanes(W), depth));
+    try numbers.lists(&x, devices);
     var batches: std.ArrayList(core.design.Batch) = .empty;
     var stmts: std.ArrayList([]const u32) = .empty;
     var aux: std.ArrayList([]const f64) = .empty;
