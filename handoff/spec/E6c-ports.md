@@ -650,3 +650,21 @@ Base 62b72c6 (E6b-1 landed). Phase 2 stopped once at the disk floor after step 2
   - protoOf probe, without the port block's `_ = try b.protoOf(rb.device);` in build.zig: exit 1,
     `run test 134 pass, 1 fail (135 total)`, the port-first pair at build_agree.zig:68, `param_starts`
     `expected 0 30 200 207, found 0 170 177 207` (probe-protoOf-frontend-Jobs.log).
+- Implementation (2026-12-03, branch `claude/serene-ride-ta7dld`, base 81c4e0f, after the merge e3c6c92 of
+  `claude/festive-planck-ix4o6j`; logs in /home/user/e6c-impl-logs/). Every staged file but Jobs.zig was unchanged
+  on the live tree since c57bcd2 and was copied (`cmp` equal). Jobs.zig took step2/Jobs.diff on the merged file; it
+  differs from the staged copy by exactly the merge's lines (the `.option rcreduce` hook in `buildOne`, the
+  `tests/rcreduce.zig` import). The merge moves two baselines: frontend-Jobs +9 (tests/rcreduce.zig) and
+  tests-espice +24 (rcreduce 3, periodic_digital 9, stepmachine 6, matex_nl 6); loc +9 (Jobs.zig 350 → 359).
+  - Step 1 (8242931): fmt, style 0; elab_tests All 83 passed; name list identical; asm elab_bench 0; check
+    frontend-Jobs, tests-espice, main, tools-prepdump all 0; loc expand.zig 348, numbers.zig 145, +12.
+  - Step 2 (3872b19), with review fixes 6-8: fmt, style 0; core 162; elab_tests 89; esp 99; P1-P7 each RED as
+    above (87/2, 88/1, 88/1, 88/1, 87/2, 88/1, 84/5, the same tests); asm 0; check device, frontend-Jobs,
+    tests-espice, main, tools-prepdump all 0; utest device 45/45; frontend-Jobs 142/142 (133 + 9); tests-espice
+    285 pass, 6 skip (291; 261 + 24); loc 2930 → 3090, +160 (+154 staged, +6 the fixes).
+  - Step 3 (c653dea): fmt, style 0; check frontend-Jobs, tests-espice 0; utest frontend-Jobs 145/145 (142 + 2 + the
+    pwl pair); tests-espice 286 pass, 6 skip (292). Probes, one run each: fix 6 (the port block's n- back to
+    `batch.pins[k * batch.pins_per + 1]`): 144 pass, 1 fail, the pwl pair at build_agree.zig:62 (`current_row`, rows
+    4 and 5 swapped); the combined probe (no port-block `rowOf` lines, `.rank = 0`): 142 pass, 3 fail, the three
+    port pairs, each at build_agree.zig:62; tests-espice (z0 one slot early): 285 pass, 6 skip, 1 fail, lang_deck's
+    port test, `actual 0.9803921568627451 ... of expected 0.5`.

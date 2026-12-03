@@ -5,6 +5,7 @@ This branch (`claude/serene-ride-ta7dld`) merges `dev/netlist-language` (c57bcd2
 ## 0. Progress on the merged branch
 
 - 2026-12-03: both branches merged; conflicts resolved (see the merge commit).
+- 2026-12-03: E6c ports reviewed and implemented (3bc7a31 spec fixes, 8242931, 3872b19, c653dea): the review's fixes folded in (a port's n- past a pwl tail, with its legacy pair red then green; the source's proto once; no allocation without ports). Light core 162, elab 89, esp 99, lang 263, catalog 68; heavy device 45, frontend-Jobs 145, tests-espice 286 pass, 6 skip (292); corpus `--filter port` 15 of 16 (hspice/port_series_z0.sp: SprackNotFound, no sprack on PATH outside the nix shell); `-Dtest-filter=rcreduce:` exit 0. Logs: /home/user/e6c-impl-logs/.
 
 # Part A: dev/netlist-language
 
@@ -24,7 +25,7 @@ from here. Delete it at the swap (E15), with `handoff/`.
 | E5 publish | done, pushed | spec 8a24d62, code 1cbe195..ecfa731 |
 | E6a sources and waves | done, pushed | spec 3d90ddc, code de13644, f710dc9 |
 | E6b-1 references and filters | done, pushed | spec 8296557, code a826ab6, 427ae8f, fix 62b72c6 |
-| **E6c ports** | **spec measured, review NOT done** | `handoff/spec/E6c-ports.md`, `handoff/spec/E6c/` |
+| E6c ports | done, not pushed | spec fixes 3bc7a31, code 8242931, 3872b19, c653dea |
 | E6b-2 behavioural tapes | not started | scope: `handoff/spec/E6b1-references.md` section 12 |
 | E7 to E14 | not started | plan part 4 |
 | E4b conditional bodies, shrink pass | not started | `handoff/spec/E4-brief.md`; `handoff/README.md` section 8 |
