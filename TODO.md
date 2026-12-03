@@ -1,8 +1,49 @@
 # TODO: the merged plan
 
-This branch (`claude/serene-ride-ta7dld`) merges `dev/netlist-language` (c57bcd2, which contains `dev/performance`) and `claude/festive-planck-ix4o6j` (c757581). Part A is the netlist-language plan, part B the festive-planck plan, each as written on 2026-11-28; section 0 tracks progress on the merged branch.
+This branch (`development`, also pushed as `claude/serene-ride-ta7dld`) merges `dev/netlist-language` (c57bcd2, which contains `dev/performance`) and `claude/festive-planck-ix4o6j` (c757581). Part A is the netlist-language plan, part B the festive-planck plan, each as written on 2026-11-28; section 0 tracks progress on the merged branch.
 
 ## 0. Progress on the merged branch
+
+### Where it stopped (2026-12-03, paused on the owner's request)
+
+- **Branch:** `development`, the same commits as `claude/serene-ride-ta7dld`. Both source branches are merged in: `dev/netlist-language` (c57bcd2, which contains `dev/performance`) and `claude/festive-planck-ix4o6j` (c757581). Nothing is merged to `main`; that needs a PR whose checks pass.
+- **CI:** on 091e28b, `test` (release-safe, ubuntu and macos) and `cross` were green. `nix` was red: the `-Dgpu` build did not compile (lanes_ops.zig's `methodCode` lacked `trbdf2`). The fix 58fbaad is pushed; its nix run 47147436456 had not finished at the pause. Read it first.
+- **Done on this branch since the merge:** E6c ports, E6b-2a and E6b-2b behavioural tapes, the MATEX Krylov fix, the GPU compile fix, E7a phase 2 (staged and measured), and E7a step 1 (e10fa8f, a pure move of the settings writers out of template.zig).
+- **In progress, E7a:** the lead chose option (a) for the step-6 stop. A reserved key (`lmin lmax wmin wmax`) that a device's row declares is written to that device, as the legacy binds it. The spec is amended in sections 2.1 and 10, decisions 9 and 15. The re-staging of steps 3, 5 and 6 under `handoff/spec/E7/` started and is committed as work in progress. It is **not re-run**.
+- **Resume E7a here:**
+  1. Finish the re-staging of steps 3 and 5 for decision (a): about +5 lines in models.zig. Add a test that a device declaring `lmax` gets the written value, and a test that a device declaring nothing gets nothing; each needs a probe that goes red.
+  2. In models_test 11, drop `nf` from the Fake mos1 row; mos1.va has none.
+  3. Keep the `scale_wnflag` pair on bsim4.
+  4. Re-run steps 3-6 staged.
+  5. Implement steps 2-6, one commit each. Each commit must `cmp` against its staged copy and pass the full gate set: check, light, device, frontend-Jobs, tests-espice, fmt, style.
+  6. The live step-2 code equals `handoff/spec/E7/step2/` and was green when staged (device 66, frontend-Jobs 154). It was not committed because the commit-time gates had not run.
+- **Open oracle holes:**
+  - The `regress_test.zig` filter hole (below).
+  - E7a test 9 cannot see a swallowed allocation failure, because the model tables live in the arena: probes P3-9 to P3-9d stayed green.
+  - `wrong_kind` on a bins set that spans two families has no test.
+  - The `-Dgpu` build is compiled only by the nix job, not by the merge gate `test`.
+- **Next after E7a, in order:**
+  - E7b.
+  - E8 topology and shunts.
+  - E9 queries and start state. It must also cover the 8 unread options: gshunt, cshunt, rshunt, seed, sampling_method, search, soalimits, vpi.
+  - E10 report.
+  - E11 live values and variants.
+  - E12 statistics.
+  - E13 runs.
+  - E14 MOSRA, worst case and optimisation.
+  - Then E4b and the shrink pass, and Part A step 6.
+  - E15 (the swap) needs the owner's go-ahead.
+- **Part B (festive-planck) still open:**
+  - 5.7.1: the full analysis and espice run.
+  - 5.9: perstep.
+  - 5.10: multirate.
+  - 5.12: gpuhost.
+  - 5.13: BLR.
+  - 5.1: the VerA patches need push access to Scouren/VerA.
+  - 5.11 and 5.12 need a GPU.
+- **Method used throughout:** per section, spec, then independent review, then phase 2 (stage under `handoff/spec/<S>/stepN`, run, measure, record in section 14), then implement step by step (`cmp` against the staged copy, RED first, every mutation probe red once, gates), then the TODO line. A step more than 20% over its projection, or a false fact in the spec, stops for a lead decision. Builds: Debug with `-Dgpu=false -Dcuda-arch=none -Dhip-arch=none`, one zig process at a time, `-Dtest-roots=` per part (not `-Dtest-filter` to prove a test ran).
+
+### Log
 
 - 2026-12-03: both branches merged; conflicts resolved (see the merge commit).
 - 2026-12-03: CI run 47061876785 (81c4e0f) failed one test, `regress: MATEX runs a linear circuit` (diode pass): exprb's Krylov space hit a near breakdown, then H_m went NaN, then MatexDidNotConverge. Fixed in 7c79169 (krylov.zig: the exactPosterior check also runs when h_next <= 1e-4*w_norm, exprb only). ReleaseSafe analysis root: red 421/427 -> green 422/427 (5 skip); matex-nl 8/8; corpus matex/ 5/5. Logs: /home/user/fix-logs/. Margin: v(l) error at 0.84 of the test's tolerance.
@@ -31,11 +72,11 @@ from here. Delete it at the swap (E15), with `handoff/`.
 | E5 publish | done, pushed | spec 8a24d62, code 1cbe195..ecfa731 |
 | E6a sources and waves | done, pushed | spec 3d90ddc, code de13644, f710dc9 |
 | E6b-1 references and filters | done, pushed | spec 8296557, code a826ab6, 427ae8f, fix 62b72c6 |
-| E6c ports | done, not pushed | spec fixes 3bc7a31, code 8242931, 3872b19, c653dea |
+| E6c ports | done, pushed | spec fixes 3bc7a31, code 8242931, 3872b19, c653dea |
 | E6b-2 behavioural tapes | spec done (2e9b2c2, f86fc52, 724f9ca) | spec `handoff/spec/E6b2-tapes.md` |
-| E6b-2a tapes, device side | done, not pushed | phase 2 c7e44b1, step 1 ac4cde7, bind helper 5a9ff14, re-staged fa55b32, step 2 9549281 (lead: factor, then projection = measured, build.zig +162) |
-| E6b-2b tapes, elaboration and end to end | done, not pushed | phase 2 fb423e2, step 3 3c3004e, step 4 3658dfa |
-| E7a models, bins, scale | phase 2 staged (0f4e4c5), stopped at step 6 for a lead decision | `handoff/spec/E7-models.md` section 14, `handoff/spec/E7/` |
+| E6b-2a tapes, device side | done, pushed | phase 2 c7e44b1, step 1 ac4cde7, bind helper 5a9ff14, re-staged fa55b32, step 2 9549281 (lead: factor, then projection = measured, build.zig +162) |
+| E6b-2b tapes, elaboration and end to end | done, pushed | phase 2 fb423e2, step 3 3c3004e, step 4 3658dfa |
+| E7a models, bins, scale | phase 2 staged (0f4e4c5); lead chose (a) for the step-6 stop; step 1 done (e10fa8f); steps 2-6 to do (see section 0) | `handoff/spec/E7-models.md` section 14, `handoff/spec/E7/` |
 | E7b, E8 to E14 | not started | plan part 4 |
 | E4b conditional bodies, shrink pass | not started | `handoff/spec/E4-brief.md`; `handoff/README.md` section 8 |
 | E15 swap | blocked (SPRack), needs the owner's go-ahead | plan part 5 |
