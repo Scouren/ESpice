@@ -1,0 +1,325 @@
+//! Tests of the elaborator's models, `models.zig` and `variants.zig`,
+//! through `elaborate` over decks read by the reader, with the table
+//! `testing.fakes` (rows 19 to 24 are its models). Oracles: the guide,
+//! docs/using/language.md "Models" and "Subcircuits"; the binder's
+//! `polarityWrite` (src/device/catalog/binder.zig:129); the legacy rules
+//! the elaborator replaces, each cited where a test uses it:
+//! src/frontend/lang/model.zig:95-126 (`type=` and `level=` codes),
+//! src/frontend/Circuit/net_devices.zig:203-208 (`to_mfactor`),
+//! net_cards.zig:86-89 (keys no card binds), the legacy reader's
+//! `boundCard` (a card is checked on first use) and reader_models.zig
+//! `localRow`, `readModel` (one card per distinct local value set,
+//! named as the `.model`); handoff/README.md decision 9 (a modelled
+//! device takes the product of the multipliers above it); a failing
+//! allocator. Every deck has an instance naming each model it checks:
+//! a model's problems are reported on first use. `R0` comes first so no
+//! reported name has id 0. A literal is compared to 1e-15 relative, the
+//! reader's own accuracy; a whole number exactly.
+
+const std = @import("std");
+const testing = std.testing;
+const core = @import("core");
+const esp = @import("../esp/root.zig");
+const read = @import("../esp/testing.zig").read;
+const Want = @import("../esp/testing.zig").Want;
+const elab = @import("root.zig");
+const declare = @import("declare.zig");
+const template = @import("template.zig");
+const expand = @import("expand.zig");
+const variants = @import("variants.zig");
+const fakes = @import("testing.zig").fakes;
+const Allocator = std.mem.Allocator;
+const Design = core.Design;
+
+/// The rows of `testing.fakes` the tests name.
+const fdiode = 19;
+const fbjt = 20;
+const fmos = 21;
+const fhfet = 22;
+const fvar = 23;
+
+/// The local-model deck of the two variant tests: X1 and X3 give `dl`
+/// one value set, X2 another.
+const local_deck =
+    \\R0 (n0 0) resistor r=1
+    \\.subckt cell (a) is_p=1e-14 {
+    \\    .model dl diode is=is_p
+    \\    D1 (a 0) dl
+    \\}
+    \\X1 (p) cell
+    \\X2 (q) cell is_p=1e-15
+    \\X3 (r) cell is_p=1e-14
+    \\
+;
+
+// ---- private ----
+
+/// Reads and elaborates `src`, and compares its problems with `want`,
+/// row by row. The deck reads with no problem.
+fn expectProblems(src: []const u8, want: []const Want) !void {
+    var g = try read(src);
+    defer g.deinit();
+    try g.expectRows(&.{});
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    var have: std.ArrayList(u8) = .empty;
+    var need: std.ArrayList(u8) = .empty;
+    for (e.diags) |x| try have.print(a, "{t}@{d}:{s}\n", .{ x.code, x.at, if (x.arg == 0) "" else g.deck.names.str(@fromBackingInt(x.arg)) });
+    for (want) |w| try need.print(a, "{t}@{d}:{s}\n", .{ w.code, std.mem.find(u8, src, w.at).?, w.arg });
+    try testing.expectEqualStrings(need.items, have.items);
+}
+
+/// The writes of rows `first..end` of `d` as `key:value` words, each key
+/// by its name on row `dev` of `fakes`, each value `{e}`.
+fn writes(a: Allocator, d: Design, dev: u16, first: u32, end: u32) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (d.param[first..end], d.value[first..end], first..) |p, v, w| {
+        try out.print(a, "{s}{s}:{e}", .{ if (w > first) " " else "", fakes[dev].keys[@backingInt(p)], v });
+    }
+    return out.items;
+}
+
+/// The writes of model `id` of `d` (`writes`).
+fn modelWrites(a: Allocator, d: Design, id: u32) ![]const u8 {
+    const m = d.models[id];
+    return writes(a, d, @backingInt(m.device), m.writes.start, m.writes.start + m.writes.len);
+}
+
+/// The batch of `d` whose device is row `dev`.
+fn batchOf(d: Design, dev: u16) core.design.Batch {
+    for (d.batches) |b| {
+        if (@backingInt(b.device) == dev) return b;
+    }
+    unreachable; // a test asks only for a device its deck has
+}
+
+/// Instance `k`'s writes of the batch of row `dev` (`writes`).
+fn instanceWrites(a: Allocator, d: Design, dev: u16, k: u32) ![]const u8 {
+    const b = batchOf(d, dev);
+    return writes(a, d, dev, b.first[k], b.first[k + 1]);
+}
+
+/// Each model id of the batch of row `dev`, `.none` as `rows.none`.
+fn column(a: Allocator, d: Design, dev: u16) ![]const u32 {
+    const b = batchOf(d, dev);
+    const out = try a.alloc(u32, b.count());
+    for (b.model, out) |m, *o| o.* = @backingInt(m);
+    return out;
+}
+
+/// Elaborates `local_deck` up to the expansion with the variant memo's
+/// context `C`, and checks two models named `dl`, `is` 1e-14 and 1e-15,
+/// on the column {0, 1, 0}.
+fn expectLocal(comptime C: type) !void {
+    var g = try read(local_deck);
+    defer g.deinit();
+    const a = g.arena.allocator();
+    var d = try declare.declare(a, &g.deck);
+    try testing.expectEqual(0, d.diags.len);
+    const t = try template.compile(a, &g.deck, &d, &fakes);
+    try testing.expectEqual(0, t.diags.items.len);
+    const x = try expand.expandWith(1, C, a, &g.deck, &d, &t, &fakes);
+    try testing.expectEqual(0, x.diags.len);
+    try testing.expectEqual(2, x.design.models.len);
+    for (x.design.models) |m| try testing.expectEqualStrings("dl", g.deck.names.str(m.name));
+    try testing.expectEqualStrings("is:1e-14", try modelWrites(a, x.design, 0));
+    try testing.expectEqualStrings("is:1e-15", try modelWrites(a, x.design, 1));
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 0 }, try column(a, x.design, fdiode));
+}
+
+test "a .model row writes its type and keys in order" {
+    // Oracle: the guide (`type=pnp` is the second word of a BJT's pair)
+    // and binder.zig:129 (the second word writes -1 into the polarity
+    // parameter), by hand. Q1 leaves its substrate out: gummel_poon
+    // requires three pins.
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model q gummel_poon type=pnp is=2e-15 bf=50
+        \\Q1 (c b e) q
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    const d = e.design;
+    try testing.expectEqual(1, d.models.len);
+    try testing.expectEqualStrings("q", g.deck.names.str(d.models[0].name));
+    try testing.expectEqualStrings("type:-1e0 is:2e-15 bf:5e1", try modelWrites(a, d, 0));
+    try testing.expectEqualSlices(u32, &.{0}, try column(a, d, fbjt));
+    const b = batchOf(d, fbjt);
+    try testing.expectEqual(.none, b.pins[3]);
+    for (b.pins[0..3], [_][]const u8{ "c", "b", "e" }) |pin, name| try testing.expectEqualStrings(name, g.deck.names.str(d.node_names[@backingInt(pin)]));
+}
+
+test "type, level and family codes; numeric type passes on a family with no polarity" {
+    // Oracle: lang/model.zig:95-126 (a missing `type` is `missing_key`,
+    // a word not of the pair `unknown_family` with the value, `level=`
+    // `retired`), the guide's family table (mosvar's `type` and `typep`
+    // are numbers; `ltra` is documented, so "not yet") and diode.va:83
+    // (the diode declares `level`), by hand, one deck per row.
+    const head = "R0 (n0 0) resistor r=1\n";
+    const rows_ = [_]struct { []const u8, []const u8, Want }{
+        .{ ".model q gummel_poon is=1\n", "Q1 (c b e) q\n", .{ .code = .missing_key, .at = ".model q", .arg = "type" } },
+        .{ ".model q gummel_poon type=n\n", "Q1 (c b e) q\n", .{ .code = .unknown_family, .at = ".model q", .arg = "n" } },
+        .{ ".model q gummel_poon type=-1\n", "Q1 (c b e) q\n", .{ .code = .unknown_family, .at = ".model q", .arg = "-1" } },
+        .{ ".model d diode type=n\n", "D1 (a 0) d\n", .{ .code = .unknown_parameter, .at = ".model d", .arg = "type" } },
+        .{ ".model q gummel_poon type=npn level=1\n", "Q1 (c b e) q\n", .{ .code = .retired, .at = ".model q", .arg = "level" } },
+        .{ ".model x nosuch\n", "X1 (a b) x\n", .{ .code = .unknown_family, .at = ".model x", .arg = "nosuch" } },
+        .{ ".model lt ltra r=0.1\n", "T1 (a 0 b 0) lt\n", .{ .code = .not_expressible, .at = ".model lt", .arg = "ltra" } },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (rows_) |row| try expectProblems(try std.mem.concat(arena.allocator(), u8, &.{ head, row[0], row[1] }), &.{row[2]});
+    const passes = [_]struct { []const u8, u16, []const u8 }{
+        .{ ".model d diode level=3\nD1 (a 0) d\n", fdiode, "level:3e0" },
+        .{ ".model v mosvar type=-1 typep=1\nY1 (a b 0) v\n", fvar, "type:-1e0 typep:1e0" },
+    };
+    for (passes) |row| {
+        var g = try read(try std.mem.concat(arena.allocator(), u8, &.{ head, row[0] }));
+        defer g.deinit();
+        const a = g.arena.allocator();
+        const e = try elab.elaborate(a, &g.deck, &fakes);
+        try testing.expectEqual(0, e.diags.len);
+        try testing.expectEqual(row[1], @backingInt(e.design.models[0].device));
+        try testing.expectEqualStrings(row[2], try modelWrites(a, e.design, 0));
+    }
+}
+
+test "an unused model is never reported or made" {
+    // Oracle: the legacy `boundCard` (a card is checked when a device
+    // first binds it), `read_by_builder` (net_cards.zig:86-89: `vgs_max`
+    // binds on no card) and lead decision 9, by hand: `q` (no `type`)
+    // and `z` (no family) stand unused; `d`'s SOA limit is not written.
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model q gummel_poon is=1
+        \\.model z nosuch
+        \\.model d diode is=1e-14 vgs_max=5
+        \\D1 (a 0) d
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqual(1, e.design.models.len);
+    try testing.expectEqualStrings("is:1e-14", try modelWrites(a, e.design, 0));
+}
+
+test "an instance's m is the multiplier, never a grading or a knee" {
+    // Oracle: net_devices.zig:203-208 (`to_mfactor`: a card whose own
+    // `m` is its card's writes `mfactor`) and the guide ("`m=` is m
+    // parallel copies"), by hand: the diode's `m` is its grading, the
+    // HFET's its knee, the BJT's its multiplier.
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model d diode is=1e-14
+        \\.model h hfet1 type=n
+        \\.model q gummel_poon type=npn
+        \\D1 (a 0) d m=2
+        \\N1 (a b 0) h m=3
+        \\Q1 (a b 0) q m=4
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqualStrings("mfactor:2e0", try instanceWrites(a, e.design, fdiode, 0));
+    try testing.expectEqualStrings("mfactor:3e0", try instanceWrites(a, e.design, fhfet, 0));
+    try testing.expectEqualStrings("m:4e0", try instanceWrites(a, e.design, fbjt, 0));
+}
+
+test "a modelled device takes the product above it" {
+    // Oracle: README decision 9 (every modelled device takes the
+    // product of the `m` of the subcircuit instances above it), by
+    // hand: X1's `m=3` is each device's multiplier, appended after its
+    // own writes.
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model d diode is=1e-14
+        \\.model q gummel_poon type=npn
+        \\.model n mos1 type=n
+        \\.subckt cell (a) {
+        \\    D1 (a 0) d
+        \\    Q1 (a a 0) q
+        \\    M1 (a a 0 0) n w=1 l=2
+        \\}
+        \\X1 (p) cell m=3
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqualStrings("mfactor:3e0", try instanceWrites(a, e.design, fdiode, 0));
+    try testing.expectEqualStrings("m:3e0", try instanceWrites(a, e.design, fbjt, 0));
+    try testing.expectEqualStrings("w:1e0 l:2e0 m:3e0", try instanceWrites(a, e.design, fmos, 0));
+}
+
+test "the multiplier on a .model is refused; a diode's grading m is written" {
+    // Oracle: lead decision 3 (a `.model`'s multiplier is refused: the
+    // BJT's `m`), and the diode's `m` is its grading, a key of its own,
+    // by hand.
+    try expectProblems(
+        \\R0 (n0 0) resistor r=1
+        \\.model q gummel_poon type=npn m=2
+        \\Q1 (c b e) q
+        \\
+    , &.{.{ .code = .unknown_parameter, .at = ".model q", .arg = "m" }});
+    var g = try read(
+        \\R0 (n0 0) resistor r=1
+        \\.model d diode m=0.4
+        \\D1 (a 0) d
+        \\
+    );
+    defer g.deinit();
+    const a = g.arena.allocator();
+    const e = try elab.elaborate(a, &g.deck, &fakes);
+    try testing.expectEqual(0, e.diags.len);
+    try testing.expectEqualStrings("m:4e-1", try modelWrites(a, e.design, 0));
+}
+
+test "a local model is one variant per distinct value set" {
+    // Oracle: reader_models.zig `localRow` and `readModel` (one card per
+    // distinct value set, named as the `.model`), by hand.
+    try expectLocal(variants.Ctx);
+}
+
+test "a hash collision never merges two variants" {
+    // Oracle: as above, with every variant hashed to 0: only `eql`
+    // tells them apart.
+    const Collide = struct {
+        x: *const expand.Expander,
+        pub fn hash(_: @This(), _: variants.Variant) u64 {
+            return 0;
+        }
+        pub fn eql(c: @This(), a: variants.Variant, b: variants.Variant) bool {
+            return variants.Ctx.eql(.{ .x = c.x }, a, b);
+        }
+    };
+    try expectLocal(Collide);
+}
+
+test "elaborating models frees everything when an allocation fails" {
+    // Oracle: std.testing.checkAllAllocationFailures over a deck with a
+    // top-level model and a local model in two variants.
+    const S = struct {
+        fn run(gpa: Allocator, src: []const u8) !void {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            var deck = try esp.parse(arena.allocator(), testing.io, .{ .path = "deck.esp", .bytes = src });
+            try testing.expectEqual(0, deck.diags.items.len);
+            const e = try elab.elaborate(arena.allocator(), &deck, &fakes);
+            try testing.expectEqual(0, e.diags.len);
+            try testing.expectEqual(3, e.design.models.len);
+        }
+    };
+    const src = local_deck ++
+        \\.model q gummel_poon type=npn is=1e-15
+        \\Q1 (c b e) q
+        \\
+    ;
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{src});
+}

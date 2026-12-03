@@ -1181,20 +1181,113 @@ Stop, report and wait on any of these:
 
 Never edit a test or an assertion to make it pass, never skip a test, and never run a heavy root twice for one step.
 
-## 14. Phase 2 record (to be filled)
+## 14. Phase 2 record (2026-12-03, base aaef0ab; logs /home/user/e7-logs/)
 
-1. The base hash, and each section 12 fact.
-2. `loc` per file after each step, against section 7. If a part goes over 600, stop and report.
-3. The test counts per step.
-4. Every RED probe: the test that failed, and its message.
-5. The seven lang_deck values as run, with their relative errors.
-6. The `card_letter == 'm'` rows, against 2.2's list.
-7. A 1,000-bin, 10,000-instance MOS deck (`elab_bench.zig`, ReleaseFast):
-   - elaboration and `device.build` times, against one model;
-   - the count of `bindModel` calls;
-   - variant evaluation against the instance keys' time.
-8. Whether `Fake` can carry `descriptor.Polarity`.
-9. How E6b-2 refuses a live instance key.
+Staged files: `handoff/spec/E7/step1` to `step6`, each the files that step changes as they stand after it
+(copy steps 1 to N in order onto aaef0ab for the tree after step N; step 4's TODO.md has no section 0 line). Every count below is a run of
+the staged tree; every probe a run with one mutation, restored after (`pj/*.json`, `probes/*.log`).
+
+**STOPPED at step 6** (section 13): two facts the spec relies on are false; see "Stop" at the end. Steps 1-5 are
+staged and green; step 6's `scale_wnflag` pair is red as staged; nothing is implemented on the branch.
+
+1. **Base and section 12.** aaef0ab, with E6c and E6b-2 landed. Corrections:
+   - There is no `src/frontend/elab.zig`; the elaborator's root is `elab/root.zig` (the `elab +1` row of section 7
+     is root.zig's).
+   - `device/build.zig` is 468 code lines, not ≈ 388; `template.zig` 499; `Compiler` is pub.
+   - `card_letter` reaches the descriptor through `Select.card_letter` (default 0, set on `vdmos`): descriptor.zig
+     cannot import `select.kinds`.
+   - `hisimsoi` has 4 ports, not 5.
+   - `Fake` cannot carry `descriptor.Polarity` (item 8): `elab_tests` does not import the device module. It has
+     its own `enum { none, np, bjt }`.
+   - `template.compile` and `Compiler.deck` take `*Deck` (a diag's argument is interned: `missing_key:type`, a
+     number's text).
+   - `models.master` needs no `devices` in step 3 (a local or top-level exact name); it takes it again in step 5
+     (bins read `card_letter`).
+   - `variants.pick` is `expand.expandWith(W, C, ...)` calling `variants.pickWith(C, ...)`: the memo context is
+     chosen where the Expander is made.
+   - An expression `type=` keeps no text: its `unknown_family` has no argument.
+   - Jobs reports a model's refusal at `Elaborated.model_stmts[id]`, its argument the key named as the `.model`
+     wrote it (the key whose name equals the param's `field`, case ignored).
+   - Item 9: nothing sets `globals.Scope.live` yet (E11), and `Problem.init` refuses `live_params` with
+     `NotElaborated`. A live instance key never reaches the elaborator; models_test 13 sets `Scope.live` itself.
+     The rule (decision 5) is in `settings.modelled`.
+   - **False: mos1 has no `nf`** (models/mos1.va declares none), so the step-6 `scale_wnflag` pair as written is
+     refused by the legacy (`UnknownParameter`). The `Fake` mos1 row keeps `nf` (test 11 reads it).
+   - **False: "the legacy binds `lmin lmax wmin wmax` on no card"** (2.1, decision 9). `read_by_builder`
+     (net_cards.zig:86-89) only silences the "ignored" warning for a key the device leaves unbound. A device that
+     declares them binds them: bsim4va.va:748-763 (assigned, read by nothing), r2_cmc.va and r3_cmc.va (read:
+     a warning when the drawn l or w is outside them, r2_cmc.va:760-771). See "Stop".
+2. **Lines** (code lines, `loc.py`), against section 7:
+
+   | Step | File | Before → after | Projected |
+   |---|---|---|---|
+   | 1 | template.zig / settings.zig (moved) | 499 → 376 / 133 | 377 / 122 |
+   | 2 | select / descriptor / build | +5 / +3 / 468 → 491 (+23) | +18 / +8 / +38 |
+   | 3 | models.zig, variants.zig (new) | 171, 80 | ≈ 220, ≈ 115 |
+   | 3 | template, settings | 376 → 394 (+18), 133 → 146 (+13) | +18, — |
+   | 3 | expand, numbers, root, publish, Jobs, sources, device/root | +18, +17, +3, +2, +7, +2, +3 | +30, +12, +4, +12, +10, +3, — |
+   | 5 | models, variants, declare, settings | +51, +64, +4, +17 | +50, +90, +14, — |
+   | 5 | root | +0 (`reads` already counts every option but six read) | +4 |
+
+   E7a-1: 365 new production lines (+123 moved) against ≈ 489; E7a-2 (step 5): 136 against ≈ 158. No file over
+   500; numbers.zig is +17 against +12 (the NaN check at the `.model`); settings.zig +17 in step 5 holds the live
+   rule, which section 7 placed nowhere.
+3. **Counts** (base: light 688 with elab 96, device 61, frontend-Jobs 152, tests-espice 287 pass 6 skip):
+   - step 1: elab 96, light 688 (a pure move);
+   - step 2: device 66 (+5), frontend-Jobs 154 (+2);
+   - step 3: elab 105 (+9), light 697, frontend-Jobs 155 (+1: typeWrite);
+   - step 4: frontend-Jobs 160 (+5 pairs), tests-espice 293 pass 6 skip (+6);
+   - step 5: elab 109 (+4; RED first on the step-4 code: tests 10, 11, 13 and the allocation test red, 105 pass;
+     test 12 green there, its probes red below);
+   - step 6 (staged): tests-espice 294 pass 6 skip (+1); frontend-Jobs 161 pass 1 fail (`scale_wnflag`).
+4. **Probes** (each red unless said; the test that failed):
+   - P2-1 bind no model: device "binds a model row ... rebinds". P2-234: device refused-at-model, three-pin BJT,
+     mutual over a modelled inductor. P2-5: device OOM test (and leaks). P2-6: build_agree cmos_inverter.
+   - P3-1: test 1. P3-2a, 2b: test 2. P3-3 (model diags reported at compile): tests 2, 3 and 7. P3-4: build_agree
+     typeWrite. P3-5: test 4 (m). P3-6: test 5 (product). P3-7: test 7. P3-KG (KNOWN GAP rows back): root_test
+     include_lib, template_test's two, models tests.
+   - P3-8a (hash only the row): only the collision test red (spec: test 8); P3-8b (no frame in the variant):
+     tests 8, collision, 9 (models 4 vs 3); P3-8c: the collision test.
+   - **P3-9, 9b, 9c, 9d (swallowed allocation failures in models/variants): green.** The model and variant tables
+     live in the expansion arena, so `checkAllAllocationFailures` fails only the arena's node allocations and test 9
+     cannot see this class; the `errdefer` probe of the spec has no `errdefer` to remove.
+   - P4-a (`p` writes +1): build_agree typeWrite and elab_agree cmos_op. P4-b (no card_models): all five pairs.
+     P4-c (a local model named `x1.dl`): local_model.
+   - P4-1 (`n=1.1`): v(a) = 0.7206296851995 (spec 0.7206296852). P4-2 (the grading written): m=2's v(a) =
+     0.6551178956376. P4-3 (section typ): 0.6542576308023. P4-4 (`npn` writes -1): bjt_bias v(c) = 1.42978051044
+     and the m=3 test. P4-5 (`p` writes +1): v(out) = 1.20862857833. P4-6 (`m` writes `w`): m=3, ratio 1e6.
+   - P5-10a (no slack), P5-10b (first holding bin): test 10. P5-11a (`ad` scaled once), P5-11b (scale unread):
+     test 11. P5-12a (no fallback), P5-12b (bins on every row): test 12. P5-13 (no `l` read as 0), P5-13b (no
+     live check), P5-13c (no bound check): test 13.
+   - Not covered by any test: `wrong_kind` on a bins set across two families (2.2 "Checks").
+5. **lang_deck values as run** (`.option reltol=1e-9 abstol=1e-15 vntol=1e-12`; relative error to the hand value):
+
+   | Test | Value | Relative error |
+   |---|---|---|
+   | 1, v(a) | 0.6551178956376125 | 1.9e-14 |
+   | 2, v(a) | 0.6371897013229257 | 4.0e-14 |
+   | 3, v(a) / v(mid) | 0.739279092619096 / 0.369639546309548 | 2.6e-11 |
+   | 4, v(c) / i(vb) | 4.406692524754345 / -3.7802281732557e-6 | -5.6e-11 / 6.8e-11 |
+   | 5, VIN 0.9 / 0 | 0.27530770768810814 / 1.7999999984916668 | 3.9e-13 / abs 8e-12 |
+   | 7, i(vd) | -3.125000101e-5 | 3.2e-8 (the junction's 1.01e-12) |
+6. **`card_letter == 'm'` rows** (read off select.zig, not printed by a run): b3soidd b3soifd bsim1 bsim2 bsim3
+   bsim4va bsimbulk bsimcmg bsimimg bsimsoi_va hisim2_va hisimhv_va l_utsoi mos1 mos2 mos3 mos6 mos9 psp103, and
+   vdmos by `Select.card_letter`: 2.2's list.
+7. **Not measured**: the 1,000-bin, 10,000-instance bench (no bench deck written; the pick is four compares per
+   candidate, last first). `utest device`: 66 tests in 9 s against the base's 61 in 9 s.
+8. See 1 (no).
+9. See 1.
+
+**Stop.** Step 6's `scale_wnflag` pair, moved to bsim4 (its instances take `nf`), differs at
+`bsim4va[0].lmax`: the legacy binds 1e-6, the elaborator leaves the default 1, because 2.1 keeps every bin bound
+reserved. No simulated number moves on bsim4 (BSIM4Lmax is assigned and never read); on r2_cmc and r3_cmc the
+bounds decide a warning. Options for the lead:
+- (a) A reserved key the row declares is also written, as the legacy binds it: `ordinalOf` returns both rows
+  (about +5 lines in models.zig); `Ctx.hash` then sees it as an ordinary write. Steps 3 and 5 change; the pair goes
+  green on bsim4.
+- (b) Keep decision 9 and accept the difference: `scale_wnflag` moves to a family whose instances take `nf` and
+  that declares no bounds (bsimbulk, bsimcmg, bsimsoi), and a TODO line records the bsim4/CMC binding gap.
+- (c) Either, and test 11's Fake keeps `nf` on mos1 or moves to a bsim4-like row.
 
 ## 15. Review findings applied (E7-review.md, 076737b)
 
