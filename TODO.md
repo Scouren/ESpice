@@ -5,6 +5,7 @@ This branch (`claude/serene-ride-ta7dld`) merges `dev/netlist-language` (c57bcd2
 ## 0. Progress on the merged branch
 
 - 2026-12-03: both branches merged; conflicts resolved (see the merge commit).
+- 2026-12-03: E6b-2a done (5a9ff14 the bind helper, behaviour-preserving; fa55b32 re-staged; 9549281 step 2): check 0; device 61, frontend-Jobs 148 (pairs A-C byte-equal to legacy), tests-espice 286 pass 6 skip, light 681; every step-2 probe red. Logs: /home/user/e6b2a-logs/.
 - 2026-12-03: E6b-2a phase 2 (c7e44b1) and step 1 (ac4cde7, `device/bsource_tape.zig`): all 14 step-1 tests green, every probe red; step 2 staged and green (utest device 61, frontend-Jobs 148 with pairs A-C byte-equal to legacy, tests-espice 286 pass 6 skip, light 681) but STOPPED on its line projection (build.zig +156 vs +87); not implemented. After step 1: device 59, frontend-Jobs 145, tests-espice 286 pass 6 skip, light 681, fmt and style clean. Record: spec section 14. Logs: /home/user/e6b2a-logs/.
 - 2026-12-03: E6c ports reviewed and implemented (3bc7a31 spec fixes, 8242931, 3872b19, c653dea): the review's fixes folded in (a port's n- past a pwl tail, with its legacy pair red then green; the source's proto once; no allocation without ports). Light core 162, elab 89, esp 99, lang 263, catalog 68; heavy device 45, frontend-Jobs 145, tests-espice 286 pass, 6 skip (292); corpus `--filter port` 15 of 16 (hspice/port_series_z0.sp: SprackNotFound, no sprack on PATH outside the nix shell); `-Dtest-filter=rcreduce:` exit 0. Logs: /home/user/e6c-impl-logs/.
 
@@ -28,7 +29,7 @@ from here. Delete it at the swap (E15), with `handoff/`.
 | E6b-1 references and filters | done, pushed | spec 8296557, code a826ab6, 427ae8f, fix 62b72c6 |
 | E6c ports | done, not pushed | spec fixes 3bc7a31, code 8242931, 3872b19, c653dea |
 | E6b-2 behavioural tapes | spec done (2e9b2c2, f86fc52, 724f9ca) | spec `handoff/spec/E6b2-tapes.md` |
-| E6b-2a tapes, device side | step 1 done, not pushed; step 2 STOPPED | phase 2 c7e44b1 (staged `handoff/spec/E6b2/`), step 1 ac4cde7; step 2 staged and green but build.zig +156 against +87 projected (section 13's 20% rule): spec author decides |
+| E6b-2a tapes, device side | done, not pushed | phase 2 c7e44b1, step 1 ac4cde7, bind helper 5a9ff14, re-staged fa55b32, step 2 9549281 (lead: factor, then projection = measured, build.zig +162) |
 | E7 to E14 | not started | plan part 4 |
 | E4b conditional bodies, shrink pass | not started | `handoff/spec/E4-brief.md`; `handoff/README.md` section 8 |
 | E15 swap | blocked (SPRack), needs the owner's go-ahead | plan part 5 |
