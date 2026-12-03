@@ -16,7 +16,9 @@
 //! port source's n+ is its z0 resistor's, outside it, and it is its
 //! number's `.sp` port, or the - leg of a balanced one; the resistor is
 //! no card and no device of the deck's count, the node behind it never
-//! the output node.
+//! the output node. A behavioural source whose tape reads a branch
+//! current binds after every batch, so its card and its probe come after
+//! every batch's, as the old pass staged it (net_branches.zig:110-131).
 //! Cites: src/frontend/Circuit/net_builder.zig `publish` (the probes,
 //! `output_node`), net_card.zig:100-178 (the V and I tables, the drive,
 //! the AC rows, a tail's sources), net_cards.zig `sourceAc` and
@@ -62,8 +64,9 @@ pub const Batch = struct {
     /// Its unknowns' rows: those of the instance at bound place q are
     /// `rows[q * n_u ..][0..n_u]`.
     rows: []const u32,
-    /// The design instance at each bound place, when binding reordered
-    /// the batch (`Hooks.original_ids`); empty when it kept the order.
+    /// The design instance at each bound place, `rows.none` for a piece
+    /// of a behavioural tape, which no card names (`device.build`'s
+    /// `places`, `Hooks.original_ids`); empty when it kept the order.
     ids: []const u32 = &.{},
     /// The ordinal an instance's multiplier is written to (`m`, else
     /// `mfactor`), `.none` without one: it scales a current source's AC
@@ -124,21 +127,33 @@ pub fn publish(arena: Allocator, deck: *const Deck, el: *Elaborated, bound: Boun
         behind[@backingInt(db.pins[k * db.pins_per])] = true;
     };
     var nth: u32 = 0;
+    // Each device id's: its tape reads a branch current (a late instance).
+    const late = try arena.alloc(bool, d.deviceCount());
+    @memset(late, false);
+    const base = try arena.alloc(u32, d.batches.len + 1);
+    base[0] = 0;
+    for (d.batches, 0..) |db, k| base[k + 1] = base[k] + db.count();
+    for (d.tapes) |t| for (d.ops[t.ops.start..][0..t.ops.len]) |op| {
+        late[base[t.batch] + t.instance] = late[base[t.batch] + t.instance] or op.code == .i;
+    };
     // The batches in staging order: their bound order but for the
     // resistors' proto, which a port makes early (Builder.zig `countCard`
     // lists the legacy's cards as they stage).
     const order = try arena.alloc(u32, bound.batches.len);
     for (order, 0..) |*o, k| o.* = @intCast(k);
     std.sort.insertion(u32, order, bound.batches, earlier);
-    for (order) |o| {
+    // Bound: two passes, the late instances in the second.
+    for (0..2) |pass| for (order) |o| {
         const b = bound.batches[o];
         const db = d.batches[b.design];
         // The bound place of each design instance (prepared_deck.zig `frozenIndices`).
         const at = try arena.alloc(u32, db.count());
         for (at, 0..) |*x, k| x.* = @intCast(k);
-        for (b.ids, 0..) |id, q| at[id] = @intCast(q);
+        for (b.ids, 0..) |id, q| if (id != rows.none) {
+            at[id] = @intCast(q);
+        };
         ports[o] = b.ports;
-        assert(b.rows.len == @as(usize, db.count()) * b.n_u);
+        assert(b.rows.len == @as(usize, if (b.ids.len > 0) b.ids.len else db.count()) * b.n_u);
         const src = b.role == .vsource or b.role == .isource;
         const ax: []const f64 = if (src) el.aux[b.design] else &.{};
         const ax_first: []const u32 = if (src) el.aux_first[b.design] else &.{};
@@ -146,6 +161,7 @@ pub fn publish(arena: Allocator, deck: *const Deck, el: *Elaborated, bound: Boun
             const name = deck.names.str(db.names[k]);
             const pins = db.pins[k * db.pins_per ..][0..db.pins_per];
             if (b.design == res[0] and k < res[1]) continue;
+            if (late[base[b.design] + k] != (pass == 1)) continue;
             try cards.append(arena, .{ .type = db.device, .index = at[k], .name = name });
             // A source of a pwl's tail keeps no plan value: a card alone,
             // and no device of the deck's count (its statement's source is).
@@ -172,7 +188,7 @@ pub fn publish(arena: Allocator, deck: *const Deck, el: *Elaborated, bound: Boun
             }
             if (b.role == .isource) try i.append(arena, .{ .name = name, .pos = bound.node_rows[@backingInt(pins[0])], .neg = bound.node_rows[@backingInt(pins[1])], .m = multiplier(d, db, k, b.mult), .ac = acOf(plan) });
         }
-    }
+    };
     // Every named node, by row.
     const named = try arena.alloc([]const u8, bound.n);
     @memset(named, "");

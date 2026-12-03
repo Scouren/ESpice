@@ -220,7 +220,7 @@ Error: deck.sp: ParseError
 | `E3202` | a waveform where a measurement takes a value | v(), i() and time stand in a signal; a level, a key's value and a computed measurement read parameters and earlier results. |
 | `E4001` | no longer reported | Every statement lowers; the code is kept so that no code is renumbered. |
 | `E4002` | an argument the legacy card cannot leave out | Give the omitted arguments before it explicitly. |
-| `E4003` | a construct with no legacy card that means it | Write the construct in the legacy dialect, or leave it out. |
+| `E4003` | a construct with no legacy card that means it | Write the construct in the legacy dialect, or leave it out. In a behavioural source: `hertz`, a distribution of the circuit, or a non-constant power of a base not known to be 0 or more (write `abs(x)**y`). |
 | `E4004` | a sweep clause on a statement that takes none | Only an analysis takes sweep; vary a parameter with .step. |
 | `E4201` | a measurement inside arithmetic | Give the inner measurement its own .meas and use its name; only cross(...) - cross(...) combines two. |
 

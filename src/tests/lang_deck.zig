@@ -276,6 +276,52 @@ test "a port source into a matched load at the operating point: its z0 in series
     }
 }
 
+test "the docs twin controlled at the operating point: the four controlled sources and a B source give the guide's values" {
+    // Oracle: by hand (language.md "Primitives", "Behavioural sources";
+    // spec E6b2-tapes.md section 6, step 4). V1 sets v(in) = 2. E1: v(e) =
+    // 3·2 = 6. G1 (0 g in 0) 1 mS pushes 2 mA into g: v(g) = 2. Vsense is
+    // 0 V: v(sense) = 2, its current 2/2k = 1 mA into its + terminal
+    // (ngspice's sign). F1, gain 2: 2 mA into f, v(f) = 2. H1: v(h) =
+    // 500·1 mA = 0.5. B1: v(b) = 2·2/4 = 1 (div's 1e-32 leaves 4.0 in
+    // f64). The one nonlinear unknown is v(b), v(in) fixed: the second
+    // Newton iterate is exact, so 1e-9 relative is the solve's rounding.
+    // tests/lang/examples/controlled.esp, byte for byte.
+    const deck =
+        \\.title "The four controlled sources and a B source"
+        \\V1 (in 0) vsource  dc=2V
+        \\R1 (in 0) resistor r=1k
+        \\// vcvs: v(e) = 3 * v(in)
+        \\E1 (e 0 in 0) vcvs gain=3
+        \\RE (e 0)      resistor r=1k
+        \\// vccs: 1 mA/V from in, pushed into node g
+        \\G1 (0 g in 0) vccs gm=1mS
+        \\RG (g 0)      resistor r=1k
+        \\// The current through Vsense sets F1 (cccs) and H1 (ccvs)
+        \\Vsense (in sense) vsource dc=0
+        \\RS (sense 0) resistor r=2k
+        \\F1 (0 f)     cccs gain=2 probe=Vsense
+        \\RF (f 0)     resistor r=1k
+        \\H1 (h 0)     ccvs r=500Ohm probe=Vsense
+        \\RH (h 0)     resistor r=1k
+        \\// Behavioural source: any expression of node voltages
+        \\B1 (b 0) bsource v=v(in)*v(in)/4
+        \\RB (b 0) resistor r=1k
+        \\.op
+        \\
+    ;
+    const p = try run(.{ .bytes = .{ .data = deck, .origin = "controlled.esp" } }, true);
+    defer p.deinit();
+    const r = try p.result(@fromBackingInt(0));
+    try t.expectEqual(1, r.npoints);
+    const want = [_]struct { []const u8, f64 }{ .{ "v(in)", 2 }, .{ "v(e)", 6 }, .{ "v(g)", 2 }, .{ "v(sense)", 2 }, .{ "i(vsense)", 0.001 }, .{ "v(f)", 2 }, .{ "v(h)", 0.5 }, .{ "v(b)", 1 } };
+    for (want) |w| {
+        const col = for (r.varnames, 0..) |n, k| {
+            if (std.mem.eql(u8, n, w[0])) break k;
+        } else return error.NoColumn;
+        try t.expectApproxEqRel(w[1], r.data[col], 1e-9);
+    }
+}
+
 test "the language path refuses what it does not read yet: a live parameter, a statement" {
     // Oracle: Options.language's doc and Elaborated.unread, by hand.
     try t.expectError(error.NotElaborated, api.Problem.init(t.allocator, t.io, .{ .source = .{ .bytes = .{ .data = divider_esp, .origin = "d.esp" } }, .language = true, .live_params = &.{"r"} }));

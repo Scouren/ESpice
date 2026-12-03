@@ -381,3 +381,42 @@ test "a port first in the deck and a capacitor: the cards in the order the batch
         \\
     , try text(a, dk));
 }
+
+test "a tape that reads a branch current, bound: its card and its probe after every batch's" {
+    // Oracle: the old pass by hand (net_branches.zig:110-131: a B source
+    // that reads a branch current is staged after every card). Nodes in
+    // walk order: 0, a, o, p. Bound in letter order: V1 numbers a 1, its
+    // branch 2; the bsource batch stages B2 first (p 3, its branch 4);
+    // the resistors number o 5; B1, late, last: its branch 6, at place 1
+    // (ids 1, 0); n = 7, the trash row 7. Cards and branch probes: V1,
+    // B2, the resistors, then B1; then rows 1, 3, 5 by row. The output
+    // node is the last net, p: 3.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const deck, var e = try elaborated(a,
+        \\V1 (a 0) vsource dc=2V
+        \\R1 (a 0) resistor r=1k
+        \\B1 (o 0) bsource v=i(V1)*2
+        \\B2 (p 0) bsource v=v(a)
+        \\R2 (o 0) resistor r=1k
+        \\
+    );
+    const bound: publish.Bound = .{ .n = 7, .node_rows = &.{ 0, 1, 5, 3 }, .batches = &.{
+        .{ .design = 1, .role = .vsource, .ports = 2, .n_u = 3, .rows = &.{ 1, 7, 2 } },
+        .{ .design = 2, .role = .branch, .ports = 2, .n_u = 3, .rows = &.{ 3, 7, 4, 5, 7, 6 }, .ids = &.{ 1, 0 } },
+        .{ .design = 0, .role = .other, .ports = 2, .n_u = 2, .rows = &.{ 1, 7, 5, 7 } },
+    } };
+    const dk = try publish.publish(a, &deck, &e, bound);
+    try testing.expectEqualStrings(
+        \\probes 2:i(v1) 4:i(b2) 6:i(b1) 1:v(a) 3:v(p) 5:v(o)
+        \\drive 1 2 output 3 zero 14/14
+        \\v v1:2:1:0:0:0:0:0
+        \\i
+        \\ac v1:0:2:0:0:1:0
+        \\cards d4:v1:0 d15:b2:0 d0:r1:0 d0:r2:1 d15:b1:1
+        \\ports 2 2 2
+        \\devices 5 ports 0
+        \\
+    , try text(a, dk));
+}

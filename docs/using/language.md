@@ -186,20 +186,22 @@ A comparison and a logic operator give 1 or 0. Nesting goes 256 levels deep.
 | Functions | `sqrt exp ln log log10 abs floor ceil min max pow pwr sin cos tan atan tanh sinh cosh asin acos asinh acosh atanh sgn nint sqr int idiv mod` |
 | Statistics | `agauss gauss aunif unif limit` ([Statistics](#statistics)) |
 | In a parameter, or a device or model value, also | `temper`, the circuit temperature in °C |
-| In a behavioural source only | `v(n)`, `v(a, b)`, `i(name)`, `time`, `hertz`, and `u uramp u2 eq0 ne0 gt0 lt0 ge0 le0 pwl ddt` |
+| In a behavioural source only | `v(n)`, `v(a, b)`, `i(name)`, `time`, and `u uramp u2 eq0 ne0 gt0 lt0 ge0 le0 pwl ddt` |
 
 A function has one meaning wherever it stands:
 
 - `x ** y` and `pow(x, y)` are the real power. A negative base with a
   fractional exponent has no real value: it fails the deck in a parameter
-  and is not defined in a behavioural source.
+  and is not defined in a behavioural source. There, an exponent that is
+  not a constant needs a base known to be 0 or more: `abs(x)`, `sqrt(x)`,
+  `exp(x)` or a constant ≥ 0; any other base is refused (E4003).
 - `pwr(x, y)` is sign(x)·|x|^y.
 - `mod(a, b)` is a − b·trunc(a/b). `idiv(a, b)` is trunc(|a/b|):
   `idiv(-7, 2)` is 3. `int(x)` drops the fraction, `nint(x)` rounds to the
   nearest whole number, `sqr(x)` is x·x and `sgn(x)` is −1, 0 or 1.
 - `log` is the natural logarithm, as `ln`; `log10` is base 10.
 - `min` and `max` take two arguments.
-- `u(x)` is 1 for x > 0 and 0 otherwise; `uramp(x)` is x for x > 0 and 0
+- `u(x)` is 1 for x > 0, 0.5 at 0 and 0 below; `uramp(x)` is x for x > 0 and 0
   otherwise; `u2(x)` is 0 below 0, x up to 1 and 1 above; `eq0 ne0 gt0 lt0
   ge0 le0` are 1 when x compares so with 0, else 0; `pwl(x, x1, y1, x2,
   y2, ...)` is the piecewise-linear table through the points, its end
@@ -281,7 +283,7 @@ The masters that need no model.
 | `vccs` | `p n cp cn` | `gm=` conductance; `m` | `G1 p n cp cn gm` |
 | `cccs` | `p n` | `gain=`; `probe=` a voltage source | `F1 p n Vsense gain` |
 | `ccvs` | `p n` | `r=` resistance; `probe=` a voltage source | `H1 p n Vsense r` |
-| `bsource` | `p n` | `v=` or `i=` an expression ([Behavioural sources](#behavioural)); `tc1` `tc2` `m` | `B1 p n V={...}` |
+| `bsource` | `p n` | `v=` or `i=` an expression ([Behavioural sources](#behavioural)); `tc1` `tc2`, and `m` with `i=` | `B1 p n V={...}` |
 | `tline` | `a1 b1 a2 b2` | `z0=` resistance; `td=` time, or `f=` frequency with `nl` | `T1 a1 b1 a2 b2 Z0= TD=` |
 
 `r`, `c`, `l`, `k`, `gain`, `gm`, `z0` and each `probe` are required. A
@@ -372,8 +374,11 @@ B3 (out 0) bsource v=laplace(v(in), num=[1], den=[1, 1ms])
 
 `v=` makes the source a voltage, `i=` a current; exactly one is given. The
 expression reads the circuit through `v(n)`, `v(a, b)`, `i(source)`,
-`time`, `temper` and `hertz`. Instance parameters may follow (`tc1=`,
-`tc2=`, `m=`).
+`time` and `temper`; `hertz` is refused there (E4003). Instance
+parameters may follow (`tc1=`, `tc2=`, and with `i=` only `m=`: on `v=`
+it is E5003). `v()` of a dotted name such as `v(x1.out)` reads a net the
+subcircuit has already named, and is refused otherwise (E5016): bring
+the net out through a port of the subcircuit.
 
 These forms stand alone as the whole value:
 

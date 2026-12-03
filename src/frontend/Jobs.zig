@@ -255,20 +255,25 @@ pub fn prepareLanguage(io: std.Io, lib: *const device.Library, sim_arena: Alloca
     };
     errdefer circuit.deinit();
     std.debug.assert(node_rows[0] == core.GROUND);
-    std.debug.assert(el.stmts.len == el.design.batches.len and circuit.batches.len == el.design.batches.len);
-    const batches = try scratch.alloc(publish.Batch, circuit.batches.len);
-    for (batches, circuit.batches, circuit.batch_types) |*b, cb, t| {
+    std.debug.assert(el.stmts.len == el.design.batches.len and circuit.batches.len >= el.design.batches.len);
+    // A batch of tape pieces alone has no design batch and no card (`device.build`).
+    const batches = try scratch.alloc(publish.Batch, el.design.batches.len);
+    var n_bound: usize = 0;
+    for (circuit.batches, circuit.batch_types) |cb, t| {
+        const design: u32 = for (el.design.batches, 0..) |db, k| {
+            if (db.device == t) break @intCast(k);
+        } else continue;
         const d = &B.descriptors[@backingInt(t)];
+        const b = &batches[n_bound];
+        n_bound += 1;
         b.* = .{
-            .design = for (el.design.batches, 0..) |db, k| {
-                if (db.device == t) break @intCast(k);
-            } else unreachable, // `build` binds the design's batches alone
+            .design = design,
             .role = if (t == B.deviceType(.vsource)) .vsource else if (t == B.deviceType(.isource)) .isource else if (probed(t)) .branch else .other,
             .ports = lib.vtable(t).num_ports,
             .n_u = cb.n_u,
             .rank = @intCast(device.stageRank(t)),
             .rows = cb.hooks.scatter_tapes(cb.ctx).rows,
-            .ids = if (cb.hooks.original_ids) |ids| ids(cb.ctx) else &.{},
+            .ids = try idsOf(scratch, el.design, design, places, cb),
             .mult = d.resolve("m") orelse d.resolve("mfactor") orelse .none,
             // The legacy pass probes a branch by its `flow(p,n)` unknown
             // (net_devices.zig `internalRow`).
@@ -277,6 +282,7 @@ pub fn prepareLanguage(io: std.Io, lib: *const device.Library, sim_arena: Alloca
             } else null,
         };
     }
+    std.debug.assert(n_bound == batches.len);
     const deck_out = try publish.publish(sim_arena, &deck, &el, .{ .n = circuit.n, .node_rows = node_rows, .batches = batches });
     return .{ .circuit = circuit, .deck = deck_out };
 }
@@ -308,9 +314,29 @@ pub fn resolveQueries(arena: Allocator, prepared: *const Prepared, directive_tex
 /// voltage-output filter's (net_builder.zig `publish`: the L table, then
 /// `br`, which net_passive.zig and net_filters.zig fill).
 fn probed(t: device.DeviceType) bool {
-    const kinds = [_]device.DeviceType{ B.deviceType(.inductor), B.deviceType(.vcvs), B.deviceType(.ccvs), B.deviceType(.vcvs_laplace), B.deviceType(.vcvs_delay) };
-    std.debug.assert(kinds.len == 5);
+    const kinds = [_]device.DeviceType{ B.deviceType(.inductor), B.deviceType(.vcvs), B.deviceType(.ccvs), B.deviceType(.vcvs_laplace), B.deviceType(.vcvs_delay), B.deviceType(.bsource), B.deviceType(.bsource_d) };
+    std.debug.assert(kinds.len == 7);
     return std.mem.findScalar(device.DeviceType, &kinds, t) != null;
+}
+
+/// The design instance of design batch `design` at each frozen place of
+/// its circuit batch `cb`, `esp_rows.none` for a tape's piece: `places`
+/// gives each device's add ordinal (`device.build`), `original_ids` each
+/// frozen place's. Empty when the two orders agree and there is no piece.
+fn idsOf(scratch: Allocator, design: core.Design, b: u32, places: []const u32, cb: anytype) Allocator.Error![]const u32 {
+    const added = if (cb.hooks.original_ids) |ids| ids(cb.ctx) else &.{};
+    const n = cb.hooks.scatter_tapes(cb.ctx).rows.len / cb.n_u;
+    var first: u32 = 0;
+    for (design.batches[0..b]) |db| first += db.count();
+    const count = design.batches[b].count();
+    if (added.len == 0 and n == count) return &.{};
+    const by_add = try scratch.alloc(u32, n);
+    @memset(by_add, esp_rows.none);
+    for (0..count) |k| by_add[places[first + k]] = @intCast(k);
+    const out = try scratch.alloc(u32, n);
+    for (out, 0..) |*o, q| o.* = by_add[if (added.len > 0) added[q] else q];
+    std.debug.assert(added.len == 0 or added.len == n);
+    return out;
 }
 
 /// Appends `found` to `diags.*` and logs each row with its file, line and

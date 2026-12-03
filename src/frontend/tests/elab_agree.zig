@@ -305,6 +305,179 @@ const port_first_esp =
     \\
 ;
 
+/// docs/examples/controlled.sp and tests/lang/examples/controlled.esp,
+/// byte for byte: the four controlled sources and a B source.
+const controlled_sp =
+    \\The four controlled sources and a B source
+    \\V1 in 0 DC 2
+    \\R1 in 0 1k
+    \\* VCVS: v(e) = 3 * v(in)
+    \\E1 e 0 in 0 3
+    \\RE e 0 1k
+    \\* VCCS: 1 mA/V from in, pushed into node g
+    \\G1 0 g in 0 1m
+    \\RG g 0 1k
+    \\* Current through Vsense sets F (CCCS) and H (CCVS)
+    \\Vsense in sense DC 0
+    \\RS sense 0 2k
+    \\F1 0 f Vsense 2
+    \\RF f 0 1k
+    \\H1 h 0 Vsense 500
+    \\RH h 0 1k
+    \\* Behavioural source: any expression of node voltages
+    \\B1 b 0 V={v(in)*v(in)/4}
+    \\RB b 0 1k
+    \\.op
+    \\.end
+    \\
+;
+
+const controlled_esp =
+    \\.title "The four controlled sources and a B source"
+    \\V1 (in 0) vsource  dc=2V
+    \\R1 (in 0) resistor r=1k
+    \\// vcvs: v(e) = 3 * v(in)
+    \\E1 (e 0 in 0) vcvs gain=3
+    \\RE (e 0)      resistor r=1k
+    \\// vccs: 1 mA/V from in, pushed into node g
+    \\G1 (0 g in 0) vccs gm=1mS
+    \\RG (g 0)      resistor r=1k
+    \\// The current through Vsense sets F1 (cccs) and H1 (ccvs)
+    \\Vsense (in sense) vsource dc=0
+    \\RS (sense 0) resistor r=2k
+    \\F1 (0 f)     cccs gain=2 probe=Vsense
+    \\RF (f 0)     resistor r=1k
+    \\H1 (h 0)     ccvs r=500Ohm probe=Vsense
+    \\RH (h 0)     resistor r=1k
+    \\// Behavioural source: any expression of node voltages
+    \\B1 (b 0) bsource v=v(in)*v(in)/4
+    \\RB (b 0) resistor r=1k
+    \\.op
+    \\
+;
+
+/// The four behavioural devices in batch order (`bsource`, `bsource_d`,
+/// `bsource_di`, `bsource_i`; spec decision 11), a `pwl`, a subcircuit
+/// parameter in an expression and a `table` form.
+const variants_sp =
+    \\variants
+    \\V1 a 0 DC 2
+    \\R1 a 0 1k
+    \\B1 b 0 V={v(a)*3}
+    \\RB b 0 1k
+    \\B5 p 0 V={pwl(v(a), 0, 0, 1, 2, 4, 3)}
+    \\RP p 0 1k
+    \\.subckt sc o i k=2
+    \\B1 o 0 V={k*v(i)}
+    \\R1 o 0 1k
+    \\.ends sc
+    \\X1 s a sc k=3
+    \\E1 t 0 TABLE {v(a)} = (0,0) (4,8)
+    \\RT t 0 1k
+    \\B3 d 0 V={ddt(v(a))+v(a)}
+    \\RD d 0 1k
+    \\B4 e 0 I={ddt(v(a))+v(a)}
+    \\RE e 0 1k
+    \\B2 c 0 I={v(a)*2}
+    \\RC c 0 1k
+    \\.op
+    \\.end
+    \\
+;
+
+const variants_esp =
+    \\.title "variants"
+    \\V1 (a 0) vsource dc=2V
+    \\R1 (a 0) resistor r=1k
+    \\B1 (b 0) bsource v=v(a)*3
+    \\RB (b 0) resistor r=1k
+    \\B5 (p 0) bsource v=pwl(v(a), 0, 0, 1, 2, 4, 3)
+    \\RP (p 0) resistor r=1k
+    \\.subckt sc (o i) k=2 {
+    \\    B1 (o 0) bsource v=k*v(i)
+    \\    R1 (o 0) resistor r=1k
+    \\}
+    \\X1 (s a) sc k=3
+    \\E1 (t 0) bsource v=table(v(a), points=[(0, 0), (4, 8)])
+    \\RT (t 0) resistor r=1k
+    \\B3 (d 0) bsource v=ddt(v(a))+v(a)
+    \\RD (d 0) resistor r=1k
+    \\B4 (e 0) bsource i=ddt(v(a))+v(a)
+    \\RE (e 0) resistor r=1k
+    \\B2 (c 0) bsource i=v(a)*2
+    \\RC (c 0) resistor r=1k
+    \\.op
+    \\
+;
+
+/// A sum of nine node voltages: more controls than one `bsource` has
+/// (eight), so the lowering cuts a piece off (net_tape.zig:65-72).
+const pieces_sp =
+    \\pieces
+    \\V1 n1 0 DC 9
+    \\R1 n1 n2 1k
+    \\R2 n2 n3 1k
+    \\R3 n3 n4 1k
+    \\R4 n4 n5 1k
+    \\R5 n5 n6 1k
+    \\R6 n6 n7 1k
+    \\R7 n7 n8 1k
+    \\R8 n8 n9 1k
+    \\R9 n9 0 1k
+    \\B1 o 0 V={v(n1)+v(n2)+v(n3)+v(n4)+v(n5)+v(n6)+v(n7)+v(n8)+v(n9)}
+    \\RO o 0 1k
+    \\.op
+    \\.end
+    \\
+;
+
+const pieces_esp =
+    \\.title "pieces"
+    \\V1 (n1 0) vsource dc=9V
+    \\R1 (n1 n2) resistor r=1k
+    \\R2 (n2 n3) resistor r=1k
+    \\R3 (n3 n4) resistor r=1k
+    \\R4 (n4 n5) resistor r=1k
+    \\R5 (n5 n6) resistor r=1k
+    \\R6 (n6 n7) resistor r=1k
+    \\R7 (n7 n8) resistor r=1k
+    \\R8 (n8 n9) resistor r=1k
+    \\R9 (n9 0) resistor r=1k
+    \\B1 (o 0) bsource v=v(n1)+v(n2)+v(n3)+v(n4)+v(n5)+v(n6)+v(n7)+v(n8)+v(n9)
+    \\RO (o 0) resistor r=1k
+    \\.op
+    \\
+;
+
+/// A tape that reads a ccvs's and a voltage source's branch: bound after
+/// every batch, its card and its probe last (net_branches.zig:110-131).
+const late_sp =
+    \\late
+    \\Vs a 0 DC 2
+    \\R1 a o2 1k
+    \\R2 o2 0 1k
+    \\B1 o 0 V={i(H1)*2+i(Vs)}
+    \\R3 o 0 1k
+    \\H1 p 0 Vs 500
+    \\R4 p 0 1k
+    \\.op
+    \\.end
+    \\
+;
+
+const late_esp =
+    \\.title "late"
+    \\Vs (a 0) vsource dc=2V
+    \\R1 (a o2) resistor r=1k
+    \\R2 (o2 0) resistor r=1k
+    \\B1 (o 0) bsource v=i(H1)*2+i(Vs)
+    \\R3 (o 0) resistor r=1k
+    \\H1 (p 0) ccvs r=500Ohm probe=Vs
+    \\R4 (p 0) resistor r=1k
+    \\.op
+    \\
+;
+
 // ---- private ----
 
 /// The corpus deck tests/conformance/tests/netlist/tran/pwl_long.sp in
@@ -454,6 +627,22 @@ test "a port on a pwl past 64 points, its n- no ground, prepares as its legacy t
     defer arena_state.deinit();
     const a = arena_state.allocator();
     try agree(try portPwl(a, true), try portPwl(a, false));
+}
+
+test "the docs twin controlled prepares as its legacy twin: four controlled sources and a B source's tape" {
+    try agree(controlled_sp, controlled_esp);
+}
+
+test "the four behavioural devices, a pwl, a table form and a subcircuit parameter prepare as their legacy twin" {
+    try agree(variants_sp, variants_esp);
+}
+
+test "a tape past one bsource's controls prepares as its legacy twin: its piece a bsource no card names" {
+    try agree(pieces_sp, pieces_esp);
+}
+
+test "a tape that reads branch currents prepares as its legacy twin: bound after every batch, its card and probe last" {
+    try agree(late_sp, late_esp);
 }
 
 test "a value a device refuses is a row at its statement; a statement no stage reads yet is NotElaborated" {
