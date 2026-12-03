@@ -2,33 +2,36 @@
 
 Read `RULES.md` in this directory first, then all of this file. Zig is 0.18.0-dev.349.
 
-**Status: PHASE 1, design only.** Nothing in this file has been compiled or run: the author ran no Zig (the
-machine's one build slot was another agent's). Every count marked **[measure]** is phase 2's (section 14). No
-staged files: the shapes are given verbatim in section 4 and the algorithms in section 2; phase 2 writes the staged
-files at `$SPEC/E6b2a/step1..2` and `$SPEC/E6b2b/step3..4` once it can compile them.
+**Status: PHASE 1, design only, revision 2.** The independent review (`E6b2-review.md`, 24f52eb) and the lead's
+answers are applied (section 15 maps each finding to its change). Nothing here is compiled or run: the author ran no
+Zig. Every **[measure]** is phase 2's (section 14). No staged files: the surface is verbatim in section 4 and the
+algorithms in section 2; phase 2 writes the staged files at `$SPEC/E6b2a/step1..2` and `$SPEC/E6b2b/step3..4` once it
+can compile them.
 
 - **Section.** E6b-2 of `E-elaborator-plan.md` part 4, as E6b-1's section 12 and TODO.md Part A item 3 hand it over.
-- **Split.** The projection is about 625 production lines (section 7, totals), over the 600 line. So it ships as two
-  sections, each its own branch and pull request:
-  - **E6b-2a, the device side (≈ 385 lines):** a new lowering `src/device/bsource_tape.zig` from `core.expr` to the
-    bsource opcodes with control pins and pieces, and `device.build` reading `Design.tapes`. Its oracle is the
-    legacy path on hand-written Designs (build_agree): no elaborator change.
-  - **E6b-2b, the elaborator (≈ 240 lines):** a `bsource` expression becomes a `Design.tapes` row, `v()` and `i()`
-    resolve per instance, the device among four, `table`, Jobs and publish, and the `controlled` twin end to end.
-  - The cut is between steps 2 and 3: E6b-2b reads only E6b-2a's public surface (section 4), which 2a's tests fix.
+- **Split (lead: accepted).** ≈ 650 production lines (section 7, totals), so two sections; each is under 600, so no
+  further split:
+  - **E6b-2a, the device side (≈ 380), steps 1-2:** a new lowering `src/device/bsource_tape.zig` from `core.expr` to
+    the bsource opcodes with control pins and pieces, and `device.build` reading `Design.tapes`. Oracles: bsource.va's
+    opcode table through a scalar interpreter in the test, and the legacy path on hand-written Designs (build_agree).
+    No elaborator change.
+  - **E6b-2b, the elaborator (≈ 270), steps 3-4:** a `bsource` expression becomes a `Design.tapes` row, `v()` and
+    `i()` resolve per instance, the device among four, `table`, Jobs and publish, the `controlled` twin end to end.
+  - The cut is between steps 2 and 3: E6b-2b reads only E6b-2a's public surface (section 4).
 - **Base.** `dev/netlist-language` at 81c4e0f with **E6c landed** (not landed at 81c4e0f: its staged files are in
-  `$SPEC/E6c/step1..3`). This design was made on 81c4e0f with E6c's staged files laid over it. When E6c lands, the
-  implementer's step 0 rechecks every fact in section 12 against the landed tree.
+  `$SPEC/E6c/step1..3`). This design was made on 81c4e0f with E6c's staged files laid over it. The implementer's
+  step 0 rechecks every fact in section 12 against the landed tree.
 - **Files owned.**
-  - E6b-2a step 1: create `src/device/bsource_tape.zig`, `src/device/bsource_tape_test.zig`.
-  - E6b-2a step 2: replace `src/device/build.zig`, `src/device/select.zig` (four rows), `src/device/root.zig` (one
-    export), `src/core/design.zig` (one doc comment), `src/frontend/Jobs.zig` (the `places` buffer and the ids),
-    `src/device/tests/build.zig`, `src/frontend/tests/build_agree.zig`.
-  - E6b-2b step 3: replace `src/frontend/elab/{globals,filters,template,expand,numbers,refs,root,testing,root_test}.zig`,
+  - Step 1: create `src/device/bsource_tape.zig`, `src/device/bsource_tape_test.zig`.
+  - Step 2: replace `src/device/build.zig`, `src/device/select.zig` (`pins_hidden` on four rows, nothing else),
+    `src/device/root.zig` (one export), `src/core/design.zig` (one doc comment), `src/frontend/Jobs.zig` (the
+    `places` buffer passed to `build`, nothing else), `src/device/tests/build.zig`,
+    `src/frontend/tests/build_agree.zig`.
+  - Step 3: replace `src/frontend/elab/{globals,filters,template,expand,numbers,refs,root,testing,root_test}.zig`,
     `src/frontend/elab_tests.zig`; create `src/frontend/elab/tapes.zig`, `src/frontend/elab/tapes_test.zig`.
-  - E6b-2b step 4: replace `src/frontend/elab/publish.zig`, `src/frontend/elab/publish_test.zig`,
-    `src/frontend/Jobs.zig`, `src/frontend/tests/elab_agree.zig`, `src/tests/lang_deck.zig`, `docs/using/language.md`
-    (the rows of section 1, if the lead takes them).
+  - Step 4: replace `src/frontend/elab/publish.zig`, `publish_test.zig`, `src/frontend/Jobs.zig` (`ids` from `places`,
+    `probed`, the piece-only batches), `src/frontend/tests/elab_agree.zig`, `src/tests/lang_deck.zig`,
+    `docs/using/language.md`, `docs/using/diagnostics.md`, `CHANGELOGS.md`.
   - Nothing else: no `models/*.va`, no legacy `Netlist/` or `Circuit/` file (the legacy `bsrc_tape.zig` and
     `net_tape.zig` do NOT move and are not edited), no diagnostic code, no `build.zig` of the build system, no CI.
 - **What `espice` runs by default does not change.** Only `Options.language`, the tests and `prepdump --lang` take
@@ -36,25 +39,27 @@ files at `$SPEC/E6b2a/step1..2` and `$SPEC/E6b2b/step3..4` once it can compile t
 
 ## The first questions, answered
 
-1. **Scope.** A `bsource` whose `v=` or `i=` is an expression (not `laplace`, `pole`, `delay`: those are E6b-1's
-   filters): its tape in `Design.tapes`, its `v(node)` rows as `NodeId`s and `i(name)` rows as `DeviceId`s resolved
-   in the instance's own scope, the device among `bsource`, `bsource_i`, `bsource_d`, `bsource_di` by output and
-   `ddt`, the lowering to the opcodes of `models/bsource.va` with control pins and pieces, `table` and `pwl`,
-   `pins_hidden = 8` on the four rows, P4's `tapes.len == 0` assert dropped, and the `controlled` twin end to end.
-   Not here: `hertz` in a bsource (refused, decision 3), `mod`, `idiv`, `int` (refused, decision 6), the E/G `TABLE`
-   of the legacy reader (the translator writes the `table` form), any analysis.
-2. **Data.** One `Tape` row per behavioural instance (an existing table). Its ops are `core.expr` rows; a `v` row's
-   `a`/`b` are `NodeId`s, an `i` row's `a` a `DeviceId`. No new column on `Design`. One new out column of
-   `device.build`, `places: []u32` per device (its ordinal in its frozen prototype; section 3).
+1. **Scope.** A `bsource` whose `v=`/`i=` is an expression or a `table` form (a `laplace`, `pole`, `delay` form is
+   E6b-1's filter): its tape in `Design.tapes`; `v()` rows as `NodeId`s and `i()` rows as `DeviceId`s resolved in the
+   instance's own scope; the device among `bsource`, `bsource_d`, `bsource_di`, `bsource_i`; the lowering to
+   `models/bsource.va`'s opcodes with control pins and pieces; `table` and `pwl`; `pins_hidden = 8` on the four rows;
+   P4's `tapes.len == 0` assert dropped; the `controlled` twin end to end. Not here: `hertz` (refused), `mod`, `idiv`,
+   `int` (refused), a distribution whose arguments read the circuit (refused), a dotted `v()` name no scope holds
+   (refused), the legacy reader's E/G `TABLE` (the translator writes the `table` form), any analysis.
+2. **Data.** One `Tape` row per behavioural instance (an existing table); its ops are `core.expr` rows, a `v` row's
+   `a`/`b` `NodeId`s, an `i` row's `a` a `DeviceId`. No new column on `Design`. One new out column of `device.build`,
+   `places: []u32` per device (its ordinal in its frozen prototype).
 3. **The oracles, named before the code.**
-   - `models/bsource.va`'s header (the opcode table and its semantics) and the legacy algorithm of
-     `src/frontend/Circuit/bsrc_tape.zig` (`fits`, `cut`, `tapeOf`, `emitTable`) by hand: bsource_tape_test.
-   - The legacy path, every bound field and every deck field, on hand-written Designs (build_agree, 2a) and on
-     language decks (elab_agree, 2b).
-   - docs/using/language.md "Behavioural sources" and "Names", by hand: tapes_test.
-   - An operating point by hand: lang_deck's `controlled` twin.
-   - The scalar `W == 1` instantiation of `numbers.eval` for the hole values (no new lane axis, section 5).
-4. **SIMD.** No new lane axis. The holes are evaluated by `numbers.eval` over slots with lanes, as every key is.
+   - `models/bsource.va` lines 16-25 and 117-262 (the opcode table and the interpreter), transcribed independently
+     into a ~60-line scalar interpreter in the test: a differential against `core.expr.eval` over every lowerable code
+     (D1) and a metamorphic check of `cut` (M1).
+   - The legacy algorithm of `src/frontend/Circuit/bsrc_tape.zig` (`fits`, `cut`, `tapeOf`, `table`) by hand: T tests.
+   - The legacy path, every bound field and every deck field, on hand-written Designs (build_agree, step 2) and on
+     language decks (elab_agree, step 4).
+   - docs/using/language.md "Behavioural sources", "Subcircuits" and "Names", by hand: tapes_test.
+   - An operating point by hand: lang_deck's `controlled`.
+4. **SIMD.** No new lane axis. Holes are evaluated by `numbers.eval` over slots with lanes (`W == 1` its scalar
+   oracle), as every key.
 5. **Twins.** `tests/lang/examples/controlled.esp` elaborates in full; its OP matches docs/examples/controlled.sp's.
 
 ## 0. Hard facts
@@ -70,171 +75,250 @@ files at `$SPEC/E6b2a/step1..2` and `$SPEC/E6b2b/step3..4` once it can compile t
 2. Costs, E6c's measured (its section 14): `check device` 43 s, `frontend-Jobs` 38-85 s, `tests-espice` 42 s;
    `utest device` 169 s, `frontend-Jobs` 68-152 s, `tests-espice` 278-289 s.
 3. One commit per step: the subject and body given here, then the attribution lines your session ends commits with.
-4. Base counts: E6c's finals (its section 14): elab_tests 89, core 162, esp 99, `utest device` 45, `utest
-   frontend-Jobs` 135, `utest tests-espice` 262 pass, 6 skip (268). **[measure]** on the landed E6c.
-5. `bsource_tape_test.zig` imports `bsource_tape.zig` beside it and `core` only, so `$Q test file` runs it
-   (SPEC-FORMAT.md: the file's directory is the module root, no `../`). `bsource_tape.zig` therefore imports std
-   and core only. **[measure]** step 0: `$Q test file` on a two-line trial file in `src/device` that imports core.
+4. Base counts, E6c's finals: elab_tests 89, core 162, esp 99, `utest device` 45, `utest frontend-Jobs` 135,
+   `utest tests-espice` 262 pass, 6 skip (268). **[measure]** on the landed E6c.
+5. `bsource_tape_test.zig` imports `bsource_tape.zig` beside it, `std` and `core`, so `$Q test file` runs it
+   (SPEC-FORMAT.md: the file's directory is the module root, no `../`). `bsource_tape.zig` imports std and core only.
+   **[measure]** step 0, with a trial file.
 
 ## 1. Plan corrections
 
-1. **`table` is opcode 37, not pwlx.** TODO says "`table` as a pwlx tape". The guide's `table` row (smoothed over a
-   tenth, ends held) is bsource.va's 37 (`pwl`, a = the block, b = its point count, consts[a] = the corner width,
-   then the pairs) with width 0.1, as the legacy E/G TABLE gives (`TABLE(x, 0.1, pairs)`). The language's `pwl(x,
-   x0, y0, ...)` (odd argc ≥ 5, end segments extended) is 38, pwlx, width 0, as the legacy B `pwl(` with an odd count.
-2. **`pins_hidden = 8` on all four rows,** not only `bsource`: `bsource_i`, `_d`, `_di` have the same ports p, n,
-   c0..c7. A 2-node bsource shows 2 and hides 8.
-3. **`Links.inner` is the branch row of a bsource,** found by the unknown name `flowZ28pZ2cnZ29`, as Jobs `probed`
-   finds it today; `bsource_d`'s internal unknowns are d0..d3 first, so "the first internal unknown" is wrong there.
-4. **The ~300 device-owned lines** are one file, `src/device/bsource_tape.zig` (≈ 300), with std and core only, so its
-   light test runs in a second.
-5. **Pieces are counted with card "".** A piece is an instance the netlist did not write; legacy counts it with card ""
-   and its n_devices never includes it. The language path does the same (decision 8).
+1. **`table` is opcode 37, not pwlx.** The guide's `table` (smoothed over a tenth, ends held) is bsource.va's 37 with
+   width 0.1, as the legacy E/G TABLE gives (`TABLE(x, 0.1, pairs)`). The language's `pwl(x, x0, y0, ...)` (end
+   segments extended) is 38, pwlx, width 0.
+2. **`pins_hidden = 8` on all four rows**: `bsource_d`, `_di`, `_i` have the same ports p, n, c0..c7 (bsource.va
+   lines 69-79).
+3. **The three letterless rows get bucket `b` from build.zig, not select.zig.** descriptor.zig:303 refuses two rows
+   with one letter at comptime. E6c's `filter_letters` (staged build.zig:86) becomes `bucket_letters` with
+   `bsource_d`, `bsource_di`, `bsource_i` → `'b'`.
+4. **`Links.inner` is the branch row,** found by the unknown name `flowZ28pZ2cnZ29`: "the first internal unknown" is
+   the sense branch for `ccvs` and d0 for `bsource_d`. Every `i()` target kind, and the inductor a mutual inductance
+   couples, has it.
+5. **The device-owned lowering** is one file, `src/device/bsource_tape.zig` (≈ 290), with std and core only.
+6. **Pieces get card "", no tag, and are never counted in n_devices,** as legacy.
 
 ## 2. The rules
 
-### 2.1 Lowering (`bsource_tape.zig` `lower`)
+### 2.1 Lowering (`bsource_tape.zig` `lower`): one forward pass with look-back
 
-Input: one tape's `core.expr` rows and constants, with every `v` row's `a`/`b` already a probe key (`u32`: a matrix
-row number, given by build; `b = core.expr.none` single-ended) and no `i` row (build turned it into a `v` of the
-branch row). The walk is recursive over subtrees (`core.expr.subtreeStart`), bounded by `cap.ops`, so an argument may
-be emitted out of its written order.
+Input: one tape's `core.expr` rows and constants, holes already constants, every `v` row's `a`/`b` a probe key (`u32`,
+a matrix row from build; `b = core.expr.none` single-ended), and no `i` row (build turned each into a `v` of the
+target's branch row). The pass visits each row once, in order, and appends to `Prog`. A row may look back at the
+emitted program: drop a trailing `num` (a `powi` exponent), read trailing constants (`table`/`pwl` points), or copy an
+emitted operand's slice (the pow guard, `table`'s halves), whose start is `start(prog, end)`, the bsource-op twin of
+`core.expr.subtreeStart` (with `arity`). Bound: one iteration per input row (`for (ops)`); each look-back is bounded by
+the program length.
 
 | core.expr | bsource ops |
 |---|---|
 | `num` | `num` a = new const |
-| `v` a, b = none | `v` a = key (control assigned by `tapeOf`) |
+| `v` a, b = none | `v` a = key (`tapeOf` assigns the control) |
 | `v` a, b | `vd` a, b = keys |
 | `time`, `temper` | 35, 36 |
-| `neg not add sub mul div lt le gt ge eq ne land lor select sqrt exp ln log10 abs floor ceil sin cos tan atan tanh sinh cosh asin acos asinh acosh atanh sgn nint min max ddt` | 3 4 5 6 7 8 12 14 13 15 16 17 18 19 20 21 25 26 27 22 33 34 28 29 30 31 32 44 42 45 46 47 48 49 41 39 23 24 40 (ddt: a = its slot, numbered in written order) |
+| `neg not add sub mul div lt le gt ge eq ne land lor select sqrt exp ln log10 abs floor ceil sin cos tan atan tanh sinh cosh asin acos asinh acosh atanh sgn nint min max` | 3 4 5 6 7 8 12 14 13 15 16 17 18 19 20 21 25 26 27 22 33 34 28 29 30 31 32 44 42 45 46 47 48 49 41 39 23 24 |
+| `ddt` | 40, a = its slot, numbered in written order |
 | `sqr` | `powi` a = 2 |
-| `pow_real` x, e: e a constant integer 0..255 | `powi` a = e (no `abs`: real power; legacy's `abs` is ngspice's \|x\|^k) |
-| `pow_real` x, e: any other constant e | `powc` a = const index of e |
-| `pow_real` x, e: e not constant | `pow` (11, \|x\|^e) only if x's last row is `abs`, `sqrt` or `exp` (x ≥ 0, so \|x\| = x); else `NotExpressible` (decision 4) |
+| `pow_real` x, e; e one `num` row, an integer 0..255 | drop the `num`; `powi` a = e (multiplies: the real power; legacy's `abs` first is ngspice's \|x\|^k) |
+| ... e an even integer outside 0..255 | drop the `num`; `powc` a = const e (\|x\|^e = x^e) |
+| ... e an odd integer outside 0..255 | keep `num e`; `pwr` (43): sign(x)·\|x\|^e = x^e |
+| ... e not an integer, x provably ≥ 0 | drop the `num`; `powc` a = const e |
+| ... e not an integer, x not provably ≥ 0 | the **guard**: drop the `num`; `num 0`, `lt`, `num -1`, `sqrt`, x′ (a copy of x's slice), `powc` a = const e, `sel` |
+| `pow_real` x, e; e not one `num` | x provably ≥ 0 → `pow` (11, \|x\|^e = x^e); else `NotExpressible` (lead decision 3) |
 | `pow_abs` | `pow` 11 |
 | `pow_sgn` (`pwr`) | `pwr` 43 |
-| `u` x | x, `sgn`, `num 1`, `add`, `num 0.5`, `mul` (0, 0.5, 1 below, at, above 0) |
+| `u` x | x, `sgn`, `num 1`, `add`, `num 0.5`, `mul` (0, 0.5, 1 below, at, above 0; lead decision 1) |
 | `uramp` x | x, `num 0`, `max` |
 | `u2` x | x, `num 0`, `max`, `num 1`, `min` |
-| `eq0 ne0 gt0 lt0 ge0 le0` x | x, `num 0`, and 16 17 13 12 15 14 |
-| `limit` x, lo, hi | x, lo, `max`, hi, `min` |
-| `table` x, w, pairs | x, `pwl` (37) a = block, b = n; block = [w, x0, y0, ...]; past 15 pairs `emitTable` |
+| `eq0 ne0 gt0 lt0 ge0 le0` x | x, `num 0`, and 16 17 13 12 15 14 (operand order (x, 0): `gt` is `b < a`, bsource.va:147-150, so `gt0` = 0 < x) |
+| `table` x, w, pairs | x, `pwl` (37) a = block, b = n; block = [w, x0, y0, ...]; past `cap.pairs` points, the split |
 | `pwl` x, pairs | x, `pwlx` (38) a = block, b = n; block = [0, x0, y0, ...] |
-| `mod`, `idiv`, `int` | `NotExpressible` (decision 6) |
-| `hertz`, `i`, `param`, `slot`, `global`, `live`, `result`, `column`, `scale`, `soa_count`, `op`, `ucall`, distributions | asserted absent (build, the elaborator and `numbers.eval` remove them) |
+| `mod`, `idiv`, `int` | `NotExpressible` (lead decision 6) |
+| `limit`, `agauss`, `gauss`, `aunif`, `unif` | `NotExpressible` (a distribution that is no hole reads the circuit; a pure one is a hole, at its nominal) |
+| `hertz`, `i`, `param`, `slot`, `global`, `live`, `result`, `column`, `scale`, `soa_count`, `op`, `ucall` | asserted absent: the elaborator refuses `hertz`, build removes `i`, and no Design `elaborate` or a hand test makes holds the others |
 
-A `table` or `pwl` point must be a constant row, and the x's strictly ascending; else `NotAscending` (build:
-`out_of_range`). Legacy `emitTable`: past `cap.pairs` (15) points, split at k = n/2 − 1, mid = (x_k + x_{k+1}) / 2,
-emit `x < mid ? left : right` with left = points 0..k+1 and right = points k..n−1 (each keeps the corner), recursing.
+**Provably ≥ 0:** x's last row is `abs`, `sqrt` or `exp`, or x is a single `num` ≥ 0 (holes are constants by then).
 
-### 2.2 Pieces (`cut`, `tapeOf`; the legacy algorithm)
+**The guard, derived.** bsource.va's `sel` (lines 129-132) pops (c, a, b) and takes a when c ≠ 0; its slope is the
+taken branch's. The emitted x stays first as `lt`'s operand. x < 0: `lt` is 1, `sel` takes `sqrt(-1)` = NaN;
+`core.expr` gives `std.math.pow(x, e)` = NaN for a negative base and a fractional exponent (the guide: "not defined in
+a behavioural source"); NaN fails the point at the solver's finiteness check. x ≥ 0: `lt` is 0, `sel` takes
+`powc` = |x|^e = x^e. At x = 0: 0^e, 0 for e > 0 and inf for e < 0, as `std.math.pow`. The copy repeats x's probes
+(free: keys are distinct) and its `ddt`s (each takes a new slot).
 
-A program fits when ops ≤ 64, consts ≤ 32, distinct probe keys ≤ 8, stack depth ≤ 16, ddt slots ≤ 4. While the main
-program does not fit, `cut` returns the largest proper subtree (by ops + consts) that fits by itself, ties to the
-earliest, as legacy `cut`; build gives it a new node, binds it as a piece (a `bsource`, or `bsource_d` when it holds a
-`ddt`) whose output is that node, and replaces the subtree with a `v` of the node's row (`Prog.replace`). Pieces are
-cut in order, the main program last. `tapeOf(prog)` assigns control ports c0..c7 to the distinct keys in first-read
-order (the `vd` row's a before its b) and renumbers ddt slots from 0; its `probes` list is the key per control.
+**Table points.** A point that is not a single `num` row (one reading `temper`) → `NotExpressible` (build:
+`not_expressible`); equal or descending x's → `NotAscending` (build: `out_of_range`).
+
+**The table split** (legacy `table`, bsrc_tape.zig:451-462), past 15 points: k = n/2 − 1, mid = (x_k + x_{k+1})/2,
+emitted as x, `num mid`, `lt`, x′, left, x″, right, `sel` (`x < mid ? left : right`), left = points 0..k+1,
+right = points k..n−1, each split again past 15: an explicit work list, depth ≤ 32 (asserted; n < 2^32).
+
+**The program cap.** When `Prog` passes `cap.prog_ops` (1024) rows, `lower` returns `NotExpressible` (build:
+`not_expressible`): input, not a bug (a long table over a large x copies x into every half).
+
+### 2.2 Pieces (`fits`, `cut`, `tapeOf`; the legacy algorithm)
+
+A range fits when ops ≤ 64, consts ≤ 32, distinct probe keys ≤ 8, stack depth ≤ 16, ddt slots ≤ 4. `cut` returns the
+largest proper, non-leaf subtree (start k > 0 or end < len, as legacy's `i + 1 < len`) that fits by itself, by
+ops + consts, ties to the earliest. Build's cut loop runs `for (0 .. prog.ins.items.len + 1)`, asserted to end by a
+fit; each cut shortens the main by ≥ 1 (≥ 2 rows become 1). Per cut, build gives the subtree a new node, binds it as a
+piece (a `bsource`, or `bsource_d` when it holds a `ddt`) whose output is that node, and replaces the subtree with a
+`v` of the node's row (`Prog.replace`). `tapeOf(prog, start, end)` assigns control ports c0..c7 to the distinct keys in
+first-read order (the `vd` row's a before its b), renumbers ddt slots from 0, copies and renumbers only the consts the
+range's rows name (as legacy), and writes `probes[c]` = the key of control c. Its operands are `u8`: a port ≤ 7, a
+const index ≤ 31, an exponent ≤ 255, a point count ≤ 15 (asserted).
 
 ### 2.3 Binding (`device.build`)
 
 - Tapes are sorted by (batch, instance), one per instance of a behavioural batch, `param = .none` (asserted).
-- A behavioural batch's prototype hides 8 pins; `pins_per` is 2. Unused controls are tied to ground (row 0), as the
-  host ties them today.
-- **Two passes.** An instance whose tape reads an `i` row numbers its own pins at bucket `b`, as every one, but is
-  staged in a second pass after the deferred letters (`fhwk`), because its target's branch row exists only then.
-  Legacy defers the same instances (net_tape `addBsource`, topoMark).
-- Per instance, in order: the rows of its `v` keys in tape order (each `NodeId` to its row, `addNode` as for pins);
-  each `i` row's target's branch row (`Links.inner`; no row → Refusal `not_expressible`); `lower`; `cut` pieces
-  (each: `addNode` for the output, bind the piece's own internal rows, countCard ""); the main last.
-- Writes of a tape instance: its own writes, then `n_ops`, `op_code[k]`, `op_a[k]`, `op_b[k]` for k < n_ops,
-  `consts[k]` for k < n_consts, in that order (the legacy order; Model bytes equal, section 9).
-- A lowering error is a `Refusal{ .code = not_expressible | out_of_range, .write = no_write }`.
-- `places[id]` = the device's ordinal within its frozen prototype (pieces included), which Jobs reads for `ids`.
+- A behavioural batch's prototype hides 8 pins; `pins_per` is 2. Unused controls are tied to ground (row 0).
+- `bucket_letters` gives `bsource_d`, `bsource_di`, `bsource_i` the letter `'b'`, so `bucket()` and `stageRank()`
+  stage them with `bsource`, as legacy commits every B card as `'b'` (reader_behavioural.zig:166).
+- **Two passes.** An instance whose tape reads an `i` row numbers its pins at bucket `b`, as every one, but is staged
+  in a second pass after the deferred letters (`fhwk`), because its target's branch row exists only then. Legacy
+  defers the same instances (net_card.zig:187, net_branches.zig:110-131).
+- Per instance, in order: the rows of its `v` keys in tape order (each `NodeId` to its row); each `i` row's target's
+  branch row (`Links.inner`; `no_row` → Refusal `not_expressible`); `lower`; the cut loop (each piece: `addNode` for
+  its output, the piece's internal rows, card "", no tag); the main last.
+- Writes of a tape instance: its own card writes; the number write `n_ops`; the four arrays as `binder.Card.lists`
+  (binder.zig:98, "the leading elements of an array parameter"): `op_code`, `op_a`, `op_b` with n_ops elements,
+  `consts` with n_consts, made in build's scratch. Writes to distinct fields commute: the Model bytes do not depend on
+  their order.
+- **Capacities tied to the model:** a comptime or start-of-build assertion that the bsource descriptor's `op_code`,
+  `op_a`, `op_b` lists hold `cap.ops` (64) elements, `consts` `cap.consts` (32), and `n_ops` ranges 0..64 (legacy's
+  `Tape.store` asserts the same, bsrc_tape.zig:51).
+- A lowering error is a `Refusal{ .code = not_expressible | out_of_range, .write = no_write }`. Allocation failure
+  returns `error.OutOfMemory`, as today.
+- `places[id]` = the device's ordinal within its frozen prototype, pieces included.
 
 ### 2.4 Elaboration (`elab/tapes.zig`, E6b-2b)
 
-- **Expand** the `v=`/`i=` expression with `globals.Scope.behavioural` (expands and always keeps the rows; no nominal),
-  or the `table(x, points=[...])` form: x, `num 0.1`, the points, `table` with b = 2 + 2n; a single point is its y.
+- **Device row first.** `tapes.compile` picks the device row (`filters.filter_models[4 + 2·ddt + current]`) before the
+  statement's settings are compiled, so `tc1=`, `m=` resolve on the chosen variant's table, as E6b-1 does for filters.
+  In `template.instance()` the chosen row replaces `dev` before `c.key`.
+- **Expand** the `v=`/`i=` value with `globals.Scope.behavioural` (expands and always keeps the rows; no nominal), or
+  the `table(x, points=[...])` form: x, `num 0.1`, the points, `table` with b = 2 + 2n; a single point is its y alone
+  (legacy reader_behavioural.zig:107-122).
 - **Split** into a skeleton and holes. A hole is a maximal subtree that reads neither the circuit nor `temper` and is
-  not a lone `num`. Two passes over the rows (bounded by the span): start/pure/parent, then emit. A hole becomes a
+  not a lone `num`. Two passes over the rows (bounded by the span): start/pure/parent, then emit. A hole becomes
   `Key{ key = sources.aux_base + h, number = NaN, tape = the subtree in kept }`, so `numbers.eval` gives its value per
-  instance (distributions at their nominal, `W == 1` the oracle). In the skeleton a hole is a `param h` row.
+  instance (a distribution at its nominal). In the skeleton a hole is a `param h` row. A distribution that is no hole
+  (its arguments read the circuit) → `not_expressible`.
 - **Controls.** Every distinct `v` net is resolved by `netOf` in the instance's scope and appended to the statement's
-  extra pins after its two shown ones; the skeleton's `v` rows hold the control index.
-- **Device:** row 4 + 2·ddt + current of `filters.filter_models` (rows 4..7: `bsource`, `bsource_i`, `bsource_d`,
-  `bsource_di`).
+  pins after its two shown ones; the skeleton's `v` rows hold the control index. The `port_count` check compares the
+  shown pins before the controls are added (template.zig:355). More than `maxInt(u16) − 2` controls → `out_of_range`
+  (`Inst.n_pins` is `u16`). A dotted name (`v(x1.out)`) that the scope does not already hold → `unknown_node` (5016):
+  `netOf` would make a new local named `x1.out` beside the expansion's `x1.out` (lead decision 5, review finding 21).
 - **Per instance (the walk):** copy `num` rows, reserve one const per hole, a `v` row's index → the `NodeId` of
   `x.ports[at + pins + index]`, an `i` row keeps its name (refs.zig resolves it). `Tape.batch` is the device row,
-  remapped to the design batch at the end, then the tapes are sorted. `fill` writes the hole consts from `aux` after
-  the values are known.
-- **`i(name)`** → the `DeviceId` of path + name, as `probe=` (refs.zig). The target's device must be one with a branch:
-  `vsource`, `inductor`, `vcvs`, `ccvs`, `vcvs_laplace`, `vcvs_delay`, `bsource`, `bsource_d`; else `wrong_kind`;
-  none → `undefined_name`.
-- **Refusals:** `hertz` → `not_expressible`; `m=` on a `v=` output → `unknown_parameter` (legacy refuses it).
+  remapped to the design batch at the end, then the tapes are sorted. `fill` writes the hole consts from `aux` once the
+  values are known.
+- **`i(name)`** → the `DeviceId` of path + name, as `probe=`. The target must be a `vsource`, `inductor`, `vcvs`,
+  `ccvs`, `vcvs_laplace`, `vcvs_delay`, `bsource` or `bsource_d`; else `wrong_kind`; none → `undefined_name`.
+- **Refusals:** `hertz` → `not_expressible`; `m=` on a `v=` output → `unknown_parameter` (legacy).
+- **Live values.** No `live` row exists before E11; a swept parameter inside a hole will then reach `numbers.eval`'s
+  `!live` assert. E11 owns that (decision 14).
 
-### 2.5 Where the guide and the old pass disagree, or the guide is silent
+### 2.5 The guide (step 4's docs edit; each with its CHANGELOGS.md line and diagnostics.md row)
 
-- `u(0)`: the guide says 0, `core.expr` and ngspice say 0.5. The lowering follows `core.expr` (lead question 1).
-- `hertz`: the guide lists it among the reads; bsource.va has no opcode. Refused (lead question 2).
-- `**`, `pow`: the guide's real power; legacy's \|x\|^y. The language follows the guide; the translator writes
-  `abs(x)**y` for an ngspice deck (section 11).
-- `v(name)` of a node nothing else connects: legacy creates the node; so does this (lead question 5).
+1. `u(0)` is 0.5, as `core.expr` and ngspice (lead decision 1); the guide's "0 at 0" is wrong.
+2. `hertz` is not read in a behavioural source (`not_expressible`); removed from the list of reads.
+3. `m=` applies to `i=` only; on `v=` it is `unknown_parameter`.
+4. `**`/`pow` with a non-constant exponent needs a base ≥ 0 (`abs`, `sqrt`, `exp`, or a constant ≥ 0).
+5. A dotted name in `v()` is refused unless the scope holds it.
 
 ## 3. Data shapes (the six questions)
 
-| Table | Who writes / reads | Rows, bound | Widths | Lifetime |
+| Table | Writer / reader | Rows, bound | Widths | Lifetime |
 |---|---|---|---|---|
-| `Design.tapes` (`Tape{batch u32, instance u32, param ParamId, ops Span}`, 20 B) | elab `tapes.zig` writes; `device.build` reads | one per behavioural instance; ≤ `instances` | unchanged | the Design |
-| `Design.ops` / `consts` | as above; a tape's span | the expression's rows; no cap (pieces cut it later) | `Op` 9 B, f64 | the Design |
-| `bsource_tape.Prog` (`Ins` SoA: `code u8`, `a u32`, `b u32`; `consts f64`) | `lower` writes, `cut`/`replace` edit, `tapeOf` reads | ≤ `cap.prog_ops` = 1024 per source (asserted; ≈ 64 pieces) | 9 B per row | build's arena, one instance |
-| `bsource_tape.Tape` (fixed arrays of `cap.ops`, `cap.consts`, `cap.probes` keys, `n_ops u8`, `n_consts u8`, `n_probes u8`, `n_ddt u8`) | `tapeOf` | one per piece or main | `[64]u8`, `[64]u32`×2, `[32]f64`, `[8]u32` | stack |
+| `Design.tapes` (`Tape{batch u32, instance u32, param ParamId, ops Span}`, 20 B) | `tapes.zig` / `device.build` | one per behavioural instance | unchanged | the Design |
+| `Design.ops` / `consts` | as above | a tape's expanded rows; no cap (pieces cut later) | `Op` 12 B (expr.zig:386), f64 | the Design |
+| `Prog` (`std.ArrayList(Ins)`, `Ins{code: Code, a: u32, b: u32}` 12 B asserted; `consts` f64) | `lower` writes; `cut`, `replace` edit; `tapeOf` reads | ≤ `cap.prog_ops` = 1024 per source (else `NotExpressible`) | 12 B per row | build's scratch, one instance |
+| `Tape` (`[64]u8` code, a, b; `[32]f64` consts; `[8]u32` probes; four `u8` counts) | `tapeOf` / build | one per piece or main | 1-byte operands (2.2) | stack |
 | `places` | `build` | one per `DeviceId` | `u32` | caller's buffer |
-| `Templates.behave` (2b) | `tapes.compile` | one `Span` of skeleton rows per behavioural statement | `Span` | the elaboration |
+| `Templates.behave` (`Behave`, 16 B asserted) | `tapes.compile` / `tapes.emit` | one per expression statement | section 4 | the elaboration |
 
-1. *What varies?* The expression per statement; the values of its holes and its control nets per instance.
-2. *How many?* Tapes ≤ instances; ops per tape ≤ the expression's rows (≤ `core.expr` limits); controls ≤ 8 per piece.
+1. *What varies?* The expression per statement; its hole values and control nets per instance.
+2. *How many?* Tapes ≤ instances; controls ≤ 8 per piece, ≤ `maxInt(u16) − 2` per source.
 3. *Hot?* No: build runs once. The hot path is the model's own opcode loop, unchanged.
-4. *Widths:* opcodes `u8` (50 < 256); `op_a`/`op_b` `u32` (probe keys are rows before `tapeOf`, ports after);
-   counts `u8` (64 max).
+4. *Widths:* opcodes `u8` (50 < 256); `Ins.a`/`.b` `u32` (keys before `tapeOf`); `Tape` operands `u8`, as legacy;
+   the keys live in `probes`.
 5. *Handles:* `NodeId`, `DeviceId` (`.none` sentinel) in the Design; rows `u32` in build.
 6. *Existence:* a behavioural instance is a `Tape` row; no flag.
 
-Size assertions: `comptime assert(@sizeOf(Ins) == 12)` for the AoS form the walk uses, or the SoA `MultiArrayList(Ins)`
-(9 B per row) the author prefers. **[measure]** which one phase 2 stages; the hot loop is the model's, not this.
+AoS for `Prog`: the walk reads all three fields of a row together. `comptime assert(@sizeOf(Ins) == 12)`.
 
-## 4. Public surface (phase 2 writes it verbatim, with doc comments)
+## 4. Public surface (verbatim; phase 2 adds the doc comments as written in section 2)
 
 ```zig
 // src/device/bsource_tape.zig  (std and core only)
-pub const cap = struct { pub const ops = 64; pub const consts = 32; pub const probes = 8; pub const depth = 16;
-    pub const ddt = 4; pub const pairs = 15; pub const prog_ops = 1024; };
-pub const Code = enum(u8) { num = 0, v, vd, neg, not, add, sub, mul, div, powi, powc, pow, lt, gt, le, ge, eq, ne,
+pub const cap = struct {
+    pub const ops: u32 = 64;
+    pub const consts: u32 = 32;
+    pub const probes: u32 = 8;
+    pub const depth: u32 = 16;
+    pub const ddt: u32 = 4;
+    pub const pairs: u32 = 15;
+    pub const prog_ops: u32 = 1024;
+};
+/// bsource.va's opcodes, by its numbers (lines 16-25).
+pub const Code = enum(u8) { num, v, vd, neg, not, add, sub, mul, div, powi, powc, pow, lt, gt, le, ge, eq, ne,
     @"and", @"or", sel, sqrt, abs, min, max, exp, ln, log10, sin, cos, tan, atan, tanh, floor, ceil, time, temper,
-    pwl, pwlx, nint, ddt, sgn, cosh, pwr, sinh, asin, acos, asinh, acosh, atanh };   // = bsource.va's numbers
+    pwl, pwlx, nint, ddt, sgn, cosh, pwr, sinh, asin, acos, asinh, acosh, atanh };
 pub const Ins = struct { code: Code, a: u32, b: u32 };
-pub const Prog = struct { ins: std.ArrayList(Ins), consts: std.ArrayList(f64),
-    pub fn replace(p: *Prog, gpa: Allocator, start: u32, end: u32, key: u32) Allocator.Error!void };
-pub const Tape = struct { code: [cap.ops]u8, a: [cap.ops]u32, b: [cap.ops]u32, consts: [cap.consts]f64,
-    probes: [cap.probes]u32, n_ops: u8, n_consts: u8, n_probes: u8, n_ddt: u8 };
+pub const Prog = struct {
+    ins: std.ArrayList(Ins) = .empty,
+    consts: std.ArrayList(f64) = .empty,
+    /// Rows `start..end`, one subtree, become one `v` of `key`; the
+    /// subtree's consts stay (unused) so later const indices hold.
+    pub fn replace(p: *Prog, gpa: Allocator, start: u32, end: u32, key: u32) Allocator.Error!void;
+};
+pub const Tape = struct {
+    code: [cap.ops]u8, a: [cap.ops]u8, b: [cap.ops]u8, consts: [cap.consts]f64,
+    probes: [cap.probes]u32, n_ops: u8, n_consts: u8, n_probes: u8, n_ddt: u8,
+};
 pub const Error = error{ NotExpressible, NotAscending } || Allocator.Error;
+pub const Range = struct { start: u32, end: u32, ddt: bool };
 pub fn lower(gpa: Allocator, ops: []const core.expr.Op, consts: []const f64) Error!Prog;
 pub fn fits(p: *const Prog, start: u32, end: u32) bool;
-pub fn cut(p: *const Prog) ?struct { start: u32, end: u32, ddt: bool };
+pub fn cut(p: *const Prog) ?Range;
 pub fn tapeOf(p: *const Prog, start: u32, end: u32) Tape;
+pub fn arity(code: Code) u2;
 
-// src/device/build.zig: one new parameter, after `ids`
-pub fn build(..., places: []u32, ...) ...;     // places.len == the design's device count; filled for every device
+// src/device/build.zig: one new parameter after `ids`, the rest unchanged
+//   places: []u32,   // asserted places.len == the design's device count; every entry written
+// Every caller adds it: Jobs.zig:249, build_agree.zig:206, device/tests/build.zig.
 
-// src/frontend/elab/globals.zig
-pub fn behavioural(s: *Scope, bits: ..., slots: ...) Error!?core.expr.Span;   // like `value`, keeps circuit reads
+// src/frontend/elab/globals.zig, in `Scope`
+/// The rows of value `bits` under parameter slots `slots`, expanded and
+/// kept in `s.kept` whatever they read (no nominal); null when refused,
+/// with the row in `s.out.diags`.
+pub fn behavioural(s: *Scope, bits: u32, slots: []const u32) Allocator.Error!?core.expr.Span;
+
 // src/frontend/elab/tapes.zig
-pub fn compile(c: *template.Compiler, stmt: u32, form: Form) Error!?Behave;    // the skeleton, holes, controls, row
-pub fn emit(e: *expand.Expander, inst: u32, behave: Behave, ports: []const core.design.NodeId) Error!void;
+/// What a behavioural statement compiles to, once per statement.
+pub const Behave = struct {
+    /// The skeleton's rows in `Scope.kept`: holes are `param h`, `v` rows control indices.
+    skeleton: core.expr.Span,
+    /// Holes: aux keys `sources.aux_base + 0 .. n_holes`.
+    n_holes: u16,
+    /// Distinct `v` nets, appended after the two shown pins.
+    n_controls: u16,
+    /// Row of `filters.filter_models`: 4 + 2*ddt + current.
+    row: u8,
+};
+comptime { assert(@sizeOf(Behave) == 16); }
+/// The device row, the skeleton, the holes and the control pins of `s`'s
+/// expression; null when refused. Runs before the settings' keys resolve.
+pub fn compile(c: *template.Compiler, devices: anytype, stmt: u32, s: prims.Bsource) Allocator.Error!?Behave;
+/// One instance's tape into the design: its rows, its `NodeId`s from `ports`, `i` names kept.
+pub fn emit(e: *expand.Expander, inst: u32, b: Behave, ports: []const core.design.NodeId) Allocator.Error!void;
+/// The hole consts of every tape, from the instances' plan values `aux`.
 pub fn fill(design: *core.design.Design, aux: []const f64, behave: []const Behave) void;
 ```
 
-Exact parameter lists of `build` and `behavioural` follow the landed E6c signatures; phase 2 copies them.
+No `Form` type: `compile` takes the deck's `prims.Bsource` (`v`/`i`: `Either(calls.Form, Behav)`; `.a` a `table` form,
+`.b` an expression), as `filters.filterOf` does. `devices: anytype` follows `template.zig`'s `instance()` parameter;
+**[measure]** E6c's landed name and type for it.
 
 ## 5. SIMD
 
@@ -243,74 +327,89 @@ lowering and the cut are build-time walks, not kernels.
 
 ## 6. Tests and their oracles
 
-### E6b-2a, `src/device/bsource_tape_test.zig` (new, light, `$Q test file`)
+### Step 1: `src/device/bsource_tape_test.zig` (new, light, `$Q test file`)
 
-Oracle for every test: bsource.va's header (opcode numbers and their stack effect) and legacy `bsrc_tape.zig`'s
-algorithm, by hand. Inputs are written as `core.expr` rows with probe keys 10, 11, ... A `v` key k becomes control
-`c(first-read order)`.
+Oracles: bsource.va's header and interpreter (lines 16-25, 117-262), expectations as integer literals copied from
+there (never `@intFromEnum(Code.x)`); legacy `bsrc_tape.zig`'s algorithm by hand; and `interp`, a ~60-line scalar
+interpreter in the test file, transcribed from bsource.va lines 117-262, independent of `lower`, that evaluates a
+`Tape` given eight control values, `time` and `temper`. Inputs are `core.expr` rows with probe keys 10, 11, ...; a key
+becomes control c(first-read order).
 
-| # | Test | Input | Expected, derived | Mutation probe → RED |
+| # | Test | Input | Expected, derived | Probe → RED |
 |---|---|---|---|---|
-| T1 | every 1:1 code → its opcode | `[v 10, <unary>]` per unary code; `[v 10, v 11, <binary>]` per binary | `op_code[1]` / `[2]` = section 2.1's number, from bsource.va lines 16-25 | swap `tan` and `atan` in the map |
-| T2 | real power | `v10**3`; `v10**2.5`; `abs(v10)**v11`; `v10**v11`; `sqr(v10)`; `pwr(v10, 3)` | `[1, 9]` a `[0, 3]`, consts `[]`; `[1, 10]` a `[0, 0]`, consts `[2.5]`; `[1, 22, 1, 11]` a `[0, 0, 1, 0]`; `error.NotExpressible`; `[1, 9]` a `[0, 2]`; `[1, 0, 43]` consts `[3]` | emit `abs` before `powi` (legacy) |
-| T3 | u, uramp, u2, gt0 | `u(v10)` etc. | `u`: `[1, 41, 0, 5, 0, 7]`, consts `[1, 0.5]`; by hand at v = −2: sgn −1, +1 = 0, ×0.5 = 0; at 0: (0+1)·0.5 = 0.5; at 3: (1+1)·0.5 = 1. `uramp`: `[1, 0, 24]` consts `[0]`. `u2`: `[1, 0, 24, 0, 23]` consts `[0, 1]`. `gt0`: `[1, 0, 13]` | `num 1` written as `num 0` in `u` |
-| T4 | table | `table(v10, 0.1, 0,0, 1,1, 2,4)` | `op_code [1, 37]`, `op_a [0, 0]`, `op_b [0, 3]`, consts `[0.1, 0, 0, 1, 1, 2, 4]` (block = width then pairs, b = 3 points) | width written 0 |
-| T5 | pwl, ascending | `pwl(v10, 0,0, 1,1)`; `pwl(v10, 1,0, 0,1)` | `[1, 38]` `op_b [0, 2]` consts `[0, 0, 0, 1, 1]`; `error.NotAscending` | drop the ascending check |
-| T6 | nine controls: one piece | `v10+v11+...+v18`, left-assoc: 9 `v` + 8 `add` = 17 rows | 9 probes > 8, so `cut` = rows `[0, 15)` (the inner sum of v10..v17: 8 `v`, 7 `add`, 8 probes, 15 ops, the largest proper subtree that fits); after `replace` with key 100: `[v 100, v 18, add]`; the piece's `tapeOf`: controls `[10..17]`, n_ops 15 | `fits` ignores probes (no cut, 9 controls) |
-| T7 | sixteen pairs | `table(v10, 0.1, i,i for i in 0..15)` | k = 16/2 − 1 = 7, mid = (7 + 8)/2 = 7.5; left = points 0..8 (9), right = 7..15 (9); two `37` rows with b = 9; consts 1 + 2·(1 + 18) = 39 > 32, so `cut` gives one piece and each tape's consts ≤ 32 | split at k = n/2 |
-| T8 | ddt slots | `ddt(v10) + ddt(v11)` | `[1, 40, 1, 40, 5]`, `op_a [0, 0, 1, 1, 0]`, n_ddt 2 | every slot 0 |
-| T9 | refusals | `mod`, `idiv`, `int` | `error.NotExpressible` each | map `int` to `floor` |
+| T1 | every 1:1 code | `[v10, <unary>]`; `[v10, v11, <binary>]`; `[v10, v11, v12, select]` | last op_code = 2.1's number (e.g. tan 30, atan 31, select 20; bsource.va:16-25), all 38 codes | swap `tan` and `atan` |
+| T2 | real power | `v10**3`; `v10**-3`; `v10**-2`; `v10**257`; `v10**256`; `v10**2.5`; `abs(v10)**2.5`; `2**v10`; `abs(v10)**v11`; `v10**v11`; `(-2)**v10`; `sqr(v10)`; `pwr(v10, 3)` | `[1, 9]` a `[0, 3]`, consts `[]`; `[1, 0, 43]` consts `[-3]`; `[1, 10]` a `[0, 0]` consts `[-2]`; `[1, 0, 43]`; `[1, 10]`; `[1, 0, 12, 0, 21, 1, 10, 20]` a `[0, 0, 0, 1, 0, 0, 2, 0]` consts `[0, -1, 2.5]`; `[1, 22, 10]` consts `[2.5]`; `[0, 1, 11]` consts `[2]`; `[1, 22, 1, 11]` a `[0, 0, 1, 0]`; `NotExpressible`; `NotExpressible`; `[1, 9]` a `[0, 2]`; `[1, 0, 43]` consts `[3]`. By hand (bsource.va:176, :157): `v10**-3` at x = −2 is −(2^−3) = −0.125 = (−2)^−3, where powc would give +0.125; `v10**-2` at −2 is \|−2\|^−2 = 0.25 = (−2)^−2; the guard at −2 takes sqrt(−1) = NaN = `std.math.pow(-2, 2.5)`, at 4 gives 4^2.5 = 32 | `abs` before `powi` (legacy); −3 to `powc`; no guard |
+| T3 | u, uramp, u2, gt0 | `u(v10)` etc. | `u`: `[1, 41, 0, 5, 0, 7]` consts `[1, 0.5]`; at −2: sgn −1, +1 = 0, ×0.5 = 0; at 0: (0+1)·0.5 = 0.5; at 3: (1+1)·0.5 = 1. `uramp` `[1, 0, 24]` `[0]`; `u2` `[1, 0, 24, 0, 23]` `[0, 1]`; `gt0` `[1, 0, 13]` | `num 1` as `num 0` in `u` |
+| T4 | table | `table(v10, 0.1, 0,0, 1,1, 2,4)` | op_code `[1, 37]`, op_a `[0, 0]`, op_b `[0, 3]`, consts `[0.1, 0, 0, 1, 1, 2, 4]` | width written 0 |
+| T5 | pwl, points | `pwl(v10, 0,0, 1,1)`; `pwl(v10, 1,0, 0,1)`; `pwl(v10, 0,0, temper,1)` | `[1, 38]` op_b `[0, 2]` consts `[0, 0, 0, 1, 1]`; `NotAscending`; `NotExpressible` | drop the ascending check; a non-constant point as `NotAscending` |
+| T6 | nine controls: one piece | `v10+...+v18` left-assoc, 17 rows | 9 probes > 8; `cut` = [0, 15) (the inner sum, 8 `v` + 7 `add`, 8 probes: the largest proper subtree that fits); `replace` key 100 → main `[1 (v100), 1 (v18), 5]`; the piece's `tapeOf`: probes `[10..17]`, n_ops 15 | `fits` ignores probes |
+| T7 | sixteen pairs | `table(v10, 0.1, i,i for i in 0..15)` | k = 7, mid 7.5; program `[1, 0, 12, 1, 37, 1, 37, 20]`, consts 1 + 19 + 19 = 39 > 32. `cut` candidates: [0,3) size 4, [3,5) 2 + 19 = 21, [5,7) 21; tie to the earliest: **[3, 5)** (the left table). Main after `replace` (key 100): `[1, 0, 12, 1, 1, 37, 20]`, consts `[7.5, 0.1, 7,7, …, 15,15]` (20), probes `[10, 100]`; piece `[1, 37]` b = 9, consts `[0.1, 0,0, …, 8,8]` (19) | split at k = n/2; tie to the latest |
+| T8 | ddt slots | `ddt(v10) + ddt(v11)` | `[1, 40, 1, 40, 5]`, op_a `[0, 0, 1, 1, 0]`, n_ddt 2 | every slot 0 |
+| T9 | refusals | `mod`, `idiv`, `int`, `limit(v10, 1)`, `agauss(v10, 0.1, 3)` | `NotExpressible` each | map `int` to `floor` |
 | T10 | vd | `v(10, 11)` | `[2]`, a 0, b 1, n_probes 2 | `b` dropped |
+| T11 | program cap | a 200-point `table` over x = a sum of 100 distinct-key `v` rows | `NotExpressible` | assert in place of the error (ABRT) |
+| D1 | differential (finding 6) | every lowerable code; operands from {−2.5, −2, −1, −0.5, −0, 0, 0.5, 1, 2, 3} and 50 draws in [−4, 4] (`std.Random.DefaultPrng.init(0x6b2)`); `pow_real` exponents {−3, −2, −1, 0, 1, 2, 3, 2.5, −0.5, 255, 256, 257, v11} | `interp(tapeOf(lower(ops)))` equals `core.expr.eval(.ieee, ops, …)` under the nominal env: both NaN, or equal infinities, or \|a − b\| ≤ 1e-12·max(\|a\|, \|b\|). Not bitwise: bsource.va computes `tan` as sin/cos (:205), `log10` as ln·0.434… (:183), `powi` by e − 1 multiplications (:169-175, ≤ 254 roundings ≈ 2.8e-14 relative). Excluded where bsource.va follows ngspice on purpose: `div` by 0, `ln`/`log10` at 0; `pwl`, `table`, `ddt` (`eval` gives NaN; T4, T5, T7, T8 cover them). `limit` and the distributions expect `NotExpressible` | finding 1 unfixed (`limit` as the old clamp): the refusal case; finding 2 unfixed (−3 → `powc`): red at x = −2, e = −3 (0.125 vs −0.125) |
+| M1 | metamorphic `cut` | T6, T7, a 40-leaf sum of 12 distinct keys | `interp` of the uncut program (an uncapped twin over `Prog`) equals the main's value with each piece's key bound to the piece's value (pieces in cut order), bitwise: same ops, same order | `replace` keeps the subtree's first row |
+| O1 | allocation failure | `std.testing.checkAllAllocationFailures` over `lower` then the cut loop with `replace`, on T6's and T7's inputs | no leak, no crash, `error.OutOfMemory` each time | drop `errdefer p.deinit(gpa)` in `lower` (leak) |
 
-### E6b-2a, `src/device/tests/build.zig` (heavy, `utest device`): two tests added
+### Step 2: `src/device/tests/build.zig` (heavy, `utest device`): two tests added
 
-- `places`: a Design with one behavioural batch `[B1 (9 controls: one piece), B2]`. By hand from 2.3 (pieces are
-  bound before their main, instances in order): B1's piece 0, B1's main 1, B2 2, so `places = [1, 2]` for B1, B2 by
+- `places`: a Design with one behavioural batch `[B1 (9 controls: one piece), B2]`. By hand from 2.3 (pieces bind
+  before their main, instances in order): B1's piece 0, B1's main 1, B2 2, so `places = [1, 2]` for B1, B2 by
   DeviceId. Probe: pieces bound after the main (`places [0, 2]`).
-- A refusal (`mod` in a tape → `not_expressible`, no write) and the OOM test extended over a tape instance (every
-  allocation index fails cleanly). Probe: swallow the lowering error (the refusal list is empty).
+- A refusal (`mod` in a tape → `not_expressible`, no write), and the OOM test extended over a tape instance. Probe:
+  swallow the lowering error (the refusal list is empty).
 
-### E6b-2a, `src/frontend/tests/build_agree.zig` (heavy, `frontend-Jobs`): three pairs added
+### Step 2: `src/frontend/tests/build_agree.zig` (heavy, `frontend-Jobs`): three pairs added
 
 Oracle: the legacy path, every bound field, the Model bytes of each tape instance and every deck field. Each pair is a
 hand-written Design next to a legacy deck. Nodes `[0 a b c d e]`.
 
-- **A, the four devices:** `B1 c 0 V={v(a)*2}`, `B2 d 0 V={ddt(v(a))*0.5}`, `B3 0 d I={ddt(v(b))*0.25}`, `B4 e 0
-  I={v(a,b)*0.5}`, sources and loads around them, in batch order `bsource, bsource_i, bsource_d, bsource_di`.
-- **B, pieces and a split table:** a 9-node sum (one piece) and an E with a 16-pair `TABLE` (the legacy `TABLE(x, 0.1,
-  pairs)`; the Design writes `table`).
-- **C, a late `i()`:** `B1 o 0 V={i(H1)*2+i(Vs)}` (read after `H1`'s bucket) and a plain B2.
-- Mutation probes, one combined run: the `op_a` write before `op_code` (bytes differ in A), no second pass (C refused
-  `not_expressible`: the branch row is not yet there).
+- **A, the four devices, in catalog batch order** (`bsource` 13, `bsource_d` 14, `bsource_di` 15, `bsource_i` 16;
+  select.zig): `B1 c 0 V={v(a)*2}`, `B2 d 0 V={ddt(v(a))*0.5}`, `B3 0 d I={ddt(v(b))*0.25}`,
+  `B4 e 0 I={v(a,b)*0.5}`, sources and loads around them.
+- **B, pieces and a split table:** a 9-node sum (one piece) and an E with a 16-pair `TABLE` (legacy
+  `TABLE((x),0.1,pairs)`, 37 width 0.1; the Design writes `table`).
+- **C, a late `i()`:** `B1 o 0 V={i(H1)*2+i(Vs)}` (staged after H1's bucket) and a plain B2.
+- Mutation probes, one combined run: `op_b` not written (B4's `vd` reads c0 − c0: A differs); no second pass (C refused
+  `not_expressible`: H1's row is not yet there); `Links.inner` = `nodes[d.num_ports]` (the E6c line: `i(H1)` reads H1's
+  sense branch, so B1's control row differs from legacy's in C; in `controlled` that is 1 mA against H1's −0.5 mA,
+  finding 8).
 
-### E6b-2b, `src/frontend/elab/tapes_test.zig` (new, light, `elab_tests.zig`)
+### Step 3: `src/frontend/elab/tapes_test.zig` (new, light, `elab_tests.zig`)
 
 Oracle: docs/using/language.md "Behavioural sources", "Subcircuits" and "Names", by hand, over `testing.fakes` with
-rows 15..18 the four bsource devices.
+rows 15..18 `bsource`, `bsource_d`, `bsource_di`, `bsource_i` (the catalog's order). Each row's keys are `tc1`, `tc2`,
+`dtemp`, `temp`, `reciproctc`, `n_ops`, `op_code` + 63 "", `op_a` + 63 "", `op_b` + 63 "", `consts` + 31 "",
+`mfactor`, built at comptime; row 15 (`bsource`) leaves out `tc2`, so a key resolved on the wrong row shows (E4).
+Decks put each block statement on its own line.
 
 | # | Test | Deck | Expected, derived | Probe |
 |---|---|---|---|---|
-| E1 | a subcircuit parameter is a hole, per instance | `.subckt s (o in) k=2 { B1 (o 0) bsource v=k*v(in)+time }`, `X1 (a b) s k=3`, `X2 (c d) s` | tapes 2; ops `[num, v, mul, time, add]` each; consts 3 and 2 (X1 k=3, X2 the default 2); `v.a` = NodeId of `b`, of `d` (looked up by name) | hole const not filled (NaN) |
-| E2 | table form | `B1 (o 0) bsource v=table(v(i), points=[(0, 0), (1, 2)])` | `[v, num 0.1, num 0, num 0, num 1, num 2, table b=6]` (2 + 2·2) | b = 2n |
-| E3 | one point | `... points=[(0, 5)]` | `[num 5]` | — |
-| E4 | the device | `v=v(i)`, `i=v(i)`, `v=ddt(v(i))`, `i=ddt(v(i))` | batches `bsource`, `bsource_i`, `bsource_d`, `bsource_di` (row 4 + 2·ddt + current) | ddt and current swapped |
-| E5 | refusals | `v=hertz*v(i)`; `v=v(i) m=2`; `v=i(R1)`; `v=i(Vx)` (none) | `not_expressible`, `unknown_parameter`, `wrong_kind`, `undefined_name`, one row each | `i()` of a resistor accepted |
-| E6 | distribution folds, temper stays | `v=v(i)*agauss(1, 0.1, 3) + temper*2` | `[v, num 1, mul, temper, num 2, mul, add]` (the hole at its nominal 1; `temper*2` is no hole: `temper` is excluded, `2` a lone num) | `temper` made pure (the second term folds to one num) |
-| E7 | `i()` in a subcircuit | `.subckt t (o) { V1 (o 0) vsource dc=1  B1 (p 0) bsource v=i(V1) }`, `X1 (a) t` | the `i` row's a = the DeviceId of `X1.V1` | resolve in the top scope |
+| E1 | a subcircuit parameter is a hole, per instance | `.subckt s (o in) k=2` / `B1 (o 0) bsource v=k*v(in)+time`; `X1 (a b) s k=3`; `X2 (c d) s` | tapes 2; ops `[num, v, mul, time, add]` each; consts 3 (X1) and 2 (X2, the default); `v.a` = NodeId of `b`, of `d` | hole const not filled (NaN) |
+| E2 | table form | `v=table(v(i), points=[(0, 0), (1, 2)])` | `[v, num 0.1, num 0, num 0, num 1, num 2, table b=6]` (2 + 2·2) | b = 2n |
+| E3 | one point | `points=[(0, 5)]` | `[num 5]` | drop the one-point rule (`table` b = 4, refused by `argsOk`) |
+| E4 | device and keys | `v=v(i)`; `v=ddt(v(i))`; `i=ddt(v(i))`; `i=v(i)`; `i=ddt(v(i)) tc2=1m` | batches `bsource`, `bsource_d`, `bsource_di`, `bsource_i` (row 4 + 2·ddt + current); the last accepted, its write ordinal 1 on `bsource_di` | ddt and current swapped; keys resolved before the row (`tc2` `unknown_parameter` on row 15) |
+| E5 | refusals | `v=hertz*v(i)`; `v=v(i) m=2`; `v=i(R1)`; `v=i(Vx)` (none); `v=agauss(v(i), 0.1, 3)`; top-level `v=v(x1.out)` | `not_expressible`, `unknown_parameter`, `wrong_kind`, `undefined_name`, `not_expressible`, `unknown_node`; one row each | `i()` of a resistor accepted; no dotted check |
+| E6 | distribution folds, temper stays | `v=v(i)*agauss(1, 0.1, 3) + temper*2` | `[v, num 1, mul, temper, num 2, mul, add]` (the hole at its nominal 1; `temper*2` no hole: `temper` excluded, `2` a lone num) | `temper` made pure |
+| E7 | `i()` in a subcircuit | `.subckt t (o)` / `V1 (o 0) vsource dc=1` / `B1 (p 0) bsource v=i(V1)`; `X1 (a) t` | the `i` row's a = DeviceId of `X1.V1` | resolve in the top scope |
 
-`root_test.zig`: the `reads` case for `.bsource` turns true (the row that was false). Probe: `.bsource => false`.
+`root_test.zig`: the `reads` case for `.bsource` turns true. Probe: `.bsource => false`.
 
-### E6b-2b, `src/frontend/tests/elab_agree.zig` (heavy): four pairs; `src/tests/lang_deck.zig`: one test
+### Step 4: `src/frontend/tests/elab_agree.zig` (heavy): four pairs; `src/tests/lang_deck.zig`: one test
 
 - elab_agree, oracle the legacy path (every bound field, every deck field): the `controlled` twin
-  (docs/examples/controlled.sp vs tests/lang/examples/controlled.esp); the four variants plus `table` and `pwl` plus
-  a subcircuit parameter; pieces; a late `i()`. The decks avoid `**`, `u`, `uramp` and suffixes (decision 9), and
-  every number is exactly representable.
-- lang_deck, `controlled` OP by hand. V1 sets v(in) = 2. E1: v(e) = 3·2 = 6. G1 (0 g in 0) 1 mS pushes 2 mA into g:
-  v(g) = 2 mA · 1 kΩ = 2. Vsense is 0 V: v(sense) = 2, i(Vsense) = 2 V / 2 kΩ = 1 mA (into its + terminal). F1
-  gain 2: 2 mA into f, v(f) = 2. H1: v(h) = 500 Ω · 1 mA = 0.5. B1: v(b) = 2·2/4 = 1. Tolerance 1e-9 relative (the
-  solver's own, a linear circuit except B1, whose Newton converges to rounding). Probe: B1's `div` lowered as `mul`
-  (v(b) = 16).
+  (docs/examples/controlled.sp vs tests/lang/examples/controlled.esp); the four variants plus `table`, `pwl` and a
+  subcircuit parameter; pieces; a late `i()`. The decks avoid `**`, `u`, `uramp` and suffixes (decision 9); every
+  number is exactly representable. These pairs exercise step 4's Jobs changes (`ids` from `places`, `probed`, the
+  piece-only batches).
+- lang_deck, `controlled` OP by hand. V1: v(in) = 2. E1: v(e) = 3·2 = 6. G1 (0 g in 0) 1 mS pushes 2 mA into g:
+  v(g) = 2. Vsense is 0 V: v(sense) = 2, i(Vsense) = 2/2k = 1 mA into its + terminal. F1 gain 2: 2 mA into f,
+  v(f) = 2. H1: v(h) = 500 Ω·1 mA = 0.5. B1: v(b) = 2·2/4 = 1 (div's 1e-32 leaves 4.0 in f64). Tolerance 1e-9
+  relative: the only nonlinear unknown is v(b) with v(in) fixed, so the second Newton iterate is exact. Probe: `div`
+  lowered as `mul` (v(b) = 16).
+- publish_test: one test, the card order of a late `i()` instance (its card and probes after every batch). Probe: no
+  second pass.
 
 ## 7. Steps
 
@@ -322,130 +421,145 @@ imports core, then deleted. STOP on any mismatch.
 
 ### Step 1 (E6b-2a): the lowering, its own file
 
-`src/device/bsource_tape.zig` (section 4; rules 2.1, 2.2) and `bsource_tape_test.zig` (T1-T10). Light only.
+`src/device/bsource_tape.zig` (section 4; rules 2.1, 2.2) and `bsource_tape_test.zig` (T1-T11, D1, M1, O1). Light only.
 Commit: `device: bsource_tape lowers core.expr to the bsource opcodes, with pieces (E6b-2a)`.
 
 ### Step 2 (E6b-2a): build reads Design.tapes
 
-- `select.zig`: `pins_hidden = 8` on the four rows (lines 52-55 at 81c4e0f); `bsource_i`, `_d`, `_di` get `letter = 'b'`.
-- `build.zig`: drop `assert(design.tapes.len == 0)` (line 135); the tape asserts of 2.3; `hidden` is 8 for a
-  behavioural batch (line 222); `Links.inner` by the flow unknown's name; `stage(pass)`; the per-instance tape
-  binding of 2.3; `places`.
+- `select.zig`: `pins_hidden = 8` on rows 52-55, nothing else.
+- `build.zig`: `filter_letters` → `bucket_letters` plus the three rows; drop `assert(design.tapes.len == 0)`; the tape
+  asserts of 2.3; `hidden` is 8 for a behavioural batch (line 222); `Links.inner` by the flow unknown's name (line 317)
+  and its doc comment; `stage(pass)`; the per-instance binding of 2.3; the cap assertion; `places`.
 - `device/root.zig`: export `bsource_tape`. `core/design.zig`: `Tape.param` doc: `.none` for a behavioural output.
-- `Jobs.zig`: a `places` buffer to `build`; `ids` from `places` and `original_ids`; `probed` gains `bsource`,
-  `bsource_d`; `prepareLanguage` skips a circuit batch with no design batch (pieces only).
+- `Jobs.zig`: a `places` buffer passed to `build`, nothing else.
 - Tests: device/tests/build.zig two; build_agree three pairs.
 Commit: `device: build binds behavioural tapes, the four bsource devices, pieces and late i() (E6b-2a)`.
 
 ### Step 3 (E6b-2b): the elaborator writes Design.tapes
 
-`globals.behavioural` (+14), `filters.filter_models` rows 4..7 (+4), `template.zig` (`Compiler`, `netOf`, `report`
-pub; `instance()` calls `tapes.compile` and adds the controls to `n_pins`: +6), `tapes.zig` (≈ 150), `expand.zig`
-(the pins copy clamps to `@min(n_pins, pins_per)`; a non-source instance's aux width is its hole count, in `size` and
-`walk`; the behave column; tapes/ops/consts into the Design: +12), `numbers.zig` (+5), `refs.zig` (`i` rows → DeviceId,
-the kinds of 2.4: +22), `root.zig` (`.bsource` reads: +1), `testing.zig` (four fake rows), `tapes_test`, `root_test`.
+`globals.behavioural` (+14); `filters.filter_models` rows 4..7 `bsource`, `bsource_i`, `bsource_d`, `bsource_di`
+(indexed 4 + 2·ddt + current, resolved by name) (+4); `template.zig` (`Compiler`, `netOf`, `report` pub;
+`instance()` calls `tapes.compile` before keys and checks `port_count` on the shown pins: +8); `tapes.zig` (≈ 165);
+`expand.zig` (the pins copy clamps to `@min(n_pins, pins_per)`; a non-source instance's aux width is its hole count,
+in `size` and `walk`; the behave column; tapes/ops/consts into the Design: +12); `numbers.zig` (+5); `refs.zig` (`i`
+rows → DeviceId, the kinds of 2.4: +22); `root.zig` (`.bsource` reads: +1); `testing.zig` (rows 15..18);
+`tapes_test`, `root_test`.
 Commit: `elab: bsource expressions become Design.tapes, v() and i() per instance (E6b-2b)`.
 
 ### Step 4 (E6b-2b): end to end
 
 `publish.zig`: skip `.none` ids; the rows assert counts the tape instances' rows; a second pass emits the late
-(`i()`-reading) instances' cards and probes after every batch, as legacy (+25). `Jobs.zig` (+10). elab_agree four
-pairs, lang_deck `controlled`, publish_test one card-order test. `docs/using/language.md` per the lead's answers.
+instances' cards and probes after every batch, as legacy (+25). `Jobs.zig`: `ids` from `places` and `original_ids`;
+`probed` gains `bsource`, `bsource_d`; `prepareLanguage` skips a circuit batch with no design batch (pieces only)
+(+12). elab_agree pairs, lang_deck `controlled`, publish_test. The guide rows of 2.5 with their `CHANGELOGS.md` lines
+and `docs/using/diagnostics.md` rows.
 Commit: `elab: the controlled twin end to end; late i() cards after every batch (E6b-2b)`.
 
 ### Totals (projected production lines; tests not counted)
 
-| File | Lines | Section |
+| File | Lines | Part |
 |---|---|---|
-| `src/device/bsource_tape.zig` (new) | ≈ 300 | 2a |
-| `src/device/build.zig` (301 → ≈ 381) | +80 | 2a |
-| `select.zig`, `device/root.zig`, `design.zig`, `Jobs.zig` (places) | +5 | 2a |
-| **E6b-2a** | **≈ 385** | |
-| `elab/tapes.zig` (new) | ≈ 150 | 2b |
-| `globals` +14, `filters` +4, `template` +6, `expand` +12, `numbers` +5, `refs` +22, `root` +1 | +64 | 2b |
-| `publish.zig` +25, `Jobs.zig` +10 | +35 | 2b |
-| **E6b-2b** | **≈ 250** | |
-| **Total** | **≈ 635 > 600: split** | |
+| `src/device/bsource_tape.zig` (new; one forward pass, the pow guard, a split work list) | ≈ 290 | 2a |
+| `src/device/build.zig` (301 → ≈ 388) | +87 | 2a |
+| `select.zig`, `device/root.zig`, `design.zig`, `Jobs.zig` (the buffer) | +4 | 2a |
+| **E6b-2a** | **≈ 381** | |
+| `elab/tapes.zig` (new) | ≈ 165 | 2b |
+| `globals` +14, `filters` +4, `template` +8, `expand` +12, `numbers` +5, `refs` +22, `root` +1 | +66 | 2b |
+| `publish.zig` +25, `Jobs.zig` +12 | +37 | 2b |
+| **E6b-2b** | **≈ 268** | |
+| **Total** | **≈ 649: split in two; each part under 600, no further split** | |
 
-`template.zig` sits at 491 lines (E6c staged): +6 leaves it at 497 of 500. If phase 2 measures it over, the
-`instance()` change moves into `tapes.zig` (a function that takes the statement), not into a new template file.
+`template.zig` sits at 491 of 500 code lines (E6c staged): +8 makes 499. If phase 2 measures it over, the
+`instance()` change shrinks to one call, `tapes.instance(c, devices, stmt, &dev, &n_pins)`, and the rest moves into
+`tapes.zig`; no new template file.
 
 ## 8. What E6b-2 must NOT do
 
 - Move, edit or import the legacy `bsrc_tape.zig` or `net_tape.zig`; the lowering is new and the legacy is its oracle.
 - Change `models/bsource.va` or its opcode numbers.
+- Assert on any input a deck or a hand Design can reach: refuse it.
 - Retry a tape that does not fit with a different cut, or loosen a tolerance to pass a pair.
-- Read `hertz`, or lower `mod`, `idiv`, `int` silently.
+- Read `hertz`, or lower `mod`, `idiv`, `int` or a circuit-reading distribution silently.
 - Change what `espice` runs by default.
 
 ## 9. Integration, and facts only a run settles
 
-- The Model bytes of every tape instance equal legacy's (build_agree `expectSameRows`): the write order of 2.3.
-- The branch unknown index of each `i()` target, per device kind (`vsource`, `inductor`, `vcvs`, `ccvs`,
-  `vcvs_laplace`, `vcvs_delay`, `bsource`, `bsource_d`): `Links.inner` finds `flowZ28pZ2cnZ29`, or each model's own
-  branch name. **[measure]** per kind; STOP if one has neither.
-- Readers of `pins_shown` and `pins_per` across `src/` (grep): none may assume `num_ports − pins_shown == 0` for `b`.
+- The Model bytes of every tape instance equal legacy's (build_agree `expectSameRows`).
+- `flowZ28pZ2cnZ29` on every `i()` target kind (the review read it in another worktree's generated models);
+  **[measure]** on this tree; STOP if a kind lacks it.
+- Readers of `pins_shown`/`pins_per` (review, "Confirmed"): none assumes 0 hidden for `b`; re-grep after step 2.
+- Whether the language lexes a dot inside a net name: if it does not, the dotted check of 2.4 is "a dotted name"
+  **[measure]**.
 
 ## 10. Decisions taken here
 
-1. `table` → 37 with its width; `pwl` → 38 (plan correction 1).
-2. `u` → `(sgn(x) + 1)·0.5`, following `core.expr` (0.5 at 0).
-3. `hertz` in a bsource is refused, `not_expressible`.
-4. A non-constant exponent is refused unless the base is provably ≥ 0 (`abs`, `sqrt`, `exp`).
+1. `table` → 37 with its width; `pwl` → 38.
+2. `u` → (sgn(x) + 1)·0.5: 0.5 at 0 (lead).
+3. `hertz` in a bsource is refused, `not_expressible` (lead).
+4. `pow_real`: an integer 0..255 → `powi`; an even integer outside → `powc`; an odd integer outside → `pwr`; a
+   fraction → `powc` behind the NaN guard unless x is provably ≥ 0; a non-constant exponent → `pow` only on a provably
+   ≥ 0 base (`abs`, `sqrt`, `exp`, a `num` ≥ 0), else refused (lead, review findings 2 and 9).
 5. `m=` on a `v=` output is refused, as legacy.
-6. `mod`, `idiv`, `int`: refused; no opcode, and the compositions repeat the subtree.
-7. `limit(x, lo, hi)` → `min(max(x, lo), hi)`.
-8. Pieces are instances with card "", never counted in n_devices, as legacy.
-9. Agreement decks avoid `**`, `u`, `uramp` (legacy's text macros and \|x\|^y give other bytes) and suffixes.
+6. `mod`, `idiv`, `int`: refused (lead).
+7. A distribution: pure → a hole at its nominal; reading the circuit → refused. (Revision 1's decision 7, `limit` as
+   a clamp, is withdrawn: `limit(nom, abs)` is a distribution.)
+8. Pieces are instances with card "", no tag, never counted in n_devices, as legacy.
+9. Agreement decks avoid `**`, `u`, `uramp` (legacy's text macros and \|x\|^y give other bytes).
 10. A `_d` main whose every `ddt` moved into pieces keeps `bsource_d` (legacy makes it plain). Rare; recorded.
-11. Batch order of the four variants is the device-row order; legacy's card order differs when variants interleave.
-    The differential decks keep batch order.
+11. Batches come in catalog row order `bsource`, `bsource_d`, `bsource_di`, `bsource_i` (select.zig alphabetical);
+    legacy's card order differs when variants interleave. The differential decks keep batch order.
 12. Ordering between late B's across batches: the new path accepts some decks legacy refuses (a B reading another
     late B's branch). Recorded, not tested against legacy.
+13. `v()` of an unconnected plain name creates a node (lead decision 5); a dotted name the scope does not hold is
+    `unknown_node`.
+14. Live values in holes: E11 owns `numbers.eval`'s `!live` assert when a swept parameter reaches a bsource hole.
+15. `i()` of `vcvs_pole`, a vbic `xf2`, `txl` or CPL: `wrong_kind` here, where legacy's probe list has them. The
+    language makes no `vcvs_pole` (pole runs on `vcvs_laplace`); the others are out of scope. Recorded.
 
-## 11. Lead questions, and corpus facts
+## 11. Lead answers, and the translator
 
-1. **`u(0)`**: 0 as the guide says, or 0.5 as `core.expr` and ngspice? This spec takes 0.5 and asks to fix the guide.
-2. **`hertz`** in a bsource: refuse (this spec), or add an opcode to bsource.va (out of scope: a model change)?
-3. **Non-constant exponent:** refuse unless the base is ≥ 0 (this spec), or \|x\|^y (legacy's bytes), or
-   `sgn`-corrected \|x\|^y with NaN for a negative base and a fractional y (needs an opcode)?
-4. **The split** into E6b-2a (device, ≈ 385) and E6b-2b (elaborator, ≈ 250): accepted?
-5. **`v()` of an unconnected name:** create the node (legacy, this spec), or `unknown_node` 5016 (a post-pass that
-   would push `template.zig` past 500)?
-6. **`int`, `mod`, `idiv`:** refuse (this spec), or one opcode each in bsource.va later?
+Revision 1's questions are answered: (1) `u(0)` = 0.5, fix the guide; (2) `hertz` refused; (3) the pow rule as
+decision 4; (4) the split accepted; (5) create the node, refuse a dotted name; (6) `int`, `mod`, `idiv` refused. No
+open questions remain.
 
 ### For the translator (SPRack)
 
 - ngspice `x**y`, `x^y`, `pow(x, y)` in a B source → `abs(x)**y`.
 - E/G `TABLE` → the `table(x, points=[...])` form.
 - B `u(x)`, `uramp(x)` → the language's functions (same values; other bytes).
+- A dotted `v(x1.out)` → a net the subcircuit brings out through a port.
 
 ## 12. Facts relied on (81c4e0f plus E6c's staged files; recheck when E6c lands)
 
-- `core.expr`: `Code` as listed in section 2.1; `pwl` odd argc ≥ 5; `table` even argc ≥ 6; `u` 0.5 at 0;
-  `pow_sgn` is `pwr`; `reads()` sets `circuit` for circuit, behavioural and signal sites.
-- `core.design.Tape{batch u32, instance u32, param ParamId, ops Span}` (20 B); `Design.tapes`, `ops`, `consts`;
-  `DeviceId` `enum(u32)` with `.none`; `Batch.refs_per` `u8`.
-- `models/bsource.va` lines 10-66: the opcode table (0..49), ports p, n, c0..c7, `bsource_d`'s d0..d3 before the flow.
-- `src/device/build.zig`: line 135 `assert(design.tapes.len == 0)`; line 222 `hidden`; line 224 the pins assert;
-  buckets `vlifhwkabcdeg…`, deferred `fhwk`; `Links{base, inner, left, tap, end}`.
-- `src/device/select.zig` lines 52-55: the four bsource rows, only `bsource` with a letter.
-- `src/frontend/Circuit/bsrc_tape.zig` (390 lines): `fits`, `cut`, `tapeOf`, `emitTable`, `power` (abs before powi);
-  `net_tape.zig` (115) `addBsource`: output pins, probe rows in tape order, pieces, the main.
-- `globals.Scope.value` refuses circuit reads (`reads_circuit`); `numbers.eval` asserts `!live`; keys ≥
-  `sources.aux_base` go to `aux`; `sources.shapeOf` is null for a non-source.
-- Jobs `prepareLanguage` asserts `circuit.batches.len == design.batches.len` (relaxed in step 2) and sets
-  `ids`, `.role`, `.branch`, `.rank`; `probed` finds the branch by `flowZ28pZ2cnZ29`.
-- `publish` asserts `b.rows.len == db.count() * n_u`, ranks batches, instances by `at[k]`.
+- `core.expr`: `Code` as in 2.1; `Op` 12 B (expr.zig:386); `limit` binary, `draws` (:139-140, :305); `pwl` odd
+  argc ≥ 5, `table` even argc ≥ 6 (:430-431); `apply` (:561-629): `u` 0.5 at 0, `u2`, `pow_real` = `std.math.pow`
+  (:578), `log10` `@log10` (:593), `tan` `@tan` (:599), `nint` half-even; `eval` gives NaN for `pwl`, `table`, `ddt`.
+- `core.design.Tape{batch u32, instance u32, param ParamId, ops Span}` (20 B); `DeviceId` `enum(u32)` with `.none`.
+- `models/bsource.va`: lines 16-25 the opcodes; 69-79 the modules and ports p, n, c0..c7; 82-83 d0..d3; 91-96
+  `n_ops from [0:64]` and the arrays; 117-262 the interpreter (`sel` 129-132, `pow` 146, `pwr` 157, `powi` 169-175,
+  `powc` 176, `log10` 183, `tan` 205).
+- `src/device/build.zig` (E6c staged): :86 `filter_letters`; :135 the `tapes.len == 0` assert; :222 `hidden`; :224 the
+  pins assert; :317 `inner`; :439-449 `bucket()`.
+- `src/device/select.zig` :52-55 the four bsource rows, only `bsource` with a letter; descriptor.zig:303 refuses two
+  rows with one letter. `binder.Card.lists` (binder.zig:98).
+- `template.zig` (E6c staged): :113 `n_pins: u16`; :346-355 the pin count and its `port_count` check; :395-406
+  `netOf`; :413-421 `c.key`.
+- Legacy: `bsrc_tape.zig` (390 lines) :51 `store`'s asserts, :106-157 `Code`, :348 `op_b`, :410-462 `table`;
+  `net_tape.zig` :65-72 the cut loop; `net_card.zig` :187; `net_branches.zig` :110-131; `reader_behavioural.zig`
+  :107-122, :166.
+- `globals.Scope.value` refuses circuit reads; `numbers.eval` asserts `!live`; keys ≥ `sources.aux_base` go to `aux`.
+- Jobs `prepareLanguage` asserts `circuit.batches.len == design.batches.len`; `probed` finds the branch by name.
+- `publish` asserts `b.rows.len == db.count() * n_u`.
 - `device.build` callers: Jobs.zig:249, build_agree.zig:206, device/tests/build.zig (87, 137, 169, 192, 222, OOM).
 - Lines (E6c staged): template 491, expand 393, numbers 189, publish 220, refs 122, filters 75, root 111,
   sources 164, globals 191, build.zig 301.
 
 ## 13. Stop rules
 
-STOP and message the spec author when: a fact of section 12 moved and its line no longer means the same; a heavy
-pair differs from legacy in a Model byte (never adjust the write order to pass without the author); a file passes 500
-code lines; a probe stays GREEN; the projection of a step is exceeded by more than 20%.
+STOP and message the spec author when: a fact of section 12 moved and its line no longer means the same; a heavy pair
+differs from legacy in a Model byte; D1 fails on a code outside its exclusion list (the transcription or the lowering is
+wrong; neither is loosened); a file passes 500 code lines; a probe stays GREEN; a step's projection is exceeded by
+more than 20%.
 
 ## 14. Phase 2 record
 
@@ -454,8 +568,48 @@ Phase 2 must measure, and record here:
 - Every staged file compiles (`$Q check device`, `frontend-Jobs`, `tests-espice`, `main`, `tools-prepdump`).
 - RED then GREEN counts per test file; each mutation probe of section 6 run once and RED.
 - `handoff/bin/loc` per file, against section 7's totals; `template.zig`'s count.
-- The readers of `pins_shown` (section 9).
+- The readers of `pins_shown`; the dot in net names (section 9).
 - The heavy runs: `utest device`, `frontend-Jobs`, `tests-espice` totals lines.
 - The Model bytes of every tape instance equal legacy's in build_agree pairs A-C.
-- The branch unknown index of each `i()` target kind (section 9).
+- `flowZ28pZ2cnZ29` on every `i()` target kind.
 - The hashes of E6c's landed files that this spec builds on.
+
+## 15. Review findings applied (E6b2-review.md, 24f52eb)
+
+| # | Change |
+|---|---|
+| 1 | The `limit` clamp row and decision 7 deleted; distributions: hole if pure, refused if circuit-reading; the lowering is one forward pass with look-back (2.1). |
+| 2 | Constant exponents by parity, plus a sign-correct guard for fractions (2.1, T2, decision 4); the guard derived in 2.1. |
+| 3 | `bucket_letters` in build.zig; select.zig changes `pins_hidden` only (plan correction 3, step 2). |
+| 4 | Probe now `op_b` not written; "in that order" dropped: writes commute (2.3). |
+| 5 | Circuit-reading distributions and the program cap are refused, not asserted; O1 allocation-failure test (2.1, 2.4, T9, T11, O1). |
+| 6 | `interp`, D1 (differential) and M1 (metamorphic); findings 1 and 2 are D1's probes. Tolerance argued (below). |
+| 7 | Catalog batch order: pair A's sentence, decision 11, fake rows 15..18. |
+| 8 | Pair C probe on `Links.inner` (`nodes[d.num_ports]`). |
+| 9 | A `num` ≥ 0 base accepted; T2 `2**v10`. |
+| 10 | Section 4 verbatim: `Behave` defined, `Form` dropped (`compile` takes `prims.Bsource`), `behavioural`'s parameters. |
+| 11 | T7 written out: cut [3, 5), the main, its consts and probes. |
+| 12 | No recursion; the split a work list, depth ≤ 32; the cut loop bounded by `len + 1`. |
+| 13 | Non-constant point → `NotExpressible`; descending → `NotAscending` (T5). |
+| 14 | Device row chosen before keys; E4's `tc2` case. |
+| 15 | The guide's five rows (2.5) with CHANGELOGS and diagnostics rows; step 4 owns those files. |
+| 16 | Op 12 B; `Prog` AoS, 12 B asserted; `Tape` operands `u8`. |
+| 17 | Cap assertion against the descriptor; the write mechanism named (number write + `Card.lists`). |
+| 18 | E3's probe. |
+| 19 | T1 includes `select`; expectations as integer literals. |
+| 20 | Totals agree (header and table); bsource.va line citations fixed. |
+| 21 | Dotted name → `unknown_node`; E5 case (lead: refuse). |
+| 22 | Control-count bound, `out_of_range`. |
+| 23 | Decision 14. |
+| 24 | Jobs' `ids`, `probed` and piece skip moved to step 4, exercised by elab_agree; step 2 keeps only the buffer `build` now takes. |
+
+### Disagreements with the review
+
+- **Finding 6, "bitwise".** D1 cannot be bitwise: bsource.va computes three ops differently from `core.expr.apply`:
+  `tan` is `sin(a) / cos(a)` (bsource.va:205) against `@tan` (expr.zig:599); `log10` is `ln(a) * 0.4342944819032518`
+  (:183) against `@log10` (:593); `powi` multiplies e − 1 times (:169-175) against `std.math.pow` (:578). Each differs
+  by rounding only, so the tolerance is 1e-12 relative, from the worst (254 roundings ≈ 2.8e-14). M1 stays bitwise
+  (same ops, same order).
+- **Finding 2, "powc may stay" for a fractional exponent.** The lead asked for sign-correct, so it does not stay bare:
+  `powc` gives \|x\|^e for x < 0 where `core.expr` gives NaN. The guard makes them agree in value; D1 checks it at
+  x = −2, −0.5 with e = 2.5, −0.5.
