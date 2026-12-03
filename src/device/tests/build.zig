@@ -6,7 +6,9 @@
 //! worked by hand, the resistor's own derive rule (models/resistor.va:
 //! `tc1r` is copied to `tc1` when given), the binder's refusal table
 //! (spec D 1.4 rule 7) with spec D 2.2 item 2 (c)'s codes, the host
-//! fields by hand (rule 6.4), and `std.testing.checkAllAllocationFailures`.
+//! fields by hand (rule 6.4), the order of a behavioural instance's pieces
+//! by hand (spec E6b-2 2.3: pieces before their instance), and
+//! `std.testing.checkAllAllocationFailures`.
 
 const std = @import("std");
 const testing = std.testing;
@@ -22,7 +24,7 @@ const B = catalog.Builtins;
 /// names interned into `pool`.
 const Fixture = struct {
     pool: core.InternPool = .{},
-    node_names: [8]core.Name = undefined,
+    node_names: [16]core.Name = undefined,
 
     fn names(f: *Fixture, gpa: std.mem.Allocator, nodes: []const []const u8) ![]const core.Name {
         for (nodes, f.node_names[0..nodes.len]) |n, *out| out.* = try f.pool.intern(gpa, n);
@@ -72,6 +74,32 @@ fn rows(c: *const Circuit, k: usize, i: usize) []const u32 {
     return b.hooks.scatter_tapes(b.ctx).rows[i * b.n_u ..][0..b.n_u];
 }
 
+/// `B1 (o1 0) bsource v=v(n1)+...+v(n9)` (left-assoc, 9 controls: one
+/// piece) and `B2 (o2 0) bsource v=v(n1)` over nodes `0 o1 o2 n1..n9`, or
+/// with B2's tape `mod(v(n1), v(n2))` when `refused`.
+fn tapes(gpa: std.mem.Allocator, lib: *const Library, pool: *const core.InternPool, nodes: []const core.Name, refused: bool, places: []u32, refusal: *build_design.Refusal) !Circuit {
+    var ops: [20]core.expr.Op = undefined;
+    ops[0] = .{ .code = .v, .a = 3, .b = core.expr.none };
+    for (1..9) |k| {
+        ops[2 * k - 1] = .{ .code = .v, .a = @intCast(3 + k), .b = core.expr.none };
+        ops[2 * k] = .{ .code = .add };
+    }
+    ops[17] = .{ .code = .v, .a = 3, .b = core.expr.none };
+    ops[18] = .{ .code = .v, .a = 4, .b = core.expr.none };
+    ops[19] = .{ .code = .mod };
+    const batches = [_]design.Batch{batchOf(.bsource, nodes[0..2], &.{ 0, 0 }, &.{ node(1), .ground, node(2), .ground }, &.{ 0, 0, 0 })};
+    const owners: [12]u32 = @splat(0);
+    const d: core.Design = .{
+        .node_names = nodes,
+        .node_owner = &owners,
+        .batches = &batches,
+        .tapes = &.{ .{ .batch = 0, .instance = 0, .param = .none, .ops = .{ .start = 0, .len = 17 } }, .{ .batch = 0, .instance = 1, .param = .none, .ops = if (refused) .{ .start = 17, .len = 3 } else .{ .start = 17, .len = 1 } } },
+        .ops = &ops,
+    };
+    var node_rows: [12]u32 = undefined;
+    return build_design.build(gpa, gpa, lib, &d, pool, .{}, &node_rows, places, refusal);
+}
+
 /// The divider `V1 (in 0) vsource dc=10; R1 (in out) resistor r=1k;
 /// R2 (out 0) resistor r=3k`, its batches in device-table order (resistor
 /// before vsource). `gpa` owns the circuit, `scratch` the rest.
@@ -84,7 +112,8 @@ fn divider(gpa: std.mem.Allocator, scratch: std.mem.Allocator, lib: *const Libra
     };
     const d: core.Design = .{ .node_names = nodes, .node_owner = &.{ 0, 0, 0 }, .batches = &batches, .param = &.{ r, r, dc }, .value = &.{ 1000, 3000, 10 } };
     var refusal: build_design.Refusal = .{};
-    return build_design.build(gpa, scratch, lib, &d, pool, .{}, node_rows, &refusal);
+    var places: [3]u32 = undefined;
+    return build_design.build(gpa, scratch, lib, &d, pool, .{}, node_rows, &places, &refusal);
 }
 
 test "a divider binds to the MNA stamps derived by hand, its rows numbered as the legacy pass numbers them" {
@@ -134,7 +163,8 @@ test "a parameter the design writes is given to the model's derive" {
     const d: core.Design = .{ .node_names = nodes[0..2], .node_owner = &.{ 0, 0 }, .batches = &batches, .param = &.{ comptime B.param(.resistor, "r"), comptime B.param(.resistor, "tc1r") }, .value = &.{ 50, 2e-3 } };
     var node_rows: [2]u32 = undefined;
     var refusal: build_design.Refusal = .{};
-    var c = try build_design.build(gpa, gpa, &lib, &d, &f.pool, .{}, &node_rows, &refusal);
+    var places: [3]u32 = undefined;
+    var c = try build_design.build(gpa, gpa, &lib, &d, &f.pool, .{}, &node_rows, places[0..d.deviceCount()], &refusal);
     defer c.deinit();
     try testing.expectEqual(@as(f64, 2e-3), try param(&c, 0, "tc1", 0));
     try testing.expectEqual(@as(f64, 50), try param(&c, 0, "r", 0));
@@ -166,7 +196,8 @@ test "a value that is no number, an ordinal no parameter has, a value the field 
         const d: core.Design = .{ .node_names = nodes, .node_owner = &.{ 0, 0, 0 }, .batches = &batches, .param = &.{ r, r, case.id }, .value = &.{ 10, 20, case.value } };
         var node_rows: [3]u32 = undefined;
         var refusal: build_design.Refusal = .{};
-        try testing.expectError(error.Refused, build_design.build(gpa, gpa, &lib, &d, &f.pool, .{}, &node_rows, &refusal));
+        var places: [2]u32 = undefined;
+        try testing.expectError(error.Refused, build_design.build(gpa, gpa, &lib, &d, &f.pool, .{}, &node_rows, &places, &refusal));
         try testing.expectEqual(build_design.Refusal{ .code = case.code, .batch = 0, .instance = 1, .write = case.write }, refusal);
         for (node_rows) |row| try testing.expectEqual(build_design.no_row, row);
     }
@@ -189,7 +220,8 @@ test "a node no pin connects has no row; two subcircuit instances order the rows
     const d: core.Design = .{ .node_names = nodes, .node_owner = &.{ 0, 0, 1, 2, 0 }, .batches = &batches, .param = &.{ r, r, r }, .value = &.{ 1, 2, 3 } };
     var node_rows: [5]u32 = undefined;
     var refusal: build_design.Refusal = .{};
-    var c = try build_design.build(gpa, gpa, &lib, &d, &f.pool, .{}, &node_rows, &refusal);
+    var places: [3]u32 = undefined;
+    var c = try build_design.build(gpa, gpa, &lib, &d, &f.pool, .{}, &node_rows, places[0..d.deviceCount()], &refusal);
     defer c.deinit();
     try testing.expectEqualSlices(u32, &.{ 0, 3, 1, 2, build_design.no_row }, &node_rows);
     for ([_][]const u8{ "0", "x1.n", "x2.n", "a" }, 0..) |name, i| try testing.expectEqualStrings(name, c.nodeName(@intCast(i)));
@@ -219,7 +251,8 @@ test "the host fields a model reads through $simparam are the caller's tolerance
     const d: core.Design = .{ .node_names = nodes, .node_owner = &.{ 0, 0 }, .batches = &batches };
     var node_rows: [2]u32 = undefined;
     var refusal: build_design.Refusal = .{};
-    var c = try build_design.build(gpa, gpa, &lib, &d, &f.pool, .{ .reltol = 2e-3, .abstol = 3e-12, .vntol = 4e-6, .gmin = 5e-12 }, &node_rows, &refusal);
+    var places: [1]u32 = undefined;
+    var c = try build_design.build(gpa, gpa, &lib, &d, &f.pool, .{ .reltol = 2e-3, .abstol = 3e-12, .vntol = 4e-6, .gmin = 5e-12 }, &node_rows, &places, &refusal);
     defer c.deinit();
     const l = try c.batches[0].hooks.param_layout.?(c.batches[0].ctx).unwrap();
     const row = l.models + @as(usize, l.model_of[0]) * l.model_stride;
@@ -230,18 +263,65 @@ test "the host fields a model reads through $simparam are the caller's tolerance
 }
 
 test "an allocation failure while a design builds is OutOfMemory, with nothing leaked" {
-    // Oracle: std.testing.checkAllAllocationFailures.
+    // Oracle: std.testing.checkAllAllocationFailures, over the divider and
+    // over two tape instances, one with a piece.
     var lib = try Library.init(testing.allocator);
     defer lib.deinit();
     var f: Fixture = .{};
     defer f.pool.deinit(testing.allocator);
     const nodes = try f.names(testing.allocator, &.{ "0", "in", "out" });
+    var g: Fixture = .{};
+    defer g.pool.deinit(testing.allocator);
+    const tape_nodes = try g.names(testing.allocator, &.{ "0", "o1", "o2", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9" });
     const Run = struct {
         fn run(gpa: std.mem.Allocator, l: *const Library, pool: *const core.InternPool, names: []const core.Name) !void {
             var node_rows: [3]u32 = undefined;
             var c = try divider(gpa, gpa, l, pool, names, &node_rows);
             c.deinit();
         }
+        fn runTapes(gpa: std.mem.Allocator, l: *const Library, pool: *const core.InternPool, names: []const core.Name) !void {
+            var places: [2]u32 = undefined;
+            var refusal: build_design.Refusal = .{};
+            var c = try tapes(gpa, l, pool, names, false, &places, &refusal);
+            c.deinit();
+        }
     };
     try testing.checkAllAllocationFailures(core.testing.fixed_growth, Run.run, .{ &lib, &f.pool, nodes });
+    try testing.checkAllAllocationFailures(core.testing.fixed_growth, Run.runTapes, .{ &lib, &g.pool, tape_nodes });
+}
+
+test "a behavioural instance's pieces stage before it: places count them" {
+    // Oracle, spec E6b-2 2.3 by hand: B1's nine controls cut one piece,
+    // which binds before B1, then B2: the bsource proto holds the piece at
+    // 0, B1 at 1, B2 at 2, so `places` by device id is 1, 2. The piece's
+    // output is a new row; one batch, three instances.
+    const gpa = testing.allocator;
+    var lib = try Library.init(gpa);
+    defer lib.deinit();
+    var f: Fixture = .{};
+    defer f.pool.deinit(gpa);
+    const nodes = try f.names(gpa, &.{ "0", "o1", "o2", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9" });
+    var places: [2]u32 = undefined;
+    var refusal: build_design.Refusal = .{};
+    var c = try tapes(gpa, &lib, &f.pool, nodes, false, &places, &refusal);
+    defer c.deinit();
+    try testing.expectEqualSlices(u32, &.{ 1, 2 }, &places);
+    try testing.expectEqualSlices(core.DeviceType, &.{B.deviceType(.bsource)}, c.batch_types);
+    try testing.expectEqual(@as(u32, 3), c.batches[0].count);
+}
+
+test "a tape no bsource runs is refused where it stands, with no write" {
+    // Oracle: spec E6b-2 2.3 by hand: `mod` has no opcode (lead), so B2's
+    // lowering fails `NotExpressible`, refused `not_expressible` at batch
+    // 0 instance 1, no one write's.
+    const gpa = testing.allocator;
+    var lib = try Library.init(gpa);
+    defer lib.deinit();
+    var f: Fixture = .{};
+    defer f.pool.deinit(gpa);
+    const nodes = try f.names(gpa, &.{ "0", "o1", "o2", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9" });
+    var places: [2]u32 = undefined;
+    var refusal: build_design.Refusal = .{};
+    try testing.expectError(error.Refused, tapes(gpa, &lib, &f.pool, nodes, true, &places, &refusal));
+    try testing.expectEqual(build_design.Refusal{ .code = .not_expressible, .batch = 0, .instance = 1, .write = build_design.no_write }, refusal);
 }

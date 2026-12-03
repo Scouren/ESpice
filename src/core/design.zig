@@ -102,6 +102,8 @@ pub const Batch = struct {
 /// `instance` of batch `batch` is the tape `Design.ops` rows
 /// `ops.start .. ops.start + ops.len` (a behavioural source's expression).
 /// A `v` row's `a` and `b` are `NodeId`s; an `i` row's `a` is a `DeviceId`.
+/// `param` is `.none` for a behavioural source's output, the tape the
+/// device runs (`device.build` lowers it to the bsource opcodes).
 pub const Tape = struct {
     batch: u32,
     instance: u32,

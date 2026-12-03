@@ -16,6 +16,11 @@
 //! sqrt(L1 L2). A port source names its z0 resistor: the source's n+ is
 //! the resistor's first pin, numbered with its n- before the node behind
 //! the resistor, and the resistor's proto is made before the source's.
+//! A behavioural instance's tape is lowered (bsource_tape.zig) once its
+//! probes have rows: its `v` nodes' rows in tape order, each `i` target's
+//! branch row; each piece the cut splits off is a bsource on a new row,
+//! staged before the instance; an instance that reads a branch current
+//! stages after the deferred letters, when every branch row exists.
 //! Cites spec A2 (`core.Design`); spec D 2.2 items 1, 2 (c) and 6 (the
 //! binder over Design rows, a refusal's code); the legacy pass it numbers
 //! like: frontend/Circuit/net_builder.zig `build` (bucket order) and
@@ -23,13 +28,15 @@
 //! ground), Builder.zig `addDevice` (internal unknowns), net_card.zig:
 //! 120-128 (a sensed source's tap), net_passive.zig `addBranchRef` (the
 //! chain), `addKinduc` and `winding` (M and the windings' temperatures),
-//! net_card.zig:103-120 (a portnum V card: n+, n-, then `#res`).
+//! net_card.zig:103-120 (a portnum V card: n+, n-, then `#res`),
+//! net_tape.zig `addBsource` (rows, pieces, then the card), net_card.zig:187
+//! and net_branches.zig:110-131 (a B reading i() waits for the branches).
 //!
 //! Contents:
 //! - `pub const no_row: u32`, `pub const no_write: u32`
 //! - `pub const Refusal = struct`
 //! - `pub const Error`
-//! - `pub fn build(gpa: Allocator, scratch: Allocator, lib: *const Library, design: *const core.Design, names: *const core.InternPool, tol: core.numerics.Tolerances, node_rows: []u32, refusal: *Refusal) Error!Circuit`
+//! - `pub fn build(gpa: Allocator, scratch: Allocator, lib: *const Library, design: *const core.Design, names: *const core.InternPool, tol: core.numerics.Tolerances, node_rows: []u32, places: []u32, refusal: *Refusal) Error!Circuit`
 //! - `pub fn stageRank(device: core.DeviceType) usize`
 
 const std = @import("std");
@@ -42,6 +49,7 @@ const catalog = @import("catalog.zig");
 const Builder = @import("Builder.zig");
 const Circuit = @import("Circuit.zig");
 const Library = @import("Library.zig");
+const bt = @import("bsource_tape.zig");
 const Descriptor = @import("catalog/descriptor.zig").Descriptor;
 const List = @import("catalog/descriptor.zig").List;
 const NodeId = core.design.NodeId;
@@ -81,18 +89,47 @@ const bucket_order = "vlifhwkabcdegjmnopqrstuxyz";
 /// exist (net_builder.zig:380-385 `resolveDeferred`).
 const deferred = "fhwk";
 
-/// The card letter of each filter device, whose select row has none: an E
-/// card's LAPLACE, POLE or DELAY, or a G card's (net_filters.zig).
-const filter_letters = [_]struct { []const u8, u8 }{ .{ "vcvs_laplace", 'e' }, .{ "vccs_laplace", 'g' }, .{ "vcvs_delay", 'e' }, .{ "vccs_delay", 'g' } };
+/// The card letter of each device whose select row has none: a filter
+/// device's, an E card's LAPLACE, POLE or DELAY or a G card's
+/// (net_filters.zig); a bsource variant's, which the legacy reader commits
+/// as a B card (reader_behavioural.zig:166). select.zig gives one letter
+/// one row (descriptor.zig `selectError`).
+const bucket_letters = [_]struct { []const u8, u8 }{ .{ "vcvs_laplace", 'e' }, .{ "vccs_laplace", 'g' }, .{ "vcvs_delay", 'e' }, .{ "vccs_delay", 'g' }, .{ "bsource_d", 'b' }, .{ "bsource_di", 'b' }, .{ "bsource_i", 'b' } };
 
 /// What staging leaves for the batches after it, per device id
 /// (`core.design.DeviceId`), and each batch's first id: `base` has one
-/// entry more than the batches. `inner`: a device's first internal
-/// unknown's row (an inductor's branch, which a mutual inductance
-/// couples), `no_row` before it is staged or without one. `left`: how
-/// many sensors still chain from a voltage source; `tap`: the next one's
-/// cp row; `end`: the row the chain ends on, the source's own n-.
-const Links = struct { base: []u32, inner: []u32, left: []u32, tap: []u32, end: []u32 };
+/// entry more than the batches. `inner`: a device's branch row, its
+/// unknown `flow(p,n)` (an inductor's, which a mutual inductance couples;
+/// the row an `i()` reads), `no_row` before it is staged or without one.
+/// `left`: how many sensors still chain from a voltage source; `tap`: the
+/// next one's cp row; `end`: the row the chain ends on, the source's own
+/// n-. `place`: the device's ordinal in its frozen proto (`build`'s
+/// `places`).
+const Links = struct { base: []u32, inner: []u32, left: []u32, tap: []u32, end: []u32, place: []u32 };
+
+/// What a behavioural batch's staging reads and writes: `build`'s
+/// arguments and tables.
+const Ctx = struct { b: *Builder, scratch: Allocator, design: *const core.Design, names: *const core.InternPool, host: binder.Host, node_rows: []u32, links: Links, refusal: *Refusal };
+
+/// Which instances of a behavioural batch `stageTapes` stages: at its
+/// bucket every one whose tape reads no branch current, the others' pins
+/// numbered only (`early`); after the deferred letters, those (`late`).
+const Pass = enum { early, late };
+
+/// The unknown a branch current is read from (net_devices.zig `internalRow`).
+const flow = "flowZ28pZ2cnZ29";
+
+comptime {
+    // The bsource arrays hold what a tape fills (bsource.va:93-97;
+    // bsrc_tape.zig `Tape.store` asserts the same of the legacy store).
+    @setEvalBranchQuota(100_000);
+    for ([_]catalog.Builtins.Device{ .bsource, .bsource_d, .bsource_di, .bsource_i }) |v| {
+        const d = catalog.Builtins.get(v);
+        assert(d.spanOf(d.resolve("op_code").?).? == bt.cap.ops and d.spanOf(d.resolve("op_a").?).? == bt.cap.ops);
+        assert(d.spanOf(d.resolve("op_b").?).? == bt.cap.ops and d.spanOf(d.resolve("consts").?).? == bt.cap.consts);
+        assert(d.num_ports == 2 + bt.cap.probes and d.pins_shown == 2);
+    }
+}
 
 /// One instance's scratch, sized for a device's vtable: its Model and
 /// Instance bytes, its rows (`nodes`, the ports first) and the internal
@@ -140,14 +177,18 @@ const winding_keys = [5][]const u8{ "tnom", "temp", "dtemp", "tc1", "tc2" };
 /// which `gpa` owns (`Circuit.deinit`); `scratch` holds what dies before
 /// the return, all of it freed. Writes into `node_rows`, one entry per
 /// `design.node_names` row, each node's frozen row, `no_row` for a node no
-/// pin connects. `names` is the pool `design`'s names index; a row's label
+/// pin connects, and into `places`, one entry per device id, its ordinal
+/// in its frozen proto (pieces of a tape counted). `names` is the pool `design`'s names index; a row's label
 /// borrows it until the freeze copies it. `tol` and `design.tnom_c` are
 /// the host fields a model reads through `$simparam`. Fails with `Refused`,
 /// `refusal` filled, at the first instance the binder refuses, having freed
 /// everything; on any error every `node_rows` entry is `no_row`. Asserts
-/// what the expansion (E4, E6c) guarantees and what a later section adds first:
-/// no model rows (E7), text writes (E7) or tapes (E6b-2); list writes of
-/// instances alone, in `core.Design`'s order; at most
+/// what the expansion (E4, E6c, E6b-2) guarantees and what a later section adds first:
+/// no model rows (E7) or text writes (E7); list writes of
+/// instances alone, in `core.Design`'s order, none on a behavioural batch
+/// (`bsource`, `bsource_d`, `bsource_di`, `bsource_i`); one tape per
+/// behavioural instance, a source's output (`param` `.none`), sorted by
+/// batch and instance, and none else; at most
 /// one batch per device type (a second would join the first's proto); every
 /// batch a built-in with `pins_per` its shown pins, and a hidden pair only
 /// on a current-controlled source (one reference, a voltage source) or a
@@ -162,14 +203,21 @@ pub fn build(
     names: *const core.InternPool,
     tol: core.numerics.Tolerances,
     node_rows: []u32,
+    places: []u32,
     refusal: *Refusal,
 ) Error!Circuit {
     assert(node_rows.len == design.node_names.len and node_rows.len >= 1);
     assert(design.models.len == 0 and design.text_writes.len == 0);
-    assert(design.tapes.len == 0);
+    var at: usize = 0;
+    for (design.batches, 0..) |x, k| if (behavioural(x.device)) for (0..x.count()) |inst| {
+        assert(at < design.tapes.len and design.tapes[at].param == .none);
+        assert(design.tapes[at].batch == k and design.tapes[at].instance == inst);
+        at += 1;
+    };
+    assert(at == design.tapes.len);
     for (design.list_writes, 0..) |w, k| {
         const before = if (k == 0) w else design.list_writes[k - 1];
-        assert(w.model == .none and w.batch < design.batches.len);
+        assert(w.model == .none and w.batch < design.batches.len and !behavioural(design.batches[w.batch].device));
         assert(before.batch < w.batch or (before.batch == w.batch and before.instance <= w.instance));
     }
     const host: binder.Host = .{ .nom_temp_c = design.tnom_c, .reltol = tol.reltol, .abstol = tol.abstol, .vntol = tol.vntol, .gmin = tol.gmin };
@@ -181,6 +229,7 @@ pub fn build(
     for (order, 0..) |*o, i| o.* = @intCast(i);
     std.sort.insertion(u32, order, design.batches, bucketFirst);
     const n_dev = design.deviceCount();
+    assert(places.len == n_dev);
     const cells = try scratch.alloc(u32, design.batches.len + 1 + 4 * @as(usize, n_dev));
     defer scratch.free(cells);
     const links: Links = .{
@@ -189,10 +238,12 @@ pub fn build(
         .left = cells[design.batches.len + 1 + n_dev ..][0..n_dev],
         .tap = cells[design.batches.len + 1 + 2 * n_dev ..][0..n_dev],
         .end = cells[design.batches.len + 1 + 3 * n_dev ..][0..n_dev],
+        .place = places,
     };
     links.base[0] = 0;
     for (design.batches, 0..) |x, k| links.base[k + 1] = links.base[k] + x.count();
     @memset(cells[design.batches.len + 1 ..], no_row);
+    @memset(places, no_row);
     @memset(links.left, 0);
     // Each voltage source's sensors, which chain from its tap.
     for (design.batches) |x| if (sensing(x)) for (x.refs) |r| {
@@ -205,9 +256,12 @@ pub fn build(
     @memset(node_rows, no_row);
     errdefer @memset(node_rows, no_row);
     node_rows[0] = GROUND;
+    const ctx: Ctx = .{ .b = &b, .scratch = scratch, .design = design, .names = names, .host = host, .node_rows = node_rows, .links = links, .refusal = refusal };
     for (order) |i| {
         const x = design.batches[i];
-        if (std.mem.findScalar(u8, deferred, catalog.builtins[@backingInt(x.device)].letter) == null) {
+        if (behavioural(x.device)) {
+            try stageTapes(ctx, i, .early);
+        } else if (std.mem.findScalar(u8, deferred, catalog.builtins[@backingInt(x.device)].letter) == null) {
             try stage(&b, scratch, design, names, host, i, node_rows, links, refusal);
         } else for (x.pins) |p| if (p != .none) {
             _ = try rowOf(&b, design, names, node_rows, p);
@@ -216,6 +270,9 @@ pub fn build(
     for (deferred) |letter| for (order) |i| {
         if (catalog.builtins[@backingInt(design.batches[i].device)].letter == letter) try stage(&b, scratch, design, names, host, i, node_rows, links, refusal);
     };
+    // The tapes that read a branch current, once every branch row exists.
+    for (order) |i| if (behavioural(design.batches[i].device)) try stageTapes(ctx, i, .late);
+    for (places) |p| assert(p != no_row);
     var perm: ?[]const u32 = null;
     const circuit = try b.compilePerm(&perm);
     if (perm) |p| {
@@ -339,12 +396,142 @@ fn stage(b: *Builder, scratch: Allocator, design: *const core.Design, names: *co
             card.value = value[0..n];
         }
         try add(b, scratch, batch.device, card, slot, .{ .batch = i, .instance = @intCast(k), .first = first }, refusal);
-        links.inner[id] = if (vt.n_u > d.num_ports) nodes[d.num_ports] else no_row;
+        links.inner[id] = flowRow(d, nodes);
+        links.place[id] = b.card_counts.items[@backingInt(batch.device)] - 1;
         // The pins' own rows: a sensed source's tap is no subcircuit's
         // (net_builder.zig `tagSubcircuitNodes` tags the deck's nets).
         if (batch.owners[k] != 0) for (pins[0..shown]) |p| try b.tagNodeInstance(node_rows[@backingInt(p)], batch.owners[k]);
     }
     assert(lw == design.list_writes.len or design.list_writes[lw].batch > i);
+}
+
+/// Stages the instances of behavioural batch `i` that `pass` takes, in
+/// batch order (`Pass`). The batch's tapes are one run of `Design.tapes`.
+fn stageTapes(c: Ctx, i: u32, pass: Pass) Error!void {
+    const batch = c.design.batches[i];
+    const d = &catalog.builtins[@backingInt(batch.device)];
+    assert(batch.pins_per == d.pins_shown and batch.refs_per == 0);
+    if (batch.count() == 0) return;
+    // Bound: one turn per tape before the batch's run.
+    const run = for (c.design.tapes, 0..) |t, at| {
+        if (t.batch == i) break at;
+    } else unreachable; // `build` asserted a tape per instance
+    for (c.design.tapes[run..][0..batch.count()], 0..) |t, k| {
+        const ops = c.design.ops[t.ops.start..][0..t.ops.len];
+        const late = for (ops) |op| {
+            if (op.code == .i) break true;
+        } else false;
+        // Its pins take their rows at its bucket (net_card.zig `topoMark`).
+        if (pass == .early) for (batch.pins[k * batch.pins_per ..][0..batch.pins_per]) |p| if (p != .none) {
+            _ = try rowOf(c.b, c.design, c.names, c.node_rows, p);
+        };
+        if (late == (pass == .late)) try stageTape(c, i, @intCast(k), ops);
+    }
+}
+
+/// Instance `k` of behavioural batch `i`, tape `ops`: its pins' and its
+/// `v` nodes' rows in tape order, each `i` target's branch row, the
+/// lowering, each piece the cut splits off (on a new row), then itself
+/// (net_tape.zig `addBsource`). A lowering error is a refusal.
+fn stageTape(c: Ctx, i: u32, k: u32, ops: []const core.expr.Op) Error!void {
+    const batch = c.design.batches[i];
+    const pins = batch.pins[k * batch.pins_per ..][0..batch.pins_per];
+    var out: [2]u32 = .{ GROUND, GROUND };
+    for (pins, &out) |p, *row| row.* = if (p == .none) GROUND else try rowOf(c.b, c.design, c.names, c.node_rows, p);
+    const keyed = try c.scratch.dupe(core.expr.Op, ops);
+    defer c.scratch.free(keyed);
+    for (keyed) |*op| switch (op.code) {
+        .v => for ([2]*u32{ &op.a, &op.b }) |net| if (net.* != core.expr.none) {
+            net.* = try rowOf(c.b, c.design, c.names, c.node_rows, @fromBackingInt(net.*));
+        },
+        .i => {
+            assert(op.a < c.links.inner.len);
+            const row = c.links.inner[op.a];
+            if (row == no_row) return refuse(c, i, k, .not_expressible);
+            op.* = .{ .code = .v, .a = row, .b = core.expr.none };
+        },
+        else => {},
+    };
+    var prog = bt.lower(c.scratch, keyed, c.design.consts) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NotExpressible => refuse(c, i, k, .not_expressible),
+        error.NotAscending => refuse(c, i, k, .out_of_range),
+    };
+    defer prog.deinit(c.scratch);
+    // Each cut replaces two rows or more by one (net_tape.zig:65-72).
+    for (0..prog.ins.items.len + 1) |_| {
+        const r = bt.cut(&prog) orelse break;
+        const row = try c.b.addNode();
+        try bindTape(c, i, k, bt.tapeOf(&prog, r.start, r.end), .{ row, GROUND }, false);
+        try prog.replace(c.scratch, r.start, r.end, row);
+    } else unreachable; // each cut shortens the program by one row or more
+    try bindTape(c, i, k, bt.tapeOf(&prog, 0, @intCast(prog.ins.items.len)), out, true);
+}
+
+/// Binds tape `t` and stages it on output rows `out`: as instance `k` of
+/// batch `i` (`main`), with its own writes, its pins' subcircuit tag, its
+/// branch row and its place; or as a piece of it, a `bsource`, or a
+/// `bsource_d` when it holds a `ddt`, with no writes, card or tag. The
+/// arrays go to the binder as list writes (binder.zig `Card.lists`).
+fn bindTape(c: Ctx, i: u32, k: u32, t: bt.Tape, out: [2]u32, main: bool) Error!void {
+    const batch = c.design.batches[i];
+    const device = if (main) batch.device else catalog.Builtins.deviceType(if (t.n_ddt > 0) .bsource_d else .bsource);
+    const d = &catalog.builtins[@backingInt(device)];
+    const first = batch.first[k];
+    const own: u32 = if (main) batch.first[k + 1] - first else 0;
+    assert(t.n_ops >= 1 and t.n_probes <= d.num_ports - 2);
+    const slot = try Slot.init(c.scratch, c.b.lib.vtable(device));
+    defer slot.deinit(c.scratch);
+    const param = try c.scratch.alloc(core.design.ParamId, own + 1);
+    defer c.scratch.free(param);
+    const value = try c.scratch.alloc(f64, own + 1);
+    defer c.scratch.free(value);
+    @memcpy(param[0..own], c.design.param[first..][0..own]);
+    @memcpy(value[0..own], c.design.value[first..][0..own]);
+    param[own] = d.resolve("n_ops").?;
+    value[own] = @floatFromInt(t.n_ops);
+    var arrays: [3][bt.cap.ops]f64 = undefined;
+    for ([3][]const u8{ &t.code, &t.a, &t.b }, &arrays) |from, *to| for (from, to) |x, *y| {
+        y.* = @floatFromInt(x);
+    };
+    const lists = [4]List{
+        .{ .param = d.resolve("op_code").?, .values = arrays[0][0..t.n_ops] },
+        .{ .param = d.resolve("op_a").?, .values = arrays[1][0..t.n_ops] },
+        .{ .param = d.resolve("op_b").?, .values = arrays[2][0..t.n_ops] },
+        .{ .param = d.resolve("consts").?, .values = t.consts[0..t.n_consts] },
+    };
+    const shown: u8 = if (main) @intCast(std.mem.findScalar(NodeId, batch.pins[k * batch.pins_per ..][0..batch.pins_per], .none) orelse batch.pins_per) else 2;
+    @memcpy(slot.nodes[0..2], &out);
+    @memset(slot.nodes[2..d.num_ports], GROUND);
+    @memcpy(slot.nodes[2..][0..t.n_probes], t.probes[0..t.n_probes]);
+    const card: binder.Card = .{ .param = param, .value = value, .lists = &lists, .pins = shown, .host = c.host };
+    try add(c.b, c.scratch, device, card, slot, .{ .batch = i, .instance = k, .first = first }, c.refusal);
+    if (!main) return;
+    const id = c.links.base[i] + k;
+    c.links.inner[id] = flowRow(d, slot.nodes);
+    c.links.place[id] = c.b.card_counts.items[@backingInt(device)] - 1;
+    if (batch.owners[k] != 0) for (batch.pins[k * batch.pins_per ..][0..shown]) |p| try c.b.tagNodeInstance(c.node_rows[@backingInt(p)], batch.owners[k]);
+}
+
+/// Refuses instance `k` of batch `i` with `code`: its tape, no one write.
+fn refuse(c: Ctx, i: u32, k: u32, code: core.diag.Code) Error {
+    assert(code == .not_expressible or code == .out_of_range);
+    c.refusal.* = .{ .code = code, .batch = i, .instance = k, .write = no_write };
+    return error.Refused;
+}
+
+/// The row of `d`'s unknown `flow(p,n)` among `nodes`; `no_row` without one.
+fn flowRow(d: *const Descriptor, nodes: []const u32) u32 {
+    assert(nodes.len >= d.num_ports);
+    for (d.unknowns, 0..) |u, k| if (std.mem.eql(u8, u, flow)) return nodes[k];
+    return no_row;
+}
+
+/// Whether `device` is a bsource variant, whose instances each run a tape.
+fn behavioural(device: core.DeviceType) bool {
+    const B = catalog.Builtins;
+    assert(@backingInt(device) < catalog.builtins.len);
+    return device == B.deviceType(.bsource) or device == B.deviceType(.bsource_d) or device == B.deviceType(.bsource_di) or device == B.deviceType(.bsource_i);
 }
 
 /// Binds `card` on `device` into `slot`, whose port rows are set; gives
@@ -488,11 +675,11 @@ fn bucketFirst(batches: []const core.design.Batch, a: u32, b: u32) bool {
 fn bucket(device: core.DeviceType) usize {
     assert(@backingInt(device) < catalog.builtins.len);
     const d: *const Descriptor = &catalog.builtins[@backingInt(device)];
-    // A filter device has no letter of its own: its card's is E or G.
-    const filter = for (filter_letters) |f| {
+    // A filter device or a bsource variant has no letter of its own.
+    const given = for (bucket_letters) |f| {
         if (std.mem.eql(u8, d.name, f[0])) break f[1];
     } else 0;
-    const letter = if (d.letter != 0) d.letter else if (filter != 0) filter else d.level_letter;
+    const letter = if (d.letter != 0) d.letter else if (given != 0) given else d.level_letter;
     assert(bucket_order.len < std.math.maxInt(u8));
     return std.mem.findScalar(u8, bucket_order, letter) orelse bucket_order.len;
 }

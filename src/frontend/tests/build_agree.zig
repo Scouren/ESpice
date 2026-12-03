@@ -16,7 +16,11 @@
 //! test; opamp_subckt's computed R1 is written as a number (15.9k), since
 //! evaluation is E4's (its own tests). A source that is no PULSE has its
 //! `pulse_td` parked at 1e30 by the legacy pass (Circuit/net_publish.zig
-//! `resolvePulseDefaults`); the design writes it, as E6 must.
+//! `resolvePulseDefaults`); the design writes it, as E6 must. The
+//! behavioural pairs write each B card's expression as the `core.expr`
+//! tape the language reads it to, and an E card's `TABLE` as the `table`
+//! call it stands for (Circuit/bsrc_tape.zig: width 0.1); the legacy path
+//! lowers its own, so the two lowerings and their pieces are under test.
 //!
 //! Contents:
 //! - `pub fn expectSameCircuit(old: *device.Circuit, new: *device.Circuit) !void`
@@ -31,18 +35,47 @@ const design = core.design;
 const B = device.Builtins;
 
 /// One instance of a hand-written design: its device, name, owner, pins
-/// (node indices into the deck's node list) and writes.
+/// (node indices into the deck's node list), writes, the devices it names
+/// (`DeviceId`s) and its tape: `num` rows index `consts`, `v` rows name
+/// node indices, `i` rows `DeviceId`s.
 const Inst = struct {
     device: B.Device,
     name: []const u8,
     owner: u32 = 0,
     pins: []const u32,
-    keys: []const []const u8,
-    values: []const f64,
+    keys: []const []const u8 = &.{},
+    values: []const f64 = &.{},
+    refs: []const u32 = &.{},
+    ops: []const core.expr.Op = &.{},
+    consts: []const f64 = &.{},
 };
 
-/// The model column of a batch: no model rows.
-const no_models: [8]design.ModelId = @splat(.none);
+/// Tape rows: node `n`, or `n` less `m`; constant `k` of the instance; the
+/// current through device `id`; a code with no operand.
+const T = struct {
+    fn v(n: u32) core.expr.Op {
+        return .{ .code = .v, .a = n, .b = core.expr.none };
+    }
+
+    fn vd(n: u32, m: u32) core.expr.Op {
+        return .{ .code = .v, .a = n, .b = m };
+    }
+
+    fn num(k: u32) core.expr.Op {
+        return .{ .code = .num, .a = k };
+    }
+
+    fn i(id: u32) core.expr.Op {
+        return .{ .code = .i, .a = id };
+    }
+
+    fn op(code: core.expr.Code) core.expr.Op {
+        return .{ .code = code };
+    }
+};
+
+/// The model column of a batch of at most 16 instances: no model rows.
+const no_models: [16]design.ModelId = @splat(.none);
 
 /// Fails at the first field of the bound golden (`dumpBound`) where `new`
 /// differs from `old`, or at the first instance whose bytes of the Model
@@ -117,6 +150,9 @@ fn designOf(a: std.mem.Allocator, pool: *core.InternPool, nodes: []const []const
     var batches: std.ArrayList(design.Batch) = .empty;
     var param: std.ArrayList(design.ParamId) = .empty;
     var value: std.ArrayList(f64) = .empty;
+    var tapes: std.ArrayList(design.Tape) = .empty;
+    var ops: std.ArrayList(core.expr.Op) = .empty;
+    var consts: std.ArrayList(f64) = .empty;
     for (insts, 0..) |first_inst, i| {
         const seen = for (insts[0..i]) |earlier| {
             if (earlier.device == first_inst.device) break true;
@@ -127,7 +163,11 @@ fn designOf(a: std.mem.Allocator, pool: *core.InternPool, nodes: []const []const
         var own: std.ArrayList(u32) = .empty;
         var pins: std.ArrayList(design.NodeId) = .empty;
         var first: std.ArrayList(u32) = .empty;
+        var refs: std.ArrayList(design.DeviceId) = .empty;
         for (insts) |inst| if (inst.device == first_inst.device) {
+            assert(inst.refs.len == first_inst.refs.len);
+            if (inst.ops.len > 0) try tapeOf(a, inst, .{ .batch = @intCast(batches.items.len), .instance = @intCast(names.items.len), .param = .none, .ops = .{ .start = @intCast(ops.items.len), .len = @intCast(inst.ops.len) } }, &tapes, &ops, &consts);
+            for (inst.refs) |r| try refs.append(a, @fromBackingInt(r));
             try names.append(a, try pool.intern(a, inst.name));
             try own.append(a, inst.owner);
             for (inst.pins) |p| try pins.append(a, @fromBackingInt(p));
@@ -146,9 +186,31 @@ fn designOf(a: std.mem.Allocator, pool: *core.InternPool, nodes: []const []const
             .model = no_models[0..names.items.len],
             .pins = pins.items,
             .first = first.items,
+            .refs_per = @intCast(first_inst.refs.len),
+            .refs = refs.items,
         });
     }
-    return .{ .node_names = node_names, .node_owner = owners, .batches = batches.items, .param = param.items, .value = value.items };
+    return .{ .node_names = node_names, .node_owner = owners, .batches = batches.items, .param = param.items, .value = value.items, .tapes = tapes.items, .ops = ops.items, .consts = consts.items };
+}
+
+/// Appends `inst`'s tape as `row`: its rows, each `num` moved past the
+/// constants already held, and its constants.
+fn tapeOf(a: std.mem.Allocator, inst: Inst, row: design.Tape, tapes: *std.ArrayList(design.Tape), ops: *std.ArrayList(core.expr.Op), consts: *std.ArrayList(f64)) !void {
+    assert(row.ops.start == ops.items.len and row.ops.len == inst.ops.len);
+    const base: u32 = @intCast(consts.items.len);
+    try tapes.append(a, row);
+    for (inst.ops) |op| {
+        assert(op.code != .num or op.a < inst.consts.len);
+        try ops.append(a, if (op.code == .num) .{ .code = .num, .a = base + op.a, .b = op.b } else op);
+    }
+    try consts.appendSlice(a, inst.consts);
+}
+
+/// A voltage source `name` from node `n` to ground at `dc` volts, as the
+/// legacy pass writes a DC-only card. Comptime, so its pins outlive the
+/// call.
+fn vdc(comptime name: []const u8, comptime n: u32, comptime dc: f64) Inst {
+    return .{ .device = .vsource, .name = name, .pins = &.{ n, 0 }, .keys = &.{ "dc", "pulse_td" }, .values = &.{ dc, 1e30 } };
 }
 
 /// Fails where instance `i` differs in what the golden's parameter layout
@@ -202,8 +264,9 @@ fn agree(legacy: []const u8, nodes: []const []const u8, owners: []const u32, ins
     defer pool.deinit(a);
     const d = try designOf(a, &pool, nodes, owners, insts);
     const node_rows = try a.alloc(u32, nodes.len);
+    const places = try a.alloc(u32, d.deviceCount());
     var refusal: device.Refusal = .{};
-    var new = try device.build(gpa, a, &lib, &d, &pool, .{}, node_rows, &refusal);
+    var new = try device.build(gpa, a, &lib, &d, &pool, .{}, node_rows, places, &refusal);
     defer new.deinit();
     try expectSameCircuit(&old.circuit, &new);
     for (nodes, node_rows) |name, row| try testing.expectEqualStrings(name, new.nodeName(row));
@@ -273,5 +336,99 @@ test "the docs example opamp_subckt binds as the legacy path binds it" {
         .{ .device = .vcvs, .name = "x1.e2", .owner = 1, .pins = &.{ 6, 0, 5, 0 }, .keys = &.{"gain"}, .values = &.{1} },
         .{ .device = .resistor, .name = "x1.ro", .owner = 1, .pins = &.{ 6, 3 }, .keys = &.{"r"}, .values = &.{10} },
         .{ .device = .resistor, .name = "rl", .pins = &.{ 3, 0 }, .keys = &.{"r"}, .values = &.{sp(10, 1e3)} },
+    });
+}
+
+test "the four behavioural devices bind as the legacy path binds them" {
+    // Catalog order bsource, bsource_d, bsource_di, bsource_i; nodes first
+    // met in bucket order (v, then b, then r).
+    try agree(
+        \\Four behavioural sources
+        \\V1 a 0 DC 1
+        \\V2 b 0 DC 2
+        \\B1 c 0 V={v(a)*2}
+        \\B2 d 0 V={ddt(v(a))*0.5}
+        \\B3 0 d I={ddt(v(b))*0.25}
+        \\B4 e 0 I={v(a,b)*0.5}
+        \\R1 c 0 1k
+        \\R2 e 0 1k
+        \\.op
+        \\.end
+    , &.{ "0", "a", "b", "c", "d", "e" }, &.{ 0, 0, 0, 0, 0, 0 }, &.{
+        vdc("v1", 1, 1),
+        vdc("v2", 2, 2),
+        .{ .device = .bsource, .name = "b1", .pins = &.{ 3, 0 }, .ops = &.{ T.v(1), T.num(0), T.op(.mul) }, .consts = &.{2} },
+        .{ .device = .bsource_d, .name = "b2", .pins = &.{ 4, 0 }, .ops = &.{ T.v(1), T.op(.ddt), T.num(0), T.op(.mul) }, .consts = &.{sp(5, 1e-1)} },
+        .{ .device = .bsource_di, .name = "b3", .pins = &.{ 0, 4 }, .ops = &.{ T.v(2), T.op(.ddt), T.num(0), T.op(.mul) }, .consts = &.{sp(25, 1e-2)} },
+        .{ .device = .bsource_i, .name = "b4", .pins = &.{ 5, 0 }, .ops = &.{ T.vd(1, 2), T.num(0), T.op(.mul) }, .consts = &.{sp(5, 1e-1)} },
+        .{ .device = .resistor, .name = "r1", .pins = &.{ 3, 0 }, .keys = &.{"r"}, .values = &.{sp(1, 1e3)} },
+        .{ .device = .resistor, .name = "r2", .pins = &.{ 5, 0 }, .keys = &.{"r"}, .values = &.{sp(1, 1e3)} },
+    });
+}
+
+test "a nine-control sum and a sixteen-pair table bind their pieces as the legacy path binds them" {
+    // B1 cuts one piece (nine controls); E1's TABLE splits at k = 7 and
+    // cuts its left half (39 constants): pieces before their instance.
+    var ops: [35]core.expr.Op = undefined;
+    var consts: [33]f64 = undefined;
+    ops[0] = T.v(1);
+    ops[1] = T.num(0);
+    consts[0] = 0.1;
+    for (0..16) |k| {
+        ops[2 + 2 * k] = T.num(@intCast(1 + 2 * k));
+        ops[3 + 2 * k] = T.num(@intCast(2 + 2 * k));
+        consts[1 + 2 * k] = @floatFromInt(k);
+        consts[2 + 2 * k] = @floatFromInt(k);
+    }
+    ops[34] = .{ .code = .table, .b = 34 };
+    try agree(
+        \\Pieces
+        \\V1 n1 0 DC 1
+        \\V2 n2 0 DC 2
+        \\V3 n3 0 DC 3
+        \\V4 n4 0 DC 4
+        \\V5 n5 0 DC 5
+        \\V6 n6 0 DC 6
+        \\V7 n7 0 DC 7
+        \\V8 n8 0 DC 8
+        \\V9 n9 0 DC 9
+        \\B1 o 0 V={v(n1)+v(n2)+v(n3)+v(n4)+v(n5)+v(n6)+v(n7)+v(n8)+v(n9)}
+        \\E1 t 0 TABLE {v(n1)} = (0,0) (1,1) (2,2) (3,3) (4,4) (5,5) (6,6) (7,7) (8,8) (9,9) (10,10) (11,11) (12,12) (13,13) (14,14) (15,15)
+        \\R1 o 0 1k
+        \\R2 t 0 1k
+        \\.op
+        \\.end
+    , &.{ "0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9", "o", "t" }, &@as([12]u32, @splat(0)), &.{
+        vdc("v1", 1, 1),                                                                            vdc("v2", 2, 2),                                                                                        vdc("v3", 3, 3),                                                                                        vdc("v4", 4, 4), vdc("v5", 5, 5),
+        vdc("v6", 6, 6),                                                                            vdc("v7", 7, 7),                                                                                        vdc("v8", 8, 8),                                                                                        vdc("v9", 9, 9), .{ .device = .bsource, .name = "b1", .pins = &.{ 10, 0 }, .ops = &.{ T.v(1), T.v(2), T.op(.add), T.v(3), T.op(.add), T.v(4), T.op(.add), T.v(5), T.op(.add), T.v(6), T.op(.add), T.v(7), T.op(.add), T.v(8), T.op(.add), T.v(9), T.op(.add) } },
+        .{ .device = .bsource, .name = "e1", .pins = &.{ 11, 0 }, .ops = &ops, .consts = &consts }, .{ .device = .resistor, .name = "r1", .pins = &.{ 10, 0 }, .keys = &.{"r"}, .values = &.{sp(1, 1e3)} }, .{ .device = .resistor, .name = "r2", .pins = &.{ 11, 0 }, .keys = &.{"r"}, .values = &.{sp(1, 1e3)} },
+    });
+}
+
+test "a tape reading i() binds after the sources it reads, as the legacy path binds it" {
+    // DeviceIds by batch: Vs 0; R1..R4 1-4; H1 5; B1, B2 6, 7. B1 reads
+    // H1's and Vs's branch rows (flow(p,n)), so it stages in the late
+    // pass, after B2; nodes first met v, h, b: a, o2, o, p.
+    try agree(
+        \\Late current
+        \\Vs a 0 DC 1
+        \\R1 a 0 1k
+        \\H1 o2 0 Vs 500
+        \\B1 o 0 V={i(H1)*2+i(Vs)}
+        \\B2 p 0 V={v(a)*2}
+        \\R2 o 0 1k
+        \\R3 p 0 1k
+        \\R4 o2 0 1k
+        \\.op
+        \\.end
+    , &.{ "0", "a", "o2", "o", "p" }, &.{ 0, 0, 0, 0, 0 }, &.{
+        .{ .device = .vsource, .name = "vs", .pins = &.{ 1, 0 }, .keys = &.{ "dc", "pulse_td" }, .values = &.{ 1, 1e30 } },
+        .{ .device = .resistor, .name = "r1", .pins = &.{ 1, 0 }, .keys = &.{"r"}, .values = &.{sp(1, 1e3)} },
+        .{ .device = .ccvs, .name = "h1", .pins = &.{ 2, 0 }, .keys = &.{"gain"}, .values = &.{500}, .refs = &.{0} },
+        .{ .device = .bsource, .name = "b1", .pins = &.{ 3, 0 }, .ops = &.{ T.i(5), T.num(0), T.op(.mul), T.i(0), T.op(.add) }, .consts = &.{2} },
+        .{ .device = .bsource, .name = "b2", .pins = &.{ 4, 0 }, .ops = &.{ T.v(1), T.num(0), T.op(.mul) }, .consts = &.{2} },
+        .{ .device = .resistor, .name = "r2", .pins = &.{ 3, 0 }, .keys = &.{"r"}, .values = &.{sp(1, 1e3)} },
+        .{ .device = .resistor, .name = "r3", .pins = &.{ 4, 0 }, .keys = &.{"r"}, .values = &.{sp(1, 1e3)} },
+        .{ .device = .resistor, .name = "r4", .pins = &.{ 2, 0 }, .keys = &.{"r"}, .values = &.{sp(1, 1e3)} },
     });
 }

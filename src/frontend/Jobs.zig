@@ -245,8 +245,9 @@ pub fn prepareLanguage(io: std.Io, lib: *const device.Library, sim_arena: Alloca
         return error.NotElaborated;
     }
     const node_rows = try scratch.alloc(u32, el.design.node_names.len);
+    const places = try scratch.alloc(u32, el.design.deviceCount());
     var refusal: device.Refusal = .{};
-    var circuit = device.build(sim_arena, scratch, lib, &el.design, &deck.names, el.plan.defaults.tol, node_rows, &refusal) catch |err| {
+    var circuit = device.build(sim_arena, scratch, lib, &el.design, &deck.names, el.plan.defaults.tol, node_rows, places, &refusal) catch |err| {
         if (err != error.Refused) return err;
         const at = el.stmts[refusal.batch][refusal.instance];
         try logRows(sim_arena, &deck, diags, &.{template.diagAt(&deck, refusal.code, at, 0)});
