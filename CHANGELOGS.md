@@ -12,7 +12,7 @@ Newest first.
 0.3.0 was never released; its entries are folded in below.
 
 - `auto`'s GPU estimate prices each device type by its instance count (one GPU thread runs ~120x slower than a CPU core on the tested RTX 4060 Laptop) and by the waveform history it holds (`LTRA`, `CPL`, `TXL`), so a single line stays on the CPU and a batch of a thousand goes to the GPU; under `--backend cuda`, where every device still runs on the GPU, `tran/ltra_tran_long_run_past_8192` took 1973 s and `tran/cpl_tran_history_past_2048` 317 s against 11.0 s and 0.58 s on the CPU, and a `note:` now says so. The release CUDA corpus runs `--backend auto`.
-- The repository is github.com/OpenFAT/ESPice (it was OpenFAT/EGSpice; GitHub redirects the old URLs, and `nix run github:OpenFAT/EGSpice` still resolves).
+- The repository is github.com/Scouren/ESpice (it was OpenFAT/EGSpice).
 - The source is reorganised by owner (frontend, core, device, solver, analysis, output, the facade and the C API), every file under 500 code lines; all 951 conformance decks give byte-identical output before and after.
 - Runtime `.hdl` builds print each model's VerA warnings and its `loader: compiling` line in the deck's file order once the builds finish, so stderr is the same on every run (it followed build completion order before).
 - A loaded VPI application's design, registries and paths are freed at exit; the corpus runner fails a run whose allocator reports a leak.
@@ -42,9 +42,9 @@ Newest first.
 - The compact models ship in the source tree; building no longer downloads them.
 - Cached `.hdl` builds rebuild once (new device ABI).
 - VerA v0.23.0 and Gompute 1.5.0.
-- A `.hdl` model's `$strobe`/`$display` prints `%e` with a precision of 59 or more as the number instead of `?` (VerA v0.21.0, OpenFAT/VerA#98).
-- `.hdl` models VerA now refuses: an analog assignment to a `reg`, or to a bit or part of one (E0316), `ac_stim` or `flicker_noise` with a fourth argument (E0506), and a protected model that needs a license (E0146). Inputs that crashed VerA (a 5000-arm `case`, a 5000-deep `begin` nest, a NaN noise-table knot) are a coded refusal or compile (VerA v0.21.0-v0.22.0, OpenFAT/VerA#114, #116).
-- `.hdl` models VerA now accepts: an instance whose two ports share a net (`res r1(a, a)`, was E0315) and a read of the flow into an instance's own port (`I(<a>)`, was E0997) (VerA v0.21.0-v0.22.0, OpenFAT/VerA#116).
+- A `.hdl` model's `$strobe`/`$display` prints `%e` with a precision of 59 or more as the number instead of `?` (VerA v0.21.0, Scouren/VerA#98).
+- `.hdl` models VerA now refuses: an analog assignment to a `reg`, or to a bit or part of one (E0316), `ac_stim` or `flicker_noise` with a fourth argument (E0506), and a protected model that needs a license (E0146). Inputs that crashed VerA (a 5000-arm `case`, a 5000-deep `begin` nest, a NaN noise-table knot) are a coded refusal or compile (VerA v0.21.0-v0.22.0, Scouren/VerA#114, #116).
+- `.hdl` models VerA now accepts: an instance whose two ports share a net (`res r1(a, a)`, was E0315) and a read of the flow into an instance's own port (`I(<a>)`, was E0997) (VerA v0.21.0-v0.22.0, Scouren/VerA#116).
 - GPU lane batches also size their waves to each device's free memory, so a batch too large for the card runs in smaller waves instead of on the CPU (#217).
 - Releases attach `.deb`, `.rpm` and Arch packages (`espice`; `espice-cuda` for NVIDIA GPUs; `espice-hip` with a build per AMD GPU target, picked at start), an AUR `PKGBUILD` (`espice-bin`) and a Homebrew formula; `tools/install.sh` installs a release from `sources.json` with a checked, cached download; `nix run .#latest` and `.#"<version>"` install release binaries.
 - `nint(-0.5)` is -0, as in ngspice: `{1/nint(-0.5)}` folded to +inf instead of -inf.
@@ -70,7 +70,7 @@ Newest first.
 - **Robustness:** bad decks fail with an error naming the card instead of running wrong; out-of-memory and Newton runaway are reported instead of publishing zeros.
 - **Models:** third-party compact models (PSP, BSIM-CMG/BULK/IMG/SOI, HiSIM, HICUM, Mextram, ASM-HEMT, MVSG and more) from their upstream releases, unmodified.
 - `ESPICE_THREADS` gives the same output at any thread count (#137).
-- Nix flake (`nix run github:OpenFAT/ESPice`, CUDA package), the playground (`zig build wasm`) and the user documentation site.
+- Nix flake (`nix run github:Scouren/ESpice`, CUDA package), the playground (`zig build wasm`) and the user documentation site.
 
 ## 0.1.0 (2026-10-05)
 
