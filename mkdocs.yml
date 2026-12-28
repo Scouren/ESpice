@@ -1,8 +1,8 @@
 site_name: ESPice
 site_description: A SPICE circuit simulator with Verilog-A device models, GPU device evaluation and a C API.
-site_url: https://openfat.github.io/ESPice/
-repo_url: https://github.com/OpenFAT/ESPice
-repo_name: OpenFAT/ESPice
+site_url: https://scouren.github.io/ESpice/
+repo_url: https://github.com/Scouren/ESpice
+repo_name: Scouren/ESpice
 edit_uri: edit/main/docs/
 docs_dir: docs
 copyright: ESPice is Apache-2.0. Device models keep their own licences.

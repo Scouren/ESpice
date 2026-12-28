@@ -8,7 +8,7 @@
     .dependencies = .{
         .espice = .{ .path = "../.." },
         .cktimg = .{
-            .url = "git+https://github.com/OpenFAT/cktImg#f79ec5a4529496bff861dbf92306b837802d8f63",
+            .url = "git+https://github.com/Scouren/cktImg#f79ec5a4529496bff861dbf92306b837802d8f63",
             .hash = "NetlistParser-0.0.0-g79GuK4rCwCqws4vfH93K09_yc8ivZuCwF4I0j7H3udR",
         },
     },
